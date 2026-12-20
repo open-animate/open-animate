@@ -1,0 +1,382 @@
+"""Clip to Below as an Alpha Mask of the layer below, and what happens to it as layers move.
+
+A clipped layer shows only where the layer below it shows, as faint as it is there: its opacity, soft lines, pixels and
+own masks count. A hard layer below is cut by its shapes (the stencil), the same picture for less work. A layer put
+between clipped layers and what they clip to joins them, deleting what they clip to lets them go, and Convert makes
+the clip an ordinary Alpha Mask.
+
+The pixel checks need GL: background runs only say they were skipped there. Run it in a window (a private copy):
+    OpenAnimate --python tests/test_clip_to_below.py
+"""
+
+import json
+import pathlib
+import tempfile
+
+import oanim
+from oanim import _oanim
+
+layers = oanim.data.layers
+ops, wm = oanim.ops, oanim.wm
+folder = pathlib.Path(tempfile.mkdtemp(prefix="oanim_clip_"))
+W = H = 160
+ZOOM = 20.0  # pixels a document unit
+ROW = 22.0
+
+
+def find(name):
+    return next(l for l in layers.all() if l.name == name)
+
+
+def new():
+    assert ops.wm.read_homefile(confirmed="1") == {"FINISHED"}
+
+
+def square(name, x0, x1, color=(1.0, 0.0, 0.0, 1.0), opacity=1.0, line=None):
+    """A square layer above the active one."""
+    ops.layer.new()
+    l = layers.active
+    l.name = name
+    assert l.add_primitive("BOX", [(x0, x0), (x1, x1)], fill=True)
+    style = {"fill": color}
+    if line is None:
+        style["has_outline"] = False
+    else:
+        style["line"], style["line_width"] = line
+    l.set_shape_style(0, **style)
+    l.opacity = opacity
+    return l
+
+
+def names():
+    return [n for n, depth, _id in wm.layers_rows() if n in NAMES]
+
+
+def clipped():
+    return [n for n in names() if find(n).clip_to_below]
+
+
+def stack():
+    """Top first: other, shade (clipped), shine (clipped), face, back."""
+    global NAMES
+    NAMES = ["other", "shade", "shine", "face", "back"]
+    new()
+    for name in reversed(NAMES):
+        l = square(name, -1.0, 1.0)
+        if name in ("shade", "shine"):
+            assert ops.mask.clip_to_below(layer=name, set="1") == {"FINISHED"}
+    assert names() == NAMES, names()
+    # (An operator, so what was set from Python is in an undo step.)
+    ops.mask.clip_to_below(layer="shade", set="0")
+    ops.mask.clip_to_below(layer="shade", set="1")
+
+
+def pick(name):
+    for l in layers.all():
+        l.select = False
+    layers.active = find(name)
+
+
+# --- What it says -------------------------------------------------------------------------------------------------
+stack()
+shade = find("shade")
+assert shade.mask_summary == "Shows: clipped to face", shade.mask_summary
+assert shade.masks == [], "not one of its own cards"
+pick("shade")
+assert ops.mask.clip_to_below(exclude_strokes="1") == {"FINISHED"}
+assert shade.mask_summary == "Shows: clipped to face's fills", shade.mask_summary
+# Its eye, an undo step, kept in the file.
+assert ops.mask.clip_to_below(show="0") == {"FINISHED"}
+assert ops.mask.clip_to_below(show="0") == {"CANCELLED"}, "already off"
+assert shade.clip_to_below and not shade.clip_show and shade.mask_summary == "Shows everything", shade.mask_summary
+path = str(folder / "clip.oanim")
+assert ops.wm.save_as_mainfile(filepath=path) == {"FINISHED"}
+assert ops.wm.open_mainfile(filepath=path, confirmed="1") == {"FINISHED"}
+assert find("shade").clip_to_below and not find("shade").clip_show and find("shade").clip_exclude_strokes
+assert find("shine").clip_show
+ops.ed.undo()
+# Clipped again, it works again.
+pick("shade")
+assert ops.mask.clip_to_below(set="0") == {"FINISHED"} and ops.mask.clip_to_below(set="1") == {"FINISHED"}
+assert find("shade").clip_show
+
+# --- Put between clipped layers and what they clip to -------------------------------------------------------------
+def drop(name, over, share):
+    """`name` dragged to `share` down `over`'s row."""
+    pick(name)
+    rows = [n for n, depth, _id in wm.layers_rows()]
+    return wm.layers_drop(find(name), 60.0, (rows.index(over) + share) * ROW, True)["moved"]
+
+
+stack()
+assert drop("other", "shine", 0.9), names()
+assert names() == ["shade", "shine", "other", "face", "back"], names()
+assert clipped() == ["shade", "shine", "other"], clipped()
+assert find("shade").mask_summary == "Shows: clipped to face"
+ops.ed.undo()
+assert names() == NAMES and clipped() == ["shade", "shine"], "one undo step"
+# Above the clipped layers, or under what they clip to: as it was.
+assert drop("back", "shade", 0.1) and clipped() == ["shade", "shine"], (names(), clipped())
+stack()
+assert drop("other", "face", 0.9) and names() == ["shade", "shine", "face", "other", "back"], names()
+assert clipped() == ["shade", "shine"], clipped()
+# A clipped layer moved elsewhere follows what is below it there.
+stack()
+assert drop("shade", "face", 0.9) and names() == ["other", "shine", "face", "shade", "back"], names()
+assert find("shade").mask_summary == "Shows: clipped to back", find("shade").mask_summary
+
+# New layers there too: an empty one under them would hide them.
+stack()
+pick("face")
+ops.layer.new()
+layers.active.name = "new"
+NAMES = NAMES + ["new"]
+assert names() == ["other", "shade", "shine", "new", "face", "back"], names()
+assert clipped() == ["shade", "shine", "new"], clipped()
+stack()
+pick("shade")
+ops.layer.new()
+assert not layers.active.clip_to_below, "above them all it isn't"
+
+# Copied and pasted there.
+stack()
+pick("other")
+assert ops.layer.copy() == {"FINISHED"}
+pick("face")
+assert ops.layer.paste() == {"FINISHED"}
+assert layers.active.clip_to_below and find("shade").mask_summary == "Shows: clipped to face", find("shade").mask_summary
+
+# --- Steps: through a clipped stack and out, as it was --------------------------------------------------------------
+stack()
+pick("other")
+for want in (["shade", "shine", "other"], ["shade", "shine", "other"], ["shade", "shine"]):
+    assert ops.layer.move_down() == {"FINISHED"}
+    assert sorted(clipped()) == sorted(want), (names(), clipped())
+assert names() == ["shade", "shine", "face", "other", "back"], names()
+for want in (["shade", "shine"], ["shade", "shine", "other"], ["shade", "shine", "other"]):
+    assert ops.layer.move_up() == {"FINISHED"}
+    if names()[0] != "other" or want == ["shade", "shine"]:
+        assert find("shade").mask_summary in ("Shows: clipped to face", "Shows: clipped to other"), names()
+
+# What they clip to moved keeps its own state.
+stack()
+pick("face")
+assert ops.layer.move_down() == {"FINISHED"}
+assert names() == ["other", "shade", "shine", "back", "face"] and clipped() == ["shade", "shine"], (names(), clipped())
+assert find("shade").mask_summary == "Shows: clipped to back"
+
+# --- Deleting what they clip to ---------------------------------------------------------------------------------------
+stack()
+pick("face")
+assert ops.layer.delete() == {"FINISHED"}
+assert clipped() == [], "let go, not clipped to back"
+ops.ed.undo()
+assert clipped() == ["shade", "shine"], "in the same undo step"
+pick("shine")
+assert ops.layer.delete() == {"FINISHED"}
+assert clipped() == ["shade"], "a clipped one deleted lets nothing go"
+
+# --- Nothing below ---------------------------------------------------------------------------------------------------
+new()
+NAMES = ["only"]
+only = square("only", -1.0, 1.0)
+for l in list(layers.all()):
+    if l.name != "only":
+        pick(l.name)
+        ops.layer.delete()
+only = find("only")
+only.clip_to_below = True
+assert only.mask_summary == "Shows everything", only.mask_summary
+
+# --- The menu item: greyed with nothing below in the group, ticked while on --------------------------------------------
+def item(*picked):
+    return _oanim.layers_clip_state([find(n).id for n in picked])
+
+
+assert item("only") == (True, True), "nothing below but clipped: it can be turned off"
+pick("only")
+assert ops.mask.clip_to_below() == {"FINISHED"} and not only.clip_to_below
+assert item("only") == (False, False), "nothing below"
+stack()
+assert item("shade") == (True, True) and item("face") == (True, False) and item("back") == (True, False)
+assert item("shade", "shine") == (True, True) and item("shade", "other") == (True, False)
+# The last layer of a group has nothing below, whatever is under the group; picked with a clipped one it doesn't count.
+for l in layers.all():
+    l.select = l.name in ("shine", "face")
+layers.active = find("face")
+assert ops.layer.group() == {"FINISHED"}
+assert item("face") == (False, False), item("face")
+assert item("shine", "face") == (True, True), item("shine", "face")
+for l in layers.all():
+    l.select = l.name in ("shine", "face")
+layers.active = find("shine")
+assert ops.mask.clip_to_below() == {"FINISHED"}, "let go, though face can't be clipped"
+assert not find("shine").clip_to_below and not find("face").clip_to_below
+assert ops.mask.clip_to_below() == {"FINISHED"} and find("shine").clip_to_below, "and on again"
+
+# --- Grouped ------------------------------------------------------------------------------------------------------------
+stack()
+pick("shine")
+assert ops.layer.group() == {"FINISHED"}
+group = layers.active
+assert group.clip_to_below and not find("shine").clip_to_below, "the group clips in its place"
+assert group.mask_summary == "Shows: clipped to face" == find("shade").mask_summary, find("shade").mask_summary
+stack()
+pick("face")
+assert ops.layer.group() == {"FINISHED"}
+assert not layers.active.clip_to_below and find("shade").mask_summary == "Shows: clipped to " + layers.active.name
+
+# --- Convert --------------------------------------------------------------------------------------------------------------
+stack()
+pick("shade")
+assert ops.mask.clip_convert() == {"FINISHED"}
+shade = find("shade")
+assert not shade.clip_to_below and len(shade.masks) == 1, shade.masks
+card = shade.masks[0]
+assert card["kind"] == "ALPHA" and card["steps"][0]["layers"] == ["face"] and card["name"] == "Clip to face", card
+assert ops.mask.clip_convert() == {"CANCELLED"}, "nothing left to convert"
+assert drop("shade", "back", 0.9) and find("shade").masks[0]["steps"][0]["layers"] == ["face"], "kept wherever it goes"
+
+# --- SVG: a faded base fades what's clipped to it ----------------------------------------------------------------------
+new()
+square("face", -0.5, 0.5, (0.0, 0.0, 1.0, 1.0), opacity=0.5)
+square("art", -0.9, 0.9)
+assert ops.mask.clip_to_below(layer="art", set="1") == {"FINISHED"}
+svg = folder / "clip.svg"
+assert ops.export.svg(filepath=str(svg)) == {"FINISHED"}
+text = svg.read_text()
+mask = text[text.index("<mask"):text.index("</mask>")]
+assert 'opacity="0.5"' in mask, mask[:800]
+
+# --- Pixels (GL only) -----------------------------------------------------------------------------------------------------
+def pixel(x, y):
+    pixels, _ = _oanim.render_kept(W, H, ZOOM, 0.0, 0.0, fresh=True, touch=True)
+    px, py = int(W / 2 + x * ZOOM), int(H / 2 - y * ZOOM)
+    return tuple(v / 255.0 for v in pixels[(py * W + px) * 4:(py * W + px) * 4 + 4])
+
+
+RED, BLUE = (1.0, 0.0, 0.0, 1.0), (0.0, 0.0, 1.0, 1.0)
+if _oanim.render_kept(W, H, ZOOM, 0.0, 0.0) is None:
+    print("test_clip_to_below: pixel checks skipped (no GL in a background run)")
+else:
+    def near(value, want, what):
+        assert all(abs(a - b) < 0.04 for a, b in zip(value, want)), (what, value, want)
+
+    def two(below, kind="VECTOR"):
+        """art (red, -3..3) clipped to `below` (blue, -1..1 unless it says)."""
+        new()
+        for l in list(layers.all()):
+            l.visible = False
+        below()
+        art = square("art", -3.0, 3.0)
+        assert ops.mask.clip_to_below(layer="art", set="1") == {"FINISHED"}
+        return art
+
+    def both_ways(check):
+        """Cut by shapes and pictured: the same."""
+        for on in (True, False):
+            _oanim.alpha_masks_stencil(on)
+            check()
+        _oanim.alpha_masks_stencil(True)
+
+    # Hard: whole inside, nothing outside.
+    two(lambda: square("face", -1.0, 1.0, BLUE))
+
+    def hard():
+        near(pixel(0.0, 0.0), RED, "hard, inside")
+        near(pixel(2.0, 2.0), (0, 0, 0, 0), "hard, outside")
+
+    both_ways(hard)
+    find("art").clip_show = False
+    near(pixel(2.0, 2.0), RED, "its eye shut")
+
+    # Half faded, the layer or its fill: red at half over blue at half (premultiplied).
+    for make in (lambda: square("face", -1.0, 1.0, BLUE, opacity=0.5),
+                 lambda: square("face", -1.0, 1.0, (0.0, 0.0, 1.0, 0.5))):
+        two(make)
+        near(pixel(0.0, 0.0), (0.5, 0.0, 0.25, 0.75), "half faded, inside")
+        near(pixel(2.0, 2.0), (0, 0, 0, 0), "half faded, outside")
+    # Hidden, it hides what's clipped to it.
+    find("face").visible = False
+    near(pixel(0.0, 0.0), (0, 0, 0, 0), "hidden")
+
+    # Its own masks: face shown only inside head (-1..0).
+    def masked():
+        square("head", -1.0, 0.0, BLUE).visible = False
+        square("face", -1.0, 1.0, BLUE)
+        assert ops.mask.add(sources="head", mode="ADD") == {"FINISHED"}
+
+    two(masked)
+
+    def own_masks():
+        near(pixel(-0.5, -0.5), RED, "inside its mask")
+        near(pixel(0.5, 0.5), (0, 0, 0, 0), "outside its mask")
+
+    both_ways(own_masks)
+    find("face").opacity = 0.5
+    near(pixel(-0.5, -0.5), (0.5, 0.0, 0.25, 0.75), "faded, inside its mask")
+    near(pixel(0.5, 0.5), (0, 0, 0, 0), "faded, outside its mask")
+
+    # Pixels, and a raster layer clipped.
+    def raster():
+        ops.layer.new_raster()
+        layers.active.name = "face"
+        _oanim.layer_raster_fill(layers.active._id, -4000, -4000, 4000, 4000, 0.0, 0.0, 1.0, 1.0)
+        layers.active.opacity = 0.5
+
+    two(raster)
+    near(pixel(0.0, 0.0), (0.5, 0.0, 0.25, 0.75), "over half faded pixels")
+    two(lambda: square("face", -1.0, 1.0, BLUE, opacity=0.5))
+    find("art").visible = False
+    ops.layer.new_raster()
+    layers.active.name = "paint"
+    _oanim.layer_raster_fill(layers.active._id, -4000, -4000, 4000, 4000, 1.0, 0.0, 0.0, 1.0)
+    find("art").clip_to_below = True
+    assert ops.mask.clip_to_below(layer="paint", set="1") == {"FINISHED"}
+    near(pixel(0.0, 0.0), (0.5, 0.0, 0.25, 0.75), "a raster layer clipped, inside")
+    near(pixel(2.0, 2.0), (0, 0, 0, 0), "a raster layer clipped, outside")
+
+    # Fills Only: a faded face with a thick black line.
+    two(lambda: square("face", -1.0, 1.0, BLUE, opacity=0.5, line=((0.0, 0.0, 0.0, 1.0), 0.4)))
+    at = (0.0, 1.1)  # the line's outer half
+    assert pixel(*at)[0] > 0.4, ("on the line", pixel(*at))
+    assert ops.mask.clip_to_below(layer="art", exclude_strokes="1") == {"FINISHED"}
+    assert pixel(*at)[0] < 0.04, ("Fills Only: not on the line", pixel(*at))
+    assert pixel(0.0, 0.0)[0] > 0.4, ("Fills Only: on the fill", pixel(0.0, 0.0))
+
+    # Groups: a group clipped, and a group clipped to, to something faded.
+    two(lambda: square("face", -1.0, 1.0, BLUE, opacity=0.5))
+    pick("art")
+    assert ops.layer.group() == {"FINISHED"}
+    assert layers.active.clip_to_below
+    near(pixel(0.0, 0.0), (0.5, 0.0, 0.25, 0.75), "a group clipped, inside")
+    near(pixel(2.0, 2.0), (0, 0, 0, 0), "a group clipped, outside")
+    two(lambda: square("face", -1.0, 1.0, BLUE, opacity=0.5))
+    pick("face")
+    assert ops.layer.group() == {"FINISHED"}
+    near(pixel(0.0, 0.0), (0.5, 0.0, 0.25, 0.75), "clipped to a group, inside")
+    near(pixel(2.0, 2.0), (0, 0, 0, 0), "clipped to a group, outside")
+    layers.active.opacity = 0.5
+    near(pixel(0.0, 0.0), (0.25, 0.0, 0.1875, 0.4375), "clipped to a faded group")
+
+    # Inside a group an Alpha Mask takes: the clip still counts (0.75 there, nothing where art alone would reach).
+    two(lambda: square("face", -1.0, 1.0, BLUE, opacity=0.5))
+    for l in layers.all():
+        l.select = l.name in ("face", "art")
+    assert ops.layer.group() == {"FINISHED"}
+    layers.active.name = "pair"
+    square("top", -3.0, 3.0, (0.0, 1.0, 0.0, 1.0))
+    assert ops.mask.add(sources="pair", mode="ADD", kind="ALPHA") == {"FINISHED"}
+    find("pair").visible = False
+    near(pixel(2.0, 2.0), (0, 0, 0, 0), "masked by a group with a clip in it, outside")
+    near(pixel(0.0, 0.0), (0.0, 0.75, 0.0, 0.75), "masked by a group with a clip in it, inside")
+
+    # Converted, the same picture.
+    two(lambda: square("face", -1.0, 1.0, BLUE, opacity=0.5))
+    assert ops.mask.clip_convert(layer="art") == {"FINISHED"}
+    near(pixel(0.0, 0.0), (0.5, 0.0, 0.25, 0.75), "converted, inside")
+    near(pixel(2.0, 2.0), (0, 0, 0, 0), "converted, outside")
+    find("face").visible = False
+    near(pixel(0.0, 0.0), (0, 0, 0, 0), "converted, hidden with it")
+
+print("test_clip_to_below: ok")

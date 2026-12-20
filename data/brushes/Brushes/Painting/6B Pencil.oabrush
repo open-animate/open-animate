@@ -1,0 +1,26 @@
+{
+	"brush": {
+		"antiAliasPx": 2.5,
+		"align": false,
+		"drawEndTaper": 0.308,
+		"drawFollowPen": true,
+		"drawMinOpacity": 0.83,
+		"drawMinSize": 0.11,
+		"drawOpacityPressure": true,
+		"drawSize": 0.008,
+		"drawSpeedOpacity": 0.2,
+		"drawStartTaper": 0.502,
+		"grain": true,
+		"grainName": "Charcoal",
+		"grainScale": 0.06547586,
+		"jitter": 2.304373,
+		"name": "Soft Lead",
+		"opacityJitter": 0.35,
+		"preset": "",
+		"randomOrder": true,
+		"spacing": 0.01,
+		"tipAngle": 1.5707964
+	},
+	"name": "6B Pencil",
+	"version": 1
+}

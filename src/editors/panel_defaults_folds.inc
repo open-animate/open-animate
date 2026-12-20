@@ -1,0 +1,11 @@
+/* Properties cards that start folded or open (panel_defaults.cc), by fold key. */
+    {"Properties/Actions", false},
+    {"Properties/Bone Group", false},
+    {"Properties/Collections", false},
+    {"Properties/Fix Actions", false},
+    {"Properties/Point Weights", false},
+    {"Properties/Raster", false},
+    {"Properties/Relations", false},
+    {"Properties/Spots", false},
+    {"Properties/Transform", false},
+    {"Properties/Viewport Display", false},

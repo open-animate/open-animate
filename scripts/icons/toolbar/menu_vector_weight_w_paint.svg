@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26">
+<!-- vector: weight menu row w_paint -->
+<defs><linearGradient id="g0" gradientUnits="userSpaceOnUse" x1="5.548" y1="0" x2="20.452" y2="0"><stop offset="0" stop-color="#465eca"/><stop offset="0.5" stop-color="#52be52"/><stop offset="1" stop-color="#ca4646"/></linearGradient></defs>
+<g data-layer="colour"><path fill="none" stroke="url(#g0)" stroke-width="2.981" stroke-linecap="round" stroke-linejoin="round" d="M6.162 18.436C10.37 14.753 14.753 21.329 19.838 17.383"/><path fill="#e6e6e6" d="M10.808 14.753L11.835 11.763L16.834 6.764L18.798 8.728L13.799 13.727Z"/><path fill="#e6e6e6" d="M17.236 6.362L18.307 5.291L20.271 7.255L19.199 8.326Z"/><path fill="#ffffff" d="M10.808 14.753L11.835 11.763L13.799 13.727Z"/></g>
+</svg>

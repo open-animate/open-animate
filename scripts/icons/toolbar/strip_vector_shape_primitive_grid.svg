@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="37" viewBox="98 428 44 37">
+<!-- vector: shape primitive_grid, strip button -->
+<g data-layer="colour"><path fill="none" stroke="#acd2c9" stroke-width="1" stroke-miterlimit="10" d="M118.5 443.5L129.5 443.5L129.5 443.5C130.605 443.5 131.5 444.395 131.5 445.5L131.5 456.5L131.5 456.5C131.5 457.605 130.605 458.5 129.5 458.5L118.5 458.5L118.5 458.5C117.395 458.5 116.5 457.605 116.5 456.5L116.5 445.5L116.5 445.5C116.5 444.395 117.395 443.5 118.5 443.5ZM116.5 443.5"/><path fill="#acd2c9" d="M121 444L122 444L122 458L121 458Z"/><path fill="#acd2c9" d="M117 448L131 448L131 449L117 449Z"/><path fill="#acd2c9" d="M126 444L127 444L127 458L126 458Z"/><path fill="#acd2c9" d="M117 453L131 453L131 454L117 454Z"/></g>
+<g data-layer="mono" data-mono="#e6e6e6"><g transform="matrix(1.875 0 0 1.875 105 432)"><path d="M2.100 3.700H5.300M3.700 2.100V5.300" stroke="#fff" stroke-width="1.4" stroke-linecap="round" fill="none"/></g></g>
+</svg>

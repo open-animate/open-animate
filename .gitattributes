@@ -1,0 +1,2 @@
+# Run by Linux, also from a copy checked out on Windows.
+*.sh text eol=lf

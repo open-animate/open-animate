@@ -1,0 +1,16 @@
+{
+	"brush": {
+		"antiAliasPx": 2.5,
+		"drawMinSize": 0.4,
+		"drawSize": 0.005,
+		"drawStabilizationAmount": 0.21,
+		"drawTiltSize": 0.5,
+		"name": "Round (built-in)",
+		"preset": "",
+		"randomOrder": false,
+		"rendering": 1,
+		"spacing": 0.02
+	},
+	"name": "Pencil",
+	"version": 1
+}

@@ -1,0 +1,19 @@
+{
+	"brush": {
+		"antiAliasPx": 2.5,
+		"drawEndTaper": 0.2,
+		"drawSize": 0.012,
+		"drawSpeedSize": 0.8,
+		"drawStabilizationAmount": 0.3,
+		"drawStartTaper": 0.1,
+		"drawTaperTime": true,
+		"drawMinSize": 0,
+		"name": "Round (built-in)",
+		"preset": "",
+		"randomOrder": false,
+		"rendering": 1,
+		"spacing": 0.02
+	},
+	"name": "Mouse",
+	"version": 1
+}

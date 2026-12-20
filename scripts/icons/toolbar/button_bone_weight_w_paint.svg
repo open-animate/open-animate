@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="37" viewBox="8 267 44 37">
+<!-- bone: weight showing w_paint -->
+<defs><linearGradient id="g0" gradientUnits="userSpaceOnUse" x1="23.04" y1="0" x2="44.96" y2="0"><stop offset="0" stop-color="#465eca"/><stop offset="0.5" stop-color="#52be52"/><stop offset="1" stop-color="#ca4646"/></linearGradient></defs>
+<g data-layer="colour"><path fill="none" stroke="url(#g0)" stroke-width="4.384" stroke-linecap="round" stroke-linejoin="round" d="M23.942 293.495C30.132 288.079 36.579 297.75 44.058 291.947"/><path fill="#e6e6e6" d="M30.776 288.079L32.286 283.68L39.639 276.328L42.527 279.216L35.175 286.569Z"/><path fill="#e6e6e6" d="M40.23 275.737L41.805 274.162L44.694 277.05L43.118 278.626Z"/><path fill="#ffffff" d="M30.776 288.079L32.286 283.68L35.175 286.569Z"/></g>
+</svg>

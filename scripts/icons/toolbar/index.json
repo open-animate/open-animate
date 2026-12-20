@@ -1,0 +1,1057 @@
+{
+ "button|vector|select": {
+  "file": "toolbar/button_vector_select",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|cursor": {
+  "file": "toolbar/button_vector_cursor",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|tlayer": {
+  "file": "toolbar/button_vector_tlayer",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|mpath": {
+  "file": "toolbar/button_vector_mpath",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|annotate": {
+  "file": "toolbar/button_vector_annotate",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|tpoints": {
+  "file": "toolbar/button_vector_tpoints",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|sculpt": {
+  "file": "toolbar/button_vector_sculpt",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|shape": {
+  "file": "toolbar/button_vector_shape",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|bezier": {
+  "file": "toolbar/button_vector_bezier",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|draw": {
+  "file": "toolbar/button_vector_draw",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|weight": {
+  "file": "toolbar/button_vector_weight",
+  "w": 44,
+  "h": 37
+ },
+ "shelf|vector|mpath|mp_edit": {
+  "file": "toolbar/shelf_vector_mpath_mp_edit",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|mpath|mp_grab": {
+  "file": "toolbar/shelf_vector_mpath_mp_grab",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|mpath|mp_smooth": {
+  "file": "toolbar/shelf_vector_mpath_mp_smooth",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|mpath|mp_ssmooth": {
+  "file": "toolbar/shelf_vector_mpath_mp_ssmooth",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|mpath|mp_etiming": {
+  "file": "toolbar/shelf_vector_mpath_mp_etiming",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|mpath|mp_blend": {
+  "file": "toolbar/shelf_vector_mpath_mp_blend",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|mpath|mp_pinch": {
+  "file": "toolbar/shelf_vector_mpath_mp_pinch",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|mpath|mp_slide": {
+  "file": "toolbar/shelf_vector_mpath_mp_slide",
+  "w": 63,
+  "h": 75
+ },
+ "strip|vector|annotate|a_draw": {
+  "file": "toolbar/strip_vector_annotate_a_draw",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|annotate|a_line": {
+  "file": "toolbar/strip_vector_annotate_a_line",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|annotate|a_guide": {
+  "file": "toolbar/strip_vector_annotate_a_guide",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|annotate|a_persp": {
+  "file": "toolbar/strip_vector_annotate_a_persp",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|annotate|a_grid": {
+  "file": "toolbar/strip_vector_annotate_a_grid",
+  "w": 44,
+  "h": 37
+ },
+ "shelf|vector|sculpt|sc_grab": {
+  "file": "toolbar/shelf_vector_sculpt_sc_grab",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|sculpt|sc_push": {
+  "file": "toolbar/shelf_vector_sculpt_sc_push",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|sculpt|sc_pinch": {
+  "file": "toolbar/shelf_vector_sculpt_sc_pinch",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|sculpt|sc_twist": {
+  "file": "toolbar/shelf_vector_sculpt_sc_twist",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|sculpt|sc_smooth": {
+  "file": "toolbar/shelf_vector_sculpt_sc_smooth",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|sculpt|sc_ssmooth": {
+  "file": "toolbar/shelf_vector_sculpt_sc_ssmooth",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|vector|sculpt|sc_thick": {
+  "file": "toolbar/shelf_vector_sculpt_sc_thick",
+  "w": 63,
+  "h": 75
+ },
+ "strip|vector|shape|primitive_box": {
+  "file": "toolbar/strip_vector_shape_primitive_box",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|shape|primitive_circle": {
+  "file": "toolbar/strip_vector_shape_primitive_circle",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|shape|primitive_grid": {
+  "file": "toolbar/strip_vector_shape_primitive_grid",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|draw|freehand": {
+  "file": "toolbar/strip_vector_draw_freehand",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|draw|fillpen": {
+  "file": "toolbar/strip_vector_draw_fillpen",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|draw|bucket": {
+  "file": "toolbar/strip_vector_draw_bucket",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|draw|filleraser": {
+  "file": "toolbar/strip_vector_draw_filleraser",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|draw|strokeeraser": {
+  "file": "toolbar/strip_vector_draw_strokeeraser",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|draw|trimmer": {
+  "file": "toolbar/strip_vector_draw_trimmer",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|weight|w_sel": {
+  "file": "toolbar/strip_vector_weight_w_sel",
+  "w": 44,
+  "h": 37
+ },
+ "strip|vector|weight|w_paint": {
+  "file": "toolbar/strip_vector_weight_w_paint",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|annotate|a_draw": {
+  "file": "toolbar/button_vector_annotate_a_draw",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|annotate|a_line": {
+  "file": "toolbar/button_vector_annotate_a_line",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|annotate|a_guide": {
+  "file": "toolbar/button_vector_annotate",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|annotate|a_persp": {
+  "file": "toolbar/button_vector_annotate_a_persp",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|annotate|a_grid": {
+  "file": "toolbar/button_vector_annotate_a_grid",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|shape|primitive_box": {
+  "file": "toolbar/button_vector_shape",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|shape|primitive_circle": {
+  "file": "toolbar/button_vector_shape_primitive_circle",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|shape|primitive_grid": {
+  "file": "toolbar/button_vector_shape_primitive_grid",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|draw|freehand": {
+  "file": "toolbar/button_vector_draw",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|draw|fillpen": {
+  "file": "toolbar/button_vector_draw_fillpen",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|draw|bucket": {
+  "file": "toolbar/button_vector_draw_bucket",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|draw|filleraser": {
+  "file": "toolbar/button_vector_draw_filleraser",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|draw|strokeeraser": {
+  "file": "toolbar/button_vector_draw_strokeeraser",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|draw|trimmer": {
+  "file": "toolbar/button_vector_draw_trimmer",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|weight|w_sel": {
+  "file": "toolbar/button_vector_weight",
+  "w": 44,
+  "h": 37
+ },
+ "button|vector|weight|w_paint": {
+  "file": "toolbar/button_vector_weight_w_paint",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|rselect": {
+  "file": "toolbar/button_vector_select",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|cursor": {
+  "file": "toolbar/button_vector_cursor",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|tlayer": {
+  "file": "toolbar/button_vector_tlayer",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|mpath": {
+  "file": "toolbar/button_vector_mpath",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|annotate": {
+  "file": "toolbar/button_vector_annotate",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|draw": {
+  "file": "toolbar/button_raster_draw",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|rselect|rs_box": {
+  "file": "toolbar/strip_raster_rselect_rs_box",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|rselect|rs_lasso": {
+  "file": "toolbar/strip_raster_rselect_rs_lasso",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|rselect|rs_wand": {
+  "file": "toolbar/strip_raster_rselect_rs_wand",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|rselect|x_transform": {
+  "file": "toolbar/strip_raster_rselect_x_transform",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|rselect|x_sculpt": {
+  "file": "toolbar/strip_raster_rselect_x_sculpt",
+  "w": 44,
+  "h": 37
+ },
+ "shelf|raster|mpath|mp_edit": {
+  "file": "toolbar/shelf_raster_mpath_mp_edit",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|raster|mpath|mp_grab": {
+  "file": "toolbar/shelf_raster_mpath_mp_grab",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|raster|mpath|mp_smooth": {
+  "file": "toolbar/shelf_raster_mpath_mp_smooth",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|raster|mpath|mp_ssmooth": {
+  "file": "toolbar/shelf_raster_mpath_mp_ssmooth",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|raster|mpath|mp_etiming": {
+  "file": "toolbar/shelf_raster_mpath_mp_etiming",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|raster|mpath|mp_blend": {
+  "file": "toolbar/shelf_raster_mpath_mp_blend",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|raster|mpath|mp_pinch": {
+  "file": "toolbar/shelf_raster_mpath_mp_pinch",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|raster|mpath|mp_slide": {
+  "file": "toolbar/shelf_raster_mpath_mp_slide",
+  "w": 63,
+  "h": 75
+ },
+ "strip|raster|annotate|a_draw": {
+  "file": "toolbar/strip_raster_annotate_a_draw",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|annotate|a_line": {
+  "file": "toolbar/strip_raster_annotate_a_line",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|annotate|a_guide": {
+  "file": "toolbar/strip_raster_annotate_a_guide",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|annotate|a_persp": {
+  "file": "toolbar/strip_raster_annotate_a_persp",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|annotate|a_grid": {
+  "file": "toolbar/strip_raster_annotate_a_grid",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|draw|freehand": {
+  "file": "toolbar/strip_raster_draw_freehand",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|draw|bucket": {
+  "file": "toolbar/strip_raster_draw_bucket",
+  "w": 44,
+  "h": 37
+ },
+ "strip|raster|draw|strokeeraser": {
+  "file": "toolbar/strip_raster_draw_strokeeraser",
+  "w": 44,
+  "h": 37
+ },
+ "shelf|raster|sculpt|scr_push": {
+  "file": "toolbar/shelf_raster_sculpt_scr_push",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|raster|sculpt|scr_recon": {
+  "file": "toolbar/shelf_raster_sculpt_scr_recon",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|raster|sculpt|scr_smooth": {
+  "file": "toolbar/shelf_raster_sculpt_scr_smooth",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|raster|sculpt|scr_twist": {
+  "file": "toolbar/shelf_raster_sculpt_scr_twist",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|raster|sculpt|scr_pinch": {
+  "file": "toolbar/shelf_raster_sculpt_scr_pinch",
+  "w": 63,
+  "h": 75
+ },
+ "button|raster|rselect|rs_box": {
+  "file": "toolbar/button_vector_select",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|rselect|rs_lasso": {
+  "file": "toolbar/button_raster_rselect_rs_lasso",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|rselect|rs_wand": {
+  "file": "toolbar/button_raster_rselect_rs_wand",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|annotate|a_draw": {
+  "file": "toolbar/button_vector_annotate_a_draw",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|annotate|a_line": {
+  "file": "toolbar/button_vector_annotate_a_line",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|annotate|a_guide": {
+  "file": "toolbar/button_vector_annotate",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|annotate|a_persp": {
+  "file": "toolbar/button_vector_annotate_a_persp",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|annotate|a_grid": {
+  "file": "toolbar/button_vector_annotate_a_grid",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|draw|freehand": {
+  "file": "toolbar/button_raster_draw",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|draw|bucket": {
+  "file": "toolbar/button_raster_draw_bucket",
+  "w": 44,
+  "h": 37
+ },
+ "button|raster|draw|strokeeraser": {
+  "file": "toolbar/button_raster_draw_strokeeraser",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|select": {
+  "file": "toolbar/button_vector_select",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|cursor": {
+  "file": "toolbar/button_vector_cursor",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|tlayer": {
+  "file": "toolbar/button_vector_tlayer",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|mpath": {
+  "file": "toolbar/button_vector_mpath",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|annotate": {
+  "file": "toolbar/button_vector_annotate",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|tpoints": {
+  "file": "toolbar/button_vector_tpoints",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|sculpt": {
+  "file": "toolbar/button_vector_sculpt",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|weight": {
+  "file": "toolbar/button_bone_weight",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|tbones": {
+  "file": "toolbar/button_bone_tbones",
+  "w": 44,
+  "h": 37
+ },
+ "shelf|bone|mpath|mp_edit": {
+  "file": "toolbar/shelf_bone_mpath_mp_edit",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|mpath|mp_grab": {
+  "file": "toolbar/shelf_bone_mpath_mp_grab",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|mpath|mp_smooth": {
+  "file": "toolbar/shelf_bone_mpath_mp_smooth",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|mpath|mp_ssmooth": {
+  "file": "toolbar/shelf_bone_mpath_mp_ssmooth",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|mpath|mp_etiming": {
+  "file": "toolbar/shelf_bone_mpath_mp_etiming",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|mpath|mp_blend": {
+  "file": "toolbar/shelf_bone_mpath_mp_blend",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|mpath|mp_pinch": {
+  "file": "toolbar/shelf_bone_mpath_mp_pinch",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|mpath|mp_slide": {
+  "file": "toolbar/shelf_bone_mpath_mp_slide",
+  "w": 63,
+  "h": 75
+ },
+ "strip|bone|annotate|a_draw": {
+  "file": "toolbar/strip_bone_annotate_a_draw",
+  "w": 44,
+  "h": 37
+ },
+ "strip|bone|annotate|a_line": {
+  "file": "toolbar/strip_bone_annotate_a_line",
+  "w": 44,
+  "h": 37
+ },
+ "strip|bone|annotate|a_guide": {
+  "file": "toolbar/strip_bone_annotate_a_guide",
+  "w": 44,
+  "h": 37
+ },
+ "strip|bone|annotate|a_persp": {
+  "file": "toolbar/strip_bone_annotate_a_persp",
+  "w": 44,
+  "h": 37
+ },
+ "strip|bone|annotate|a_grid": {
+  "file": "toolbar/strip_bone_annotate_a_grid",
+  "w": 44,
+  "h": 37
+ },
+ "shelf|bone|sculpt|sc_grab": {
+  "file": "toolbar/shelf_bone_sculpt_sc_grab",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|sculpt|sc_push": {
+  "file": "toolbar/shelf_bone_sculpt_sc_push",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|sculpt|sc_pinch": {
+  "file": "toolbar/shelf_bone_sculpt_sc_pinch",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|sculpt|sc_twist": {
+  "file": "toolbar/shelf_bone_sculpt_sc_twist",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|sculpt|sc_smooth": {
+  "file": "toolbar/shelf_bone_sculpt_sc_smooth",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|sculpt|sc_ssmooth": {
+  "file": "toolbar/shelf_bone_sculpt_sc_ssmooth",
+  "w": 63,
+  "h": 75
+ },
+ "shelf|bone|sculpt|sc_thick": {
+  "file": "toolbar/shelf_bone_sculpt_sc_thick",
+  "w": 63,
+  "h": 75
+ },
+ "strip|bone|weight|w_sel": {
+  "file": "toolbar/strip_bone_weight_w_sel",
+  "w": 44,
+  "h": 37
+ },
+ "strip|bone|weight|w_paint": {
+  "file": "toolbar/strip_bone_weight_w_paint",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|annotate|a_draw": {
+  "file": "toolbar/button_vector_annotate_a_draw",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|annotate|a_line": {
+  "file": "toolbar/button_vector_annotate_a_line",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|annotate|a_guide": {
+  "file": "toolbar/button_vector_annotate",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|annotate|a_persp": {
+  "file": "toolbar/button_vector_annotate_a_persp",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|annotate|a_grid": {
+  "file": "toolbar/button_vector_annotate_a_grid",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|weight|w_sel": {
+  "file": "toolbar/button_bone_weight",
+  "w": 44,
+  "h": 37
+ },
+ "button|bone|weight|w_paint": {
+  "file": "toolbar/button_bone_weight_w_paint",
+  "w": 44,
+  "h": 37
+ },
+ "menu|vector|mpath|mp_edit": {
+  "file": "toolbar/menu_vector_mpath_mp_edit",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|mpath|mp_grab": {
+  "file": "toolbar/menu_vector_mpath_mp_grab",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|mpath|mp_smooth": {
+  "file": "toolbar/menu_vector_mpath_mp_smooth",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|mpath|mp_ssmooth": {
+  "file": "toolbar/menu_vector_mpath_mp_ssmooth",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|mpath|mp_etiming": {
+  "file": "toolbar/menu_vector_mpath_mp_etiming",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|mpath|mp_blend": {
+  "file": "toolbar/menu_vector_mpath_mp_blend",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|mpath|mp_pinch": {
+  "file": "toolbar/menu_vector_mpath_mp_pinch",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|mpath|mp_slide": {
+  "file": "toolbar/menu_vector_mpath_mp_slide",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|annotate|a_draw": {
+  "file": "toolbar/menu_vector_annotate_a_draw",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|annotate|a_line": {
+  "file": "toolbar/menu_vector_annotate_a_line",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|annotate|a_guide": {
+  "file": "toolbar/menu_vector_annotate_a_guide",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|annotate|a_persp": {
+  "file": "toolbar/menu_vector_annotate_a_persp",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|annotate|a_grid": {
+  "file": "toolbar/menu_vector_annotate_a_grid",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|sculpt|sc_grab": {
+  "file": "toolbar/menu_vector_sculpt_sc_grab",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|sculpt|sc_push": {
+  "file": "toolbar/menu_vector_sculpt_sc_push",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|sculpt|sc_pinch": {
+  "file": "toolbar/menu_vector_sculpt_sc_pinch",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|sculpt|sc_twist": {
+  "file": "toolbar/menu_vector_sculpt_sc_twist",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|sculpt|sc_smooth": {
+  "file": "toolbar/menu_vector_sculpt_sc_smooth",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|sculpt|sc_ssmooth": {
+  "file": "toolbar/menu_vector_sculpt_sc_ssmooth",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|sculpt|sc_thick": {
+  "file": "toolbar/menu_vector_sculpt_sc_thick",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|shape|primitive_box": {
+  "file": "toolbar/menu_vector_shape_primitive_box",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|shape|primitive_circle": {
+  "file": "toolbar/menu_vector_shape_primitive_circle",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|shape|primitive_grid": {
+  "file": "toolbar/menu_vector_shape_primitive_grid",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|draw|freehand": {
+  "file": "toolbar/menu_vector_draw_freehand",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|draw|fillpen": {
+  "file": "toolbar/menu_vector_draw_fillpen",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|draw|bucket": {
+  "file": "toolbar/menu_vector_draw_bucket",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|draw|filleraser": {
+  "file": "toolbar/menu_vector_draw_filleraser",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|draw|strokeeraser": {
+  "file": "toolbar/menu_vector_draw_strokeeraser",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|draw|trimmer": {
+  "file": "toolbar/menu_vector_draw_trimmer",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|weight|w_sel": {
+  "file": "toolbar/menu_vector_weight_w_sel",
+  "w": 26,
+  "h": 26
+ },
+ "menu|vector|weight|w_paint": {
+  "file": "toolbar/menu_vector_weight_w_paint",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|rselect|rs_box": {
+  "file": "toolbar/menu_raster_rselect_rs_box",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|rselect|rs_lasso": {
+  "file": "toolbar/menu_raster_rselect_rs_lasso",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|rselect|rs_wand": {
+  "file": "toolbar/menu_raster_rselect_rs_wand",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|mpath|mp_edit": {
+  "file": "toolbar/menu_vector_mpath_mp_edit",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|mpath|mp_grab": {
+  "file": "toolbar/menu_vector_mpath_mp_grab",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|mpath|mp_smooth": {
+  "file": "toolbar/menu_vector_mpath_mp_smooth",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|mpath|mp_ssmooth": {
+  "file": "toolbar/menu_vector_mpath_mp_ssmooth",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|mpath|mp_etiming": {
+  "file": "toolbar/menu_vector_mpath_mp_etiming",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|mpath|mp_blend": {
+  "file": "toolbar/menu_vector_mpath_mp_blend",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|mpath|mp_pinch": {
+  "file": "toolbar/menu_vector_mpath_mp_pinch",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|mpath|mp_slide": {
+  "file": "toolbar/menu_vector_mpath_mp_slide",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|annotate|a_draw": {
+  "file": "toolbar/menu_vector_annotate_a_draw",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|annotate|a_line": {
+  "file": "toolbar/menu_vector_annotate_a_line",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|annotate|a_guide": {
+  "file": "toolbar/menu_vector_annotate_a_guide",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|annotate|a_persp": {
+  "file": "toolbar/menu_vector_annotate_a_persp",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|annotate|a_grid": {
+  "file": "toolbar/menu_vector_annotate_a_grid",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|draw|freehand": {
+  "file": "toolbar/menu_raster_draw_freehand",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|draw|bucket": {
+  "file": "toolbar/menu_raster_draw_bucket",
+  "w": 26,
+  "h": 26
+ },
+ "menu|raster|draw|strokeeraser": {
+  "file": "toolbar/menu_raster_draw_strokeeraser",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|mpath|mp_edit": {
+  "file": "toolbar/menu_vector_mpath_mp_edit",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|mpath|mp_grab": {
+  "file": "toolbar/menu_vector_mpath_mp_grab",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|mpath|mp_smooth": {
+  "file": "toolbar/menu_vector_mpath_mp_smooth",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|mpath|mp_ssmooth": {
+  "file": "toolbar/menu_vector_mpath_mp_ssmooth",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|mpath|mp_etiming": {
+  "file": "toolbar/menu_vector_mpath_mp_etiming",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|mpath|mp_blend": {
+  "file": "toolbar/menu_vector_mpath_mp_blend",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|mpath|mp_pinch": {
+  "file": "toolbar/menu_vector_mpath_mp_pinch",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|mpath|mp_slide": {
+  "file": "toolbar/menu_vector_mpath_mp_slide",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|annotate|a_draw": {
+  "file": "toolbar/menu_vector_annotate_a_draw",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|annotate|a_line": {
+  "file": "toolbar/menu_vector_annotate_a_line",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|annotate|a_guide": {
+  "file": "toolbar/menu_vector_annotate_a_guide",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|annotate|a_persp": {
+  "file": "toolbar/menu_vector_annotate_a_persp",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|annotate|a_grid": {
+  "file": "toolbar/menu_vector_annotate_a_grid",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|sculpt|sc_grab": {
+  "file": "toolbar/menu_vector_sculpt_sc_grab",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|sculpt|sc_push": {
+  "file": "toolbar/menu_vector_sculpt_sc_push",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|sculpt|sc_pinch": {
+  "file": "toolbar/menu_vector_sculpt_sc_pinch",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|sculpt|sc_twist": {
+  "file": "toolbar/menu_vector_sculpt_sc_twist",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|sculpt|sc_smooth": {
+  "file": "toolbar/menu_vector_sculpt_sc_smooth",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|sculpt|sc_ssmooth": {
+  "file": "toolbar/menu_vector_sculpt_sc_ssmooth",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|sculpt|sc_thick": {
+  "file": "toolbar/menu_vector_sculpt_sc_thick",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|weight|w_sel": {
+  "file": "toolbar/menu_vector_weight_w_sel",
+  "w": 26,
+  "h": 26
+ },
+ "menu|bone|weight|w_paint": {
+  "file": "toolbar/menu_vector_weight_w_paint",
+  "w": 26,
+  "h": 26
+ }
+}

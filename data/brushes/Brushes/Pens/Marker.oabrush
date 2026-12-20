@@ -1,0 +1,15 @@
+{
+	"brush": {
+		"antiAliasPx": 2.5,
+		"drawPressure": false,
+		"drawSize": 0.02,
+		"drawStabilizationAmount": 0.28,
+		"name": "Round (built-in)",
+		"preset": "",
+		"randomOrder": false,
+		"rendering": 1,
+		"spacing": 0.02
+	},
+	"name": "Marker",
+	"version": 1
+}

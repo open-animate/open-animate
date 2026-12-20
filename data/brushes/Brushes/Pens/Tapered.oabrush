@@ -1,0 +1,17 @@
+{
+	"brush": {
+		"antiAliasPx": 2.5,
+		"drawEndTaper": 0.3,
+		"drawMinSize": 0,
+		"drawSize": 0.012,
+		"drawStartTaper": 0.15,
+		"drawTaperTime": true,
+		"name": "Round (built-in)",
+		"preset": "",
+		"randomOrder": false,
+		"rendering": 1,
+		"spacing": 0.02
+	},
+	"name": "Tapered",
+	"version": 1
+}
