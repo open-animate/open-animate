@@ -160,6 +160,33 @@ It gathers the libraries from Homebrew and Python into the app, checks that noth
 ad hoc. No developer vouches for it, so macOS stops the first start: System Settings > Privacy & Security > Open Anyway.
 `tools/window_check.py` opens its window and saves a picture of it.
 
+## Releases
+
+The downloads of a release are built on GitHub's own computers by `.github/workflows/release.yml`, from the source of
+one commit and with nothing kept from earlier builds. The version in `CMakeLists.txt` decides:
+
+1. Give it the next number, with `OANIM_VERSION_LABEL` "Beta 1" for a test build and empty for the release, and describe
+   that version in `CHANGELOG.md` (`tools/release_notes.py` shows how it comes out).
+2. Push to `main`. A version not released yet is built: a test build is published as a prerelease, and a release is left as
+   a draft, to try and publish by hand.
+
+The middle number goes up with new features and the last one with fixes alone: 0.2.0, then 0.2.1. A test build has the
+number of the release it leads to: 0.2.0 Beta 1.
+
+A version is never built twice: once published, its downloads stay as they are, and what is fixed gets the next number. So
+that each download's record leads to its source, `main` is only added to.
+
+## Checking a download
+
+GitHub signs a record of which commit and which run each download came from. To check one, with
+[GitHub's command line tool](https://cli.github.com):
+
+```
+gh attestation verify OpenAnimate-Setup.exe --repo open-animate/open-animate
+```
+
+It says which commit the file was built from, or fails if that run didn't make it.
+
 ## Your own scripts
 
 The app also runs Python from `%LOCALAPPDATA%\OpenAnimate\0.1\scripts`, or

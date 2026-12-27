@@ -12,6 +12,10 @@
   #error Run tools/package_windows.py
 #endif
 ; "0.1" of "0.1.0".
+; What a test build is of its version (" Beta 1"), for its name in Windows' list of apps.
+#ifndef Label
+  #define Label ""
+#endif
 #define Series Copy(Version, 1, RPos(".", Version) - 1)
 #define Name "Open Animate " + Series
 
@@ -19,7 +23,7 @@
 AppId=OpenAnimate_{#Series}
 AppName={#Name}
 AppVersion={#Version}
-AppVerName=Open Animate {#Version}
+AppVerName=Open Animate {#Version}{#Label}
 AppPublisher=Open Animate
 AppPublisherURL=https://openanimate.org
 AppSupportURL=https://openanimate.org

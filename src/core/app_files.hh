@@ -11,7 +11,7 @@
 
 namespace oanim {
 
-/* The app's version ("0.1.0", from CMakeLists.txt), and the part of it that versions installed side by side differ by
+/* The app's version ("0.1.0", or a test build's "0.2.0 Beta 1", from CMakeLists.txt), and the part of it that versions installed side by side differ by
  * ("0.1"): 0.1.1 takes 0.1.0's place, 0.2 goes beside it. */
 const char *app_version();
 const std::string &app_version_series();

@@ -24,6 +24,7 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from release_files import ROOT, new_files, shipped_files  # noqa: E402
+from release_notes import app_version  # noqa: E402
 
 BUILD = os.path.join(ROOT, "build", "bin", "RelWithDebInfo")
 OUT = os.path.join(ROOT, "build", "package")
@@ -43,8 +44,7 @@ LICENCES = {"SDL": "sdl3-src/LICENSE.txt", "Dear ImGui": "imgui-src/LICENSE.txt"
 
 
 def version():
-    text = open(os.path.join(ROOT, "CMakeLists.txt"), encoding="utf-8").read()
-    return re.search(r"project\(OpenAnimate VERSION (\d+\.\d+\.\d+)", text).group(1)
+    return app_version()[0]
 
 
 def runtime_dir():
@@ -173,7 +173,7 @@ def make_installer(folder, ver):
     if os.path.isdir(art):
         shutil.rmtree(art)
     make_art.make(art)
-    run = subprocess.run([inno(), "/Qp", "/DVersion=" + ver, "/DAppFolder=" + folder, "/DArt=" + art, "/O" + OUT,
+    run = subprocess.run([inno(), "/Qp", "/DVersion=" + ver, "/DLabel=" + (" " + app_version()[1]).rstrip(), "/DAppFolder=" + folder, "/DArt=" + art, "/O" + OUT,
                           os.path.join(ROOT, "tools", "installer", "open_animate.iss")], capture_output=True, text=True)
     if run.returncode:
         sys.exit(run.stdout + run.stderr)

@@ -5,6 +5,8 @@ cmake_minimum_required(VERSION 3.28)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Oldest macOS the app runs on")
 
 project(OpenAnimate VERSION 0.1.0 LANGUAGES C CXX)
+# What a test build is of its version: "Alpha 1", "Beta 1" or "Release Candidate 1", and so on. Empty for the release.
+set(OANIM_VERSION_LABEL "")
 if(APPLE)
   enable_language(OBJCXX)
   set(CMAKE_OBJCXX_STANDARD 20)
@@ -294,7 +296,8 @@ else()
     PkgConfig::OANIM_FFMPEG PkgConfig::OANIM_TEXT)
 endif()
 # The version, shown in the app and in the executable's properties.
-set_property(SOURCE src/core/app_files.cc APPEND PROPERTY COMPILE_DEFINITIONS OANIM_VERSION="${PROJECT_VERSION}")
+string(STRIP "${PROJECT_VERSION} ${OANIM_VERSION_LABEL}" OANIM_VERSION_SHOWN)
+set_property(SOURCE src/core/app_files.cc APPEND PROPERTY COMPILE_DEFINITIONS "OANIM_VERSION=\"${OANIM_VERSION_SHOWN}\"")
 if(WIN32)
   set_property(SOURCE src/app.rc APPEND PROPERTY COMPILE_DEFINITIONS
     OANIM_VERSION_MAJOR=${PROJECT_VERSION_MAJOR} OANIM_VERSION_MINOR=${PROJECT_VERSION_MINOR}
@@ -2055,6 +2058,8 @@ add_test(NAME splash
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_splash.py)
 add_test(NAME release_names
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_release_names.py)
+add_test(NAME release_notes
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_release_notes.py)
 add_test(NAME operator_options
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_operator_options.py)
 add_test(NAME operator_search

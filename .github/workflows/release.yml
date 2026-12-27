@@ -1,0 +1,263 @@
+# A release's downloads, each built on GitHub's own computers from the commit it names and nothing else: Windows'
+# installer, Linux's AppImage and the Mac's app. GitHub signs a record of the commit and the run each one came from, which
+# anyone can check (BUILDING.md, "Checking a download").
+#
+# The version in CMakeLists.txt decides. A push to main with a number not released yet makes that release, described by its
+# part of CHANGELOG.md (tools/release_notes.py). A test build (OANIM_VERSION_LABEL "Beta 1") is published as a prerelease;
+# a release is left as a draft, seen by nobody until it is published by hand. A push that keeps the version builds nothing. A
+# push to the release-build branch only builds, to try a change to this file.
+#
+# Everything is built from nothing each time, with no cache, and what comes from elsewhere is fixed to one version: the
+# actions and Emscripten's installer by commit, FFmpeg's source and AppImage's runtime by SHA-256.
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, release-build]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  EMSDK_VERSION: 7.0.1
+  EMSDK_COMMIT: a7c808831a666cc903fedb906c171a718cd97341
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      make: ${{ steps.version.outputs.make }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Which version this is
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 tools/release_notes.py --version)
+          tag=$(python3 tools/release_notes.py --tag)
+          python3 tools/release_notes.py
+          if [ "$GITHUB_REF" = refs/heads/release-build ]; then
+            make=trial
+          elif [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Releases are made from main"
+            exit 1
+          else
+            # What people have downloaded stays what it was: another build is another number. Only a clear "no such
+            # release" counts as not released.
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+            case "$code" in
+              200) make=nothing ;;
+              404) if [ "${tag#*-}" = "$tag" ]; then make=release; else make=prerelease; fi ;;
+              *) echo "::error::Asking about $tag gave $code"; exit 1 ;;
+            esac
+          fi
+          echo "::notice::$version: $make"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "make=$make" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    if: needs.version.outputs.make != 'nothing'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Emscripten, for the iPad page's engine
+        run: &emscripten |
+          root="$RUNNER_TEMP/emsdk"
+          if command -v cygpath > /dev/null; then root=$(cygpath -m "$root"); fi
+          py=$(command -v python3 || command -v python)
+          git clone -q --depth 1 --branch "$EMSDK_VERSION" https://github.com/emscripten-core/emsdk.git "$root"
+          [ "$(git -C "$root" rev-parse HEAD)" = "$EMSDK_COMMIT" ]
+          "$py" "$root/emsdk.py" install "$EMSDK_VERSION"
+          "$py" "$root/emsdk.py" activate "$EMSDK_VERSION"
+          echo "EMSDK=$root" >> "$GITHUB_ENV"
+      - name: Configure
+        run: |
+          python -m pip install --quiet pillow
+          cmake --version | head -1
+          cmake --preset windows -DOANIM_PYTHON_ROOT="$(cygpath -m "$pythonLocation")"
+      - name: Build
+        run: cmake --build --preset release -j 4
+      - name: Package
+        run: |
+          python tools/package_windows.py
+          mkdir out
+          cp build/package/open-animate-*-windows-x64-setup.exe out/OpenAnimate-Setup.exe
+      - name: Sign where it came from
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: out/*
+          compression-level: 0
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    if: needs.version.outputs.make != 'nothing'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      FFMPEG: ffmpeg-8.0.2.tar.xz
+      FFMPEG_SHA256: 5d16962332603c427b3d0887fc12b9166d6ee2cb1108b1865dd2d5eb06a09505
+      RUNTIME: https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+      RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Libraries
+        run: |
+          sudo apt-get update -q
+          # What BUILDING.md lists, then what the download's own FFmpeg and the packing need.
+          sudo apt-get install -qy --no-install-recommends \
+            build-essential cmake ninja-build git pkg-config python3.14-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
+            libharfbuzz-dev libfribidi-dev libfontconfig-dev libfreetype-dev \
+            libgl-dev libegl-dev libgles-dev libdrm-dev libgbm-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libwayland-dev libxkbcommon-dev libdecor-0-dev libdbus-1-dev libibus-1.0-dev libudev-dev \
+            libasound2-dev libpulse-dev \
+            nasm libx264-dev libdav1d-dev zlib1g-dev squashfs-tools desktop-file-utils
+      - name: Emscripten, for the iPad page's engine
+        run: *emscripten
+      - name: FFmpeg
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/$FFMPEG" "https://ffmpeg.org/releases/$FFMPEG"
+          echo "$FFMPEG_SHA256  $RUNNER_TEMP/$FFMPEG" | sha256sum -c
+          sh tools/build_ffmpeg_linux.sh "$RUNNER_TEMP/$FFMPEG"
+      - name: Configure
+        run: cmake --preset linux -DPython_EXECUTABLE=/usr/bin/python3.14
+      - name: Build
+        run: cmake --build --preset linux
+      - name: Package
+        run: |
+          mkdir -p build/package out
+          curl -fsSLo build/package/runtime-x86_64 "$RUNTIME"
+          echo "$RUNTIME_SHA256  build/package/runtime-x86_64" | sha256sum -c
+          /usr/bin/python3.14 tools/package_linux.py
+          cp build/package/open-animate-*-linux-x86_64.AppImage out/OpenAnimate-x86_64.AppImage
+      - name: Sign where it came from
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: out/*
+          compression-level: 0
+          if-no-files-found: error
+
+  mac:
+    needs: version
+    if: needs.version.outputs.make != 'nothing'
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Libraries
+        run: |
+          brew install ffmpeg harfbuzz fribidi fontconfig freetype python@3.14
+          brew list --versions ffmpeg harfbuzz fribidi fontconfig freetype python@3.14
+      - name: Emscripten, for the iPad page's engine
+        run: *emscripten
+      - name: Configure
+        run: cmake --preset mac
+      - name: Build
+        run: cmake --build --preset mac
+      - name: Package
+        run: |
+          "$(brew --prefix python@3.14)/bin/python3.14" tools/package_mac.py
+          mkdir out
+          cp build/package/open-animate-*-mac-arm64.zip out/OpenAnimate-Mac.zip
+      - name: Sign where it came from
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac
+          path: out/*
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    needs: [version, windows, linux, mac]
+    if: contains(fromJSON('["prerelease", "release"]'), needs.version.outputs.make)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      MAKE: ${{ needs.version.outputs.make }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - name: The release
+        run: |
+          python3 tools/release_notes.py > notes.md
+          cd out
+          sha256sum OpenAnimate-Setup.exe OpenAnimate-x86_64.AppImage OpenAnimate-Mac.zip | tee SHA256SUMS.txt
+          # (A draft left from an earlier run makes way for this one.)
+          for id in $(gh api "repos/$GH_REPO/releases" --paginate \
+              --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id"); do
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done
+          # A prerelease is never the latest: the website's buttons go to the latest.
+          if [ "$MAKE" = prerelease ]; then kind="--prerelease --latest=false"; else kind=--draft; fi
+          gh release create "$TAG" $kind --target "$GITHUB_SHA" --title "Open Animate $VERSION" \
+            --notes-file ../notes.md *
