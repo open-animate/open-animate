@@ -1,0 +1,24 @@
+{
+	"author": "David Revoy",
+	"brush": {
+		"antiAliasPx": 1.6,
+		"drawMinOpacity": 0.3,
+		"drawMinSize": 0.4,
+		"drawOpacityPressure": true,
+		"drawSize": 0.12,
+		"drawStabilizationAmount": 0.17,
+		"flow": 0.35,
+		"grain": true,
+		"grainDepth": 1.0,
+		"grainName": "Rough Paper",
+		"grainScale": 0.25,
+		"jitter": 6.2831853,
+		"name": "Sparse Chalk",
+		"preset": "",
+		"randomOrder": true,
+		"spacing": 0.1
+	},
+	"licence": "CC0 (public domain)",
+	"name": "Soft Charcoal",
+	"version": 1
+}

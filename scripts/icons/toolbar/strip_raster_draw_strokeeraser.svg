@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="37" viewBox="104 248 44 37">
+<!-- raster: draw strokeeraser, strip button -->
+<g data-layer="mono" data-mono="#d2acb0"><g transform="matrix(1.5 0 0 1.5 114 255)"> <g transform="translate(3.529 12.471) rotate(-45)" stroke-linejoin="round" stroke-linecap="round"><rect x="0" y="-2.376" width="12.420" height="4.752" rx="1.485" fill="#fff"/><path d="M4.320 -3.676L4.320 3.676" stroke="#000" stroke-width="0.7"/></g> </g></g>
+<g data-layer="mono" data-mono="#e6e6e6"><g transform="matrix(1.5 0 0 1.5 114 255)"> <g transform="translate(3.529 12.471) rotate(-45)"><path d="M3.97 -2.376 H1.485 A1.485 1.485 0 0 0 0 -0.891 V0.891 A1.485 1.485 0 0 0 1.485 2.376 H3.97 Z" fill="#fff"/></g> </g></g>
+</svg>

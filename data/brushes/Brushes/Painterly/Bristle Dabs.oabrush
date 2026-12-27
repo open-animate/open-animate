@@ -1,0 +1,22 @@
+{
+	"author": "David Revoy",
+	"brush": {
+		"align": true,
+		"antiAliasPx": 1.6,
+		"drawMinSize": 0.4,
+		"drawSize": 0.16,
+		"drawStabilizationAmount": 0.17,
+		"jitter": 0.35,
+		"name": "Bristle Dab",
+		"opacityJitter": 0.4,
+		"preset": "",
+		"randomOrder": true,
+		"scatter": 0.3,
+		"sizeJitter": 0.3,
+		"spacing": 0.09,
+		"tipAngle": 1.570796325
+	},
+	"licence": "CC0 (public domain)",
+	"name": "Bristle Dabs",
+	"version": 1
+}

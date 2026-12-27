@@ -1,0 +1,28 @@
+{
+	"author": "David Revoy",
+	"brush": {
+		"align": true,
+		"antiAliasPx": 1.6,
+		"drawMinOpacity": 0.3,
+		"drawMinSize": 0.4,
+		"drawOpacityPressure": true,
+		"drawSize": 0.15,
+		"drawStabilizationAmount": 0.17,
+		"flow": 0.8,
+		"grain": true,
+		"grainDepth": 0.35,
+		"grainName": "Rough Canvas",
+		"grainScale": 0.25,
+		"jitter": 0.35,
+		"name": "Dry Paint",
+		"opacityJitter": 0.5,
+		"preset": "",
+		"randomOrder": false,
+		"scatter": 0.12,
+		"sizeJitter": 0.4,
+		"spacing": 0.17
+	},
+	"licence": "CC0 (public domain)",
+	"name": "Dry Paint",
+	"version": 1
+}

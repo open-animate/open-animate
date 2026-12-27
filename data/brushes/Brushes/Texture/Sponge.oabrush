@@ -1,0 +1,18 @@
+{
+	"author": "David Revoy",
+	"brush": {
+		"antiAliasPx": 1.6,
+		"drawMinSize": 0.4,
+		"drawSize": 0.16,
+		"drawStabilizationAmount": 0.17,
+		"jitter": 6.2831853,
+		"name": "Sponge",
+		"opacityJitter": 0.4,
+		"preset": "",
+		"randomOrder": true,
+		"spacing": 0.3
+	},
+	"licence": "CC0 (public domain)",
+	"name": "Sponge",
+	"version": 1
+}

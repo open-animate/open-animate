@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26">
+<!-- raster: draw menu row bucket -->
+<g data-layer="mono" data-mono="#e6e6e6"><g transform="matrix(1.313 0 0 1.313 3 3)"> <g fill="#fff" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(16 0) scale(-1 1)"><g transform="translate(8 8) scale(1.32) translate(-8.2 -6.85)"><path d="M4.89 6.85L8.85 2.89L12.81 6.85L8.85 10.81Z" fill="none" stroke="#fff" stroke-width="1.2"/><path d="M8.05 3.69V2.3a0.8 0.8 0 0 1 1.6 0V3.69" fill="none" stroke="#fff" stroke-width="1"/></g></g></g> </g></g>
+<g data-layer="mono" data-mono="#d2acb0"><g transform="matrix(1.313 0 0 1.313 3 3)"> <g fill="#fff" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(16 0) scale(-1 1)"><g transform="translate(8 8) scale(1.32) translate(-8.2 -6.85)"><path d="M6.60 7.00L11.10 7.00L8.85 9.25Z"/><path d="M4.6 8.04C4.6 8.04 3.00 9.64 3.00 10.60A1.6 1.6 0 0 0 6.20 10.60C6.20 9.64 4.6 8.04 4.6 8.04Z"/></g></g></g> </g></g>
+</svg>

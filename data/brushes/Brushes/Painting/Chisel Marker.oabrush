@@ -1,0 +1,19 @@
+{
+	"brush": {
+		"antiAliasPx": 2.5,
+		"drawEndTaper": 0.043,
+		"drawMinSize": 0.5,
+		"drawNibAngle": 90.0,
+		"drawNibDirection": 0.49,
+		"drawSize": 0.008,
+		"drawStabilizationAmount": 0.23,
+		"drawStartTaper": 0.252,
+		"name": "Round (built-in)",
+		"preset": "",
+		"randomOrder": false,
+		"rendering": 1,
+		"spacing": 0.02
+	},
+	"name": "Chisel Marker",
+	"version": 1
+}

@@ -1,0 +1,22 @@
+{
+	"brush": {
+		"antiAliasPx": 2.5,
+		"drawMinOpacity": 0.02,
+		"drawMinSize": 0.46,
+		"drawOpacityPressure": true,
+		"drawSize": 0.08,
+		"drawStabilizationAmount": 0.0,
+		"falloff": 1,
+		"name": "Round (built-in)",
+		"preset": "",
+		"randomOrder": false,
+		"rasterMode": 1,
+		"rasterPressure": 0.6,
+		"rasterPull": 0.58,
+		"rasterStrength": 0.8,
+		"rasterWetness": 0.58,
+		"spacing": 0.05
+	},
+	"name": "Smudging Brush",
+	"version": 1
+}

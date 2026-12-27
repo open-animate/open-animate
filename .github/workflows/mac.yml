@@ -1,0 +1,87 @@
+# The Mac version, built on GitHub's Macs: on a push to the mac-build branch, or by hand. Mac minutes cost more than
+# Linux ones, so nothing else starts it, a newer push ends the run before it, and what was built is kept for the next.
+name: Mac
+
+on:
+  push:
+    branches: [mac-build]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Libraries
+        run: |
+          brew install ffmpeg harfbuzz fribidi fontconfig freetype python@3.14
+          sw_vers; uname -m; clang++ --version | head -1; cmake --version | head -1; ninja --version
+          brew list --versions ffmpeg harfbuzz fribidi fontconfig freetype python@3.14
+
+      - name: What the last run built
+        uses: actions/cache/restore@v4
+        with:
+          path: build
+          key: mac-build-${{ github.run_id }}
+          restore-keys: mac-build-
+
+      - name: Configure
+        run: |
+          python3 tools/build_times.py restore
+          cmake --preset mac
+
+      - name: Build
+        run: cmake --build --preset mac -- -k 0
+
+      - name: Keep what was built
+        if: always()
+        run: python3 tools/build_times.py save
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            build
+            !build/package
+          key: mac-build-${{ github.run_id }}
+
+      - name: Package
+        run: |
+          "$(brew --prefix python@3.14)/bin/python3.14" tools/package_mac.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: open-animate-mac
+          path: build/package/*.zip
+          compression-level: 0
+
+      - name: The window
+        if: always()
+        timeout-minutes: 6
+        continue-on-error: true
+        run: |
+          python3 tools/window_check.py "build/package/Open Animate.app/Contents/MacOS/OpenAnimate" build/window.png \
+            render_target_pool traced_coverage_blend_window gradient_paint line_blend camera_view placed_images
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-picture
+          path: build/window.png
+          if-no-files-found: ignore
+
+      - name: Tests
+        if: always()
+        timeout-minutes: 12
+        run: ctest --preset mac -j 4 --timeout 360

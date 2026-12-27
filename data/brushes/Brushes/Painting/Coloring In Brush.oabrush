@@ -1,0 +1,22 @@
+{
+	"brush": {
+		"antiAliasPx": 2.5,
+		"align": true,
+		"drawEndTaper": 0.426,
+		"drawMinSize": 0.05,
+		"drawSize": 0.012,
+		"drawStabilizationAmount": 0.17,
+		"drawStartTaper": 0.576,
+		"drawTiltOpacity": 0.11,
+		"drawTiltSize": 0.42,
+		"falloff": 8,
+		"falloffCurve": [[0, 1, 0, 0, 0.2, 0, true], [0.6, 1, -0.2, 0, 0.133333, 0, true], [1, 0, -0.133333, 0, 0, 0, true]],
+		"name": "Round (built-in)",
+		"opacityJitter": 0.49,
+		"preset": "",
+		"randomOrder": false,
+		"spacing": 0.08
+	},
+	"name": "Coloring In Brush",
+	"version": 1
+}

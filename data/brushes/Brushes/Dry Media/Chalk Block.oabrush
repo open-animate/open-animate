@@ -1,0 +1,24 @@
+{
+	"author": "David Revoy",
+	"brush": {
+		"align": true,
+		"antiAliasPx": 1.6,
+		"drawMinOpacity": 0.3,
+		"drawMinSize": 0.4,
+		"drawOpacityPressure": true,
+		"drawSize": 0.1,
+		"drawStabilizationAmount": 0.17,
+		"grain": true,
+		"grainDepth": 0.25,
+		"grainName": "Rough Paper",
+		"grainScale": 0.25,
+		"jitter": 0.25,
+		"name": "Chalk Block",
+		"preset": "",
+		"randomOrder": true,
+		"spacing": 0.3
+	},
+	"licence": "CC0 (public domain)",
+	"name": "Chalk Block",
+	"version": 1
+}

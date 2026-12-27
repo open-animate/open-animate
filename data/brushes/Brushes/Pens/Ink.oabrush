@@ -1,0 +1,14 @@
+{
+	"brush": {
+		"antiAliasPx": 2.5,
+		"drawMinSize": 0,
+		"drawSize": 0.008,
+		"name": "Round (built-in)",
+		"preset": "",
+		"randomOrder": false,
+		"rendering": 1,
+		"spacing": 0.02
+	},
+	"name": "Ink",
+	"version": 1
+}

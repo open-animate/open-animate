@@ -1,0 +1,22 @@
+{
+	"author": "David Revoy",
+	"brush": {
+		"antiAliasPx": 1.6,
+		"drawMinOpacity": 0.3,
+		"drawMinSize": 0.4,
+		"drawOpacityPressure": true,
+		"drawSize": 0.12,
+		"drawStabilizationAmount": 0.17,
+		"grain": true,
+		"grainName": "Rough Canvas",
+		"grainScale": 0.25,
+		"jitter": 0.5,
+		"name": "Dabbed Paint",
+		"preset": "",
+		"randomOrder": true,
+		"spacing": 0.08
+	},
+	"licence": "CC0 (public domain)",
+	"name": "Canvas Rub",
+	"version": 1
+}

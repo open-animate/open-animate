@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+<!-- The colour picker's square page: white to a colour across and down to dark, about as tall as the letters on the buttons beside it. -->
+<defs><linearGradient id="picker_square_across" gradientUnits="userSpaceOnUse" x1="3.2" y1="0" x2="12.8" y2="0"><stop offset="0.08" stop-color="#ffffff"/><stop offset="0.95" stop-color="#f07a75"/></linearGradient><linearGradient id="picker_square_down" gradientUnits="userSpaceOnUse" x1="0" y1="3.2" x2="0" y2="12.8"><stop offset="0.15" stop-color="#46383b" stop-opacity="0"/><stop offset="1" stop-color="#46383b"/></linearGradient></defs>
+<g data-layer="colour"><rect x="3.2" y="3.2" width="9.6" height="9.6" rx="1.5" fill="url(#picker_square_across)"/><rect x="3.2" y="3.2" width="9.6" height="9.6" rx="1.5" fill="url(#picker_square_down)"/></g>
+</svg>

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="37" viewBox="55 363 44 37">
+<!-- bone: weight w_paint, strip button -->
+<defs><linearGradient id="g0" gradientUnits="userSpaceOnUse" x1="66.04" y1="0" x2="87.96" y2="0"><stop offset="0" stop-color="#465eca"/><stop offset="0.5" stop-color="#52be52"/><stop offset="1" stop-color="#ca4646"/></linearGradient></defs>
+<g data-layer="colour"><path fill="none" stroke="url(#g0)" stroke-width="4.384" stroke-linecap="round" stroke-linejoin="round" d="M66.942 389.495C73.132 384.079 79.579 393.75 87.058 387.947"/><path fill="#e6e6e6" d="M73.776 384.079L75.286 379.68L82.639 372.328L85.527 375.216L78.175 382.569Z"/><path fill="#e6e6e6" d="M83.23 371.737L84.805 370.162L87.694 373.05L86.118 374.626Z"/><path fill="#ffffff" d="M73.776 384.079L75.286 379.68L78.175 382.569Z"/></g>
+</svg>

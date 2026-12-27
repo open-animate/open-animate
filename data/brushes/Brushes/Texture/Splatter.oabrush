@@ -1,0 +1,20 @@
+{
+	"author": "David Revoy",
+	"brush": {
+		"antiAliasPx": 1.6,
+		"drawMinSize": 0.4,
+		"drawSize": 0.2,
+		"drawStabilizationAmount": 0.17,
+		"jitter": 6.2831853,
+		"name": "Splats",
+		"preset": "",
+		"randomOrder": true,
+		"scatter": 0.4,
+		"scatterBoth": true,
+		"sizeJitter": 0.5,
+		"spacing": 0.6
+	},
+	"licence": "CC0 (public domain)",
+	"name": "Splatter",
+	"version": 1
+}

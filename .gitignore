@@ -1,0 +1,22 @@
+# Build output
+/build/
+/out/
+# The iPad page's engine, built by tools/build_web_engine.py
+/scripts/ipad/oa_engine.js
+/scripts/ipad/oa_engine.wasm
+
+# Working files that are never published (tools/release_files.py); only the plan and mockups are kept in git
+/private/*
+!/private/docs/
+
+# IDE state
+/.vs/
+/.vscode/
+*.user
+
+# Python
+__pycache__/
+*.pyc
+
+# ImGui layout file written at runtime
+imgui.ini

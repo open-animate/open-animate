@@ -1,0 +1,19 @@
+{
+	"author": "David Revoy",
+	"brush": {
+		"antiAliasPx": 1.6,
+		"drawMinSize": 0.4,
+		"drawSize": 0.18,
+		"drawStabilizationAmount": 0.17,
+		"jitter": 1.2,
+		"name": "Leaves",
+		"preset": "",
+		"randomOrder": true,
+		"scatter": 0.12,
+		"sizeJitter": 0.35,
+		"spacing": 0.42
+	},
+	"licence": "CC0 (public domain)",
+	"name": "Leaves",
+	"version": 1
+}

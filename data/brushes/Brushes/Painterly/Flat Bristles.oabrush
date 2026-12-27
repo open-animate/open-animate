@@ -1,0 +1,19 @@
+{
+	"author": "David Revoy",
+	"brush": {
+		"align": true,
+		"antiAliasPx": 1.6,
+		"drawMinOpacity": 0.3,
+		"drawMinSize": 0.4,
+		"drawOpacityPressure": true,
+		"drawSize": 0.09,
+		"drawStabilizationAmount": 0.17,
+		"name": "Flat Bristles",
+		"preset": "",
+		"randomOrder": false,
+		"spacing": 0.03
+	},
+	"licence": "CC0 (public domain)",
+	"name": "Flat Bristles",
+	"version": 1
+}

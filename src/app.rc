@@ -1,0 +1,36 @@
+/* The app's icon: the first icon in the executable is the one Explorer, shortcuts and the taskbar show, and SDL
+ * gives it to every window it opens. Made from data/icon/open_animate.svg by tools/make_app_icon.py. */
+1 ICON "../data/icon/open_animate.ico"
+/* The icons Explorer gives Open Animate's files (the installer points at them). Made from scripts/icons. */
+2 ICON "../data/icon/oanim_file.ico"
+3 ICON "../data/icon/oabrushes_file.ico"
+
+#define TEXT_(x) #x
+#define TEXT(x) TEXT_(x)
+#define VERSION_TEXT TEXT(OANIM_VERSION_MAJOR) "." TEXT(OANIM_VERSION_MINOR) "." TEXT(OANIM_VERSION_PATCH)
+
+/* What Explorer shows in Properties > Details, and the name in Open With. */
+1 VERSIONINFO
+FILEVERSION OANIM_VERSION_MAJOR, OANIM_VERSION_MINOR, OANIM_VERSION_PATCH, 0
+PRODUCTVERSION OANIM_VERSION_MAJOR, OANIM_VERSION_MINOR, OANIM_VERSION_PATCH, 0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Open Animate"
+      VALUE "FileDescription", "Open Animate"
+      VALUE "FileVersion", VERSION_TEXT
+      VALUE "LegalCopyright", "GNU General Public License, version 3 or later"
+      VALUE "OriginalFilename", "OpenAnimate.exe"
+      VALUE "ProductName", "Open Animate"
+      VALUE "ProductVersion", VERSION_TEXT
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
