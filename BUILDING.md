@@ -104,7 +104,7 @@ On a Linux computer with no screen (over SSH, or a build server), `quit_renderer
 
 ## What the Mac leaves out
 
-What Linux leaves out, and in place of an installer its download is an app in a zip. Its OpenGL has no compute shaders
+What Linux leaves out, and in place of an installer its download is an app in a disk image (.dmg). Its OpenGL has no compute shaders
 and no fragment shader interlock: gradients and glazes are drawn the other ways the app has. Cmd works as Ctrl does, but
 for the few shortcuts macOS uses itself (`src/wm/mac_keys.hh`).
 
@@ -153,7 +153,7 @@ on an older system.
 ## The Mac app
 
 ```
-"$(brew --prefix python@3.14)/bin/python3.14" tools/package_mac.py   # Open Animate.app in a zip, in build/package
+"$(brew --prefix python@3.14)/bin/python3.14" tools/package_mac.py   # Open Animate.app in a .dmg, in build/package
 ```
 
 It gathers the libraries from Homebrew and Python into the app, checks that nothing in it looks outside it, and signs it

@@ -20,7 +20,15 @@ DOWNLOADS = """## Downloads
 
 - **Windows** 10 or 11: `OpenAnimate-Setup.exe`
 - **Linux**, as new as Ubuntu 26.04: `OpenAnimate-x86_64.AppImage`
-- **Mac** with Apple silicon, macOS 15 or later: `OpenAnimate-Mac.zip`
+- **Mac** with Apple silicon, macOS 15 or later: `OpenAnimate-Mac.dmg`
+
+**The first start on a Mac:** open the `.dmg` and drag Open Animate onto Applications. macOS blocks new apps it doesn't know yet, so:
+
+1. Start Open Animate from Applications, and close the warning.
+2. Go to System Settings > Privacy & Security, scroll down, and click **Open Anyway**.
+3. Click it again when macOS asks, and enter your password.
+
+It is only needed once.
 """
 
 

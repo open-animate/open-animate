@@ -44,6 +44,7 @@ run = {"GITHUB_RUN_ID": "7", "GITHUB_REPOSITORY": "a/b", "GITHUB_SHA": "c0ffee",
 said = release_notes.notes("1.2.10", LOG, run)
 assert said.startswith("- Ten.\n\n## Downloads"), said
 assert "https://github.com/a/b/actions/runs/7" in said and "c0ffee" in said and "--repo a/b" in said, said
+assert "OpenAnimate-Mac.dmg" in said and "Open Anyway" in said, said
 assert "actions/runs" not in release_notes.notes("1.2.10", LOG, {})
 
 # A test build's version, its tag and its own part of the changelog

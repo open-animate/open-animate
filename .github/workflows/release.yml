@@ -214,7 +214,7 @@ jobs:
         run: |
           "$(brew --prefix python@3.14)/bin/python3.14" tools/package_mac.py
           mkdir out
-          cp build/package/open-animate-*-mac-arm64.zip out/OpenAnimate-Mac.zip
+          cp build/package/open-animate-*-mac-arm64.dmg out/OpenAnimate-Mac.dmg
       - name: Sign where it came from
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -251,7 +251,7 @@ jobs:
         run: |
           python3 tools/release_notes.py > notes.md
           cd out
-          sha256sum OpenAnimate-Setup.exe OpenAnimate-x86_64.AppImage OpenAnimate-Mac.zip | tee SHA256SUMS.txt
+          sha256sum OpenAnimate-Setup.exe OpenAnimate-x86_64.AppImage OpenAnimate-Mac.dmg | tee SHA256SUMS.txt
           # (A draft left from an earlier run makes way for this one.)
           for id in $(gh api "repos/$GH_REPO/releases" --paginate \
               --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id"); do

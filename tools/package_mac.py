@@ -1,6 +1,7 @@
-"""Makes the Mac's download from a finished build on a Mac: `Open Animate.app`, which holds everything it needs, in a zip.
+"""Makes the Mac's download from a finished build on a Mac: `Open Animate.app`, which holds everything it needs, in a
+disk image (.dmg) that opens on the app beside a shortcut to Applications, one to be dragged onto the other.
 
-    python3 tools/package_mac.py              the app and its zip, in build/package
+    python3 tools/package_mac.py              the app and its disk image, in build/package
     python3 tools/package_mac.py --app        the app alone
 
 The app holds the program, every library it loads that isn't macOS's own (Homebrew's, theirs included, each made to look
@@ -20,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import package_windows  # noqa: E402
@@ -242,6 +244,44 @@ def check_app(app):
         sys.exit("The packaged app doesn't start (exit code %d)" % got.returncode)
 
 
+def make_dmg(app, path):
+    """The disk image: the app and a shortcut to Applications."""
+    held = os.path.join(OUT, "dmg")
+    if os.path.isdir(held):
+        shutil.rmtree(held)
+    os.makedirs(held)
+    # (ditto keeps the app's links and signature as they are.)
+    run("ditto", app, os.path.join(held, os.path.basename(app)))
+    os.symlink("/Applications", os.path.join(held, "Applications"))
+    for go in range(5):
+        got = subprocess.run(["hdiutil", "create", "-volname", "Open Animate", "-srcfolder", held, "-fs", "HFS+", "-format",
+                              "UDZO", "-imagekey", "zlib-level=9", "-ov", path], capture_output=True, text=True)
+        if got.returncode == 0:
+            break
+        # (Something of macOS's own, looking at the new disk, can hold it for a moment: "Resource busy".)
+        print(got.stderr.strip())
+        time.sleep(5 * (go + 1))
+    else:
+        sys.exit("hdiutil couldn't make the disk image")
+    shutil.rmtree(held)
+
+
+def check_dmg(path):
+    """Opened as whoever downloads it does, the disk holds the shortcut and the app, whole and starting from there."""
+    run("hdiutil", "verify", path)
+    disk = os.path.join(OUT, "disk")
+    os.makedirs(disk, exist_ok=True)
+    run("hdiutil", "attach", path, "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", disk)
+    try:
+        if os.readlink(os.path.join(disk, "Applications")) != "/Applications":
+            sys.exit("The disk image's shortcut goes elsewhere")
+        app = os.path.join(disk, "Open Animate.app")
+        run("codesign", "--verify", "--deep", "--strict", app)
+        check_app(app)
+    finally:
+        subprocess.run(["hdiutil", "detach", disk, "-force"], capture_output=True)
+
+
 def main():
     app = os.path.join(OUT, "Open Animate.app")
     print("Gathering", app)
@@ -250,10 +290,11 @@ def main():
     check_app(app)
     if "--app" in sys.argv:
         return
-    path = os.path.join(OUT, "open-animate-%s-mac-%s.zip" % (version(), os.uname().machine))
+    path = os.path.join(OUT, "open-animate-%s-mac-%s.dmg" % (version(), os.uname().machine))
     if os.path.exists(path):
         os.remove(path)
-    run("ditto", "-c", "-k", "--keepParent", app, path)
+    make_dmg(app, path)
+    check_dmg(path)
     print("  %s  %.1f MB" % (os.path.basename(path), os.path.getsize(path) / 1e6))
 
 
