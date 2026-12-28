@@ -5,9 +5,11 @@ goes from end to end; from another layer's line art, and in an action both layer
 Run with:  OpenAnimate --background --python tests/test_fill_bucket_keys.py
 """
 
+import json
 import math
 import os
 import tempfile
+import zipfile
 
 import oanim
 
@@ -206,5 +208,37 @@ with tempfile.TemporaryDirectory() as folder:
         assert ops.anim.action_set(name="wave") == {"FINISHED"}
         check(("the action", opened), by_name("Colour"), by_name("Art"))
         assert ops.anim.action_set(name="") == {"FINISHED"}
+
+# --- Frame 0 is the setup the fill's keys are changes from: nothing is keyed off it there -----------------------------------------
+art = fresh()
+oanim.wm.set_draw(line_width=0.02)
+art.add_primitive("CIRCLE", [(-0.35, -0.35), (0.35, 0.35)], fill=False)
+ops.mesh.select_none()
+line(art, [(-0.6, -0.1), (0.0, 0.1), (0.6, -0.05)], sharp=False)
+pose(art, 10, [1, 2, art.point_count - 2], turn=30, move=(0.08, 0.03))
+doc.frame_current = 0
+assert bucket(0.0, 0.2) == {"FINISHED"}
+with tempfile.TemporaryDirectory() as folder:
+    path = os.path.join(folder, "zero.oanim")
+    assert ops.wm.save_copy(filepath=path) == {"FINISHED"}
+    with zipfile.ZipFile(path) as z:
+        saved = json.loads(z.read("document.json"))
+
+
+def frame_zero_keys(node, name=""):
+    """Every value keyed on frame 0 for a point or a handle, wherever it is in the file."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from frame_zero_keys(value, key)
+    elif isinstance(node, list):
+        for item in node:
+            if name in ("handle_in_keys", "handle_out_keys", "pos_keys") and isinstance(item, dict) and item.get("frame") == 0:
+                yield name, item["value"]
+            else:
+                yield from frame_zero_keys(item, name)
+
+
+zeros = list(frame_zero_keys(saved))
+assert zeros and all(math.hypot(*value) == 0.0 for _, value in zeros), [z for z in zeros if math.hypot(*z[1])]
 
 print("test_fill_bucket_keys: ok")

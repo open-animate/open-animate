@@ -409,7 +409,17 @@ RuleColor color_readable(RuleColor c, uint32_t back, float ratio)
   }
   if (!reached) {
     /* Out of reach: the end that reads best, as near as it can get. */
-    best_l = color_contrast(at(1.0f), back) >= color_contrast(at(0.0f), back) ? 1.0f : 0.0f;
+    best_l = color_contrast(0xFFFFFF, back) >= color_contrast(0x000000, back) ? 1.0f : 0.0f;
+    /* A strong hue isn't white or black even there: it gives up as much of itself as `ratio` takes. */
+    const auto faded = [&](float keep) { return rgb_of_lab({best_l, x.a * keep, x.b * keep}); };
+    float keep = 0.0f, lost = 1.0f;
+    if (color_contrast(faded(0.0f), back) >= ratio) {
+      for (int i = 0; i < 24; i++) {
+        const float mid = (keep + lost) * 0.5f;
+        (color_contrast(faded(mid), back) >= ratio ? keep : lost) = mid;
+      }
+    }
+    return {faded(keep), c.alpha};
   }
   return {at(best_l), c.alpha};
 }

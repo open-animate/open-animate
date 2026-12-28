@@ -81,6 +81,32 @@ ops.armature.select_none()
 named("Rig").select_bone("Up")
 assert ops.armature.apply_selected_as_rest() == DONE
 same(was, shown((6, 12)), "a new rest pose moved the drawing")
+assert "stops playing" not in oanim.wm.banner_report()[3], "Side still goes along its line"
+
+# The pose a fix is made for made the rest: its bones are at rest all along its line then, so it never plays, and the status bar says
+# so. The pose of another frame leaves it playing.
+for frame, stops in ((12, True), (6, False)):
+    rig(("Up", 0, ""), ("Lo", 1, "Up"), ("Side", 6, ""))
+    for f, turn in ((6, 0.4), (12, -0.6)):
+        doc.frame_current = f
+        named("Rig").bone_set("Up", angle=turn)
+        named("Rig").bone_set("Side", angle=turn * 2)
+    layers.active = named("Rig")
+    ops.armature.select_none()
+    assert ops.armature.bone_fix_new(bones="Up,Side") == DONE
+    name = named("Rig").bone_fixes[0]["name"]
+    doc.frame_current = 1
+    named("Rig").bone_set("Lo", angle=-0.9)
+    leave()
+    doc.frame_current = frame
+    layers.active = named("Rig")
+    ops.armature.select_none()
+    last = oanim.wm.banner_report()
+    assert ops.armature.apply_pose_as_rest() == DONE
+    said = oanim.wm.banner_report()[3] if oanim.wm.banner_report() != last else ""
+    assert ("The fix " + name + " stops playing" in said) == stops, (frame, said)
+    doc.frame_current = 12
+    assert (named("Rig").bone_fixes[0]["strength"] < 0.01) or not stops, (frame, named("Rig").bone_fixes)
 
 # --- A group let go of its bone, the fix following a knob --------------------------------------------------------------------
 rig(("A", 0, ""), ("B", 2, ""), ("K", 4, ""))

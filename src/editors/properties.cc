@@ -10,6 +10,7 @@
 #include <SDL3/SDL_opengl.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <climits>
 #include <cstring>
@@ -40,14 +41,17 @@
 #include "ui/icons.hh"
 #include "data/camera.hh"
 #include "data/bones.hh"
+#include "data/color_pick.hh"
 #include "data/document.hh"
 #include "data/fill_area.hh"
 #include "data/media_layer.hh"
 #include "editors/header_row.hh"
 #include "editors/editors.hh"
+#include "assets/brush_presets.hh"
 #include "assets/brushes.hh"
 #include "core/id_text.hh"
 #include "editors/brush_editor.hh"
+#include "editors/color_picker.hh"
 #include "editors/controller_thumbnails.hh"
 #include "editors/overlay_contrast.hh"
 #include "editors/ui.hh"
@@ -110,7 +114,8 @@ static void document_tab(Context &C)
       /* A padlock: shut when linked, open when not. */
       ui_icon_centered(ImGui::GetWindowDrawList(), on ? "lock_on" : "lock_off",
                        ImVec2(at.x + h * 0.5f, at.y + h * 0.5f), std::round(ui_space(16.0f)),
-                       ImGui::GetColorU32(ImGuiCol_Text));
+                       on ? ui_col(UiColor::AccentButtonsOn) :
+                            ImGui::GetColorU32(ImGuiCol_Text));
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
         ImGui::SetTooltip(on ? "Linked: width and height keep their ratio (click to unlink)"
                              : "Link width and height, keeping the ratio");
@@ -415,6 +420,7 @@ static void bone_collections_panel(Context &C, Layer &armature)
     ImGui::SetTooltip("Put a collection on this panel, or make a new one");
   }
   if (ImGui::BeginPopup("##collection_put")) {
+    ui_popup_is_menu();
     std::string put;
     bool fresh = false;
     if (ui_collection_list(doc, "put",
@@ -565,7 +571,8 @@ static void own_action_row(Context &C, Layer &armature, const std::string &now, 
     ImGui::PopStyleColor();
   }
   pencil_icon(ImGui::GetWindowDrawList(), ImVec2(at.x + h * 0.5f, at.y + h * 0.5f), h * 0.5f,
-              ImGui::GetColorU32(ImGuiCol_Text));
+              open ? ui_col(UiColor::AccentButtonsOn) :
+                     ImGui::GetColorU32(ImGuiCol_Text));
   if (clicked) {
     operator_call(C, "anim.action_set", {{"layer", std::to_string(armature.id)}, {"name", open ? std::string() : now}});
   }
@@ -718,6 +725,7 @@ static void collection_chips(Context &C, const std::vector<uint64_t> &ids, const
     ImGui::RenderArrow(dl, ImVec2(at.x + avail - pad - h * 0.45f, at.y + h * 0.28f), text, ImGuiDir_Down, 0.7f);
   }
   if (ImGui::BeginPopup("##collection_chip_add")) {
+    ui_popup_is_menu();
     std::string name;
     bool fresh = false;
     if (ui_collection_list(doc, "chip",
@@ -1060,7 +1068,7 @@ static void bone_relations_panel(Context &C, Layer &armature)
     ImGui::EndCombo();
   }
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
-    ImGui::SetTooltip(setup ? "The bone this one hangs from; it stays where it is"
+    ImGui::SetTooltip(setup ? "The bone this one hangs from. It stays where it is, set here or as that bone is moved in Edit"
                             : setup_only_text(*C.document, "change the parent").c_str());
   }
   ImGui::SameLine(0, 2);
@@ -1194,9 +1202,12 @@ static void bone_relations_panel(Context &C, Layer &armature)
   }
 
   ui_group_gap();
-  /* Under a 2 Axis Controller: from its knob (moving and turning with it), or riding the box. */
-  if (parent && bone_is_controller(*parent)) {
-    active = bone_find(armature, own);
+  /* Under a 2 Axis Controller, one of a bone layer around it too: from its knob (moving and turning with it), or riding
+   * the box. */
+  active = bone_find(armature, own);
+  const Layer *around = active->outer_bone != 0 ? layer_find(*C.document, active->outer_layer) : nullptr;
+  const Bone *hung = around ? bone_find(*around, active->outer_bone) : parent;
+  if (hung && bone_is_controller(*hung)) {
     ui_checks_row();
     bool follow = active->follow_knob;
     if (ui_checkbox("Follow Knob", &follow)) {
@@ -1346,6 +1357,18 @@ static std::string controller_place_label(const Bone &knob, float2 at)
  * it, the spot the knob is on (its name, to rename it) or where the knob is. */
 static void controller_spots_panel_body(Context &C, Layer &armature, const Bone &knob);
 
+/* The UI frame the spots were last drawn in, and whether one of them is shown in the viewports. */
+static int g_spots_drawn = -1;
+static bool g_spots_previewing = false;
+
+void controller_spots_preview_check()
+{
+  if (g_spots_previewing && g_spots_drawn != ImGui::GetFrameCount()) {
+    controller_preview_clear();
+    g_spots_previewing = false;
+  }
+}
+
 static void controller_spots_panel(Context &C, Layer &armature, const Bone &knob)
 {
   if (!ui_collapsing_header("Spots", true)) {
@@ -1353,6 +1376,7 @@ static void controller_spots_panel(Context &C, Layer &armature, const Bone &knob
     return;
   }
   ImGui::PushID("##controller_spots_panel");
+  g_spots_drawn = ImGui::GetFrameCount();
   controller_spots_panel_body(C, armature, knob);
   ImGui::PopID();
 }
@@ -1490,6 +1514,7 @@ static void controller_spots_panel_body(Context &C, Layer &armature, const Bone 
       shown && ImGui::GetTime() - st.hover_since > 0.3)
   {
     controller_preview_set(armature.id, knob_id, shown->at);
+    g_spots_previewing = true;
   }
   else {
     uint64_t prev_armature = 0, prev_bone = 0;
@@ -1844,6 +1869,7 @@ static void bone_actions_panel(Context &C, Layer &armature)
       ImGui::SetTooltip("Add a row of actions played by turning, sliding or sizing");
     }
     if (ImGui::BeginPopup("##drive_add")) {
+      ui_popup_is_menu();
       for (const BoneDrive drive : missing) {
         if (ImGui::Selectable(bone_drive_name(drive))) {
           operator_call(C, "armature.bone_drive_row", {{"drive", bone_drive_id(drive)}, {"show", "1"}});
@@ -2012,7 +2038,9 @@ static void bone_fixes_panel(Context &C, Layer &armature)
     if (open) {
       ImGui::PopStyleColor();
     }
-    pencil_icon(dl, ImVec2(at.x + h * 0.5f, at.y + h * 0.5f), h * 0.5f, ImGui::GetColorU32(ImGuiCol_Text));
+    pencil_icon(dl, ImVec2(at.x + h * 0.5f, at.y + h * 0.5f), h * 0.5f,
+                open ? ui_col(UiColor::AccentButtonsOn) :
+                       ImGui::GetColorU32(ImGuiCol_Text));
     if (edit) {
       operator_call(C, "anim.action_set", {layer_arg, {"name", open ? std::string() : name}});
     }
@@ -2720,10 +2748,20 @@ static void drawing_color_rows(Context &C, const std::vector<Layer *> &drawings,
         const Color c = first.custom_colors[size_t(k)];
         float rgba[4] = {c.r, c.g, c.b, 1.0f};
         bool finished = false;
-        if (ui_color_edit(shade_names[k], rgba, false, &finished, 0.0f, w, false)) {
+        /* Each drawing's own as the edit began, by layer: given up, they go back to those. */
+        static std::map<uint64_t, Color> was;
+        const bool changed = ui_color_edit(shade_names[k], rgba, false, &finished, 0.0f, w, false);
+        if (ui_color_edit_began()) {
+          was.clear();
+          for (const Layer *l : drawings) {
+            was[l->id] = l->custom_colors[size_t(k)];
+          }
+        }
+        if (changed) {
           for (Layer *l : drawings) {
             if (l->color_set == BONE_COLOR_CUSTOM) {
-              l->custom_colors[size_t(k)] = {rgba[0], rgba[1], rgba[2], 1.0f};
+              const auto own = ui_color_edit_given_back() ? was.find(l->id) : was.end();
+              l->custom_colors[size_t(k)] = own != was.end() ? own->second : Color{rgba[0], rgba[1], rgba[2], 1.0f};
             }
           }
         }
@@ -3425,7 +3463,7 @@ static int choice_buttons(const char *a, const char *b, int current, const char 
     if (i == current) {
       ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
     }
-    if (ImGui::Button(i == 0 ? a : b, ImVec2(half, 0)) && i != current) {
+    if (ui_button(i == 0 ? a : b, half) && i != current) {
       clicked = i;
     }
     if (i == current) {
@@ -4280,6 +4318,7 @@ static void merge_modifier_body(Context &C, Layer &layer, Modifier &m, int index
     ui_icon_centered(rows_dl, SHAPE_OP_ICONS[int(target.op)], icon_c, icon_size,
                      op_hovered ? ui_col(UiColor::IconRowHover) : ui_col(UiColor::ListIconQuiet));
     if (ImGui::BeginPopup("##op_menu")) {
+      ui_popup_is_menu();
       for (int k = 0; k < 4; k++) {
         if (ImGui::Selectable((std::string("      ") + SHAPE_OP_NAMES[k]).c_str(), int(target.op) == k) &&
             int(target.op) != k)
@@ -4322,7 +4361,7 @@ static void merge_modifier_body(Context &C, Layer &layer, Modifier &m, int index
       name += "  (" + shapes + ")";
     }
     const ImU32 text_col = !acts ? ui_col(UiColor::TextHidden)
-                           : t == picked ? ui_col(UiColor::TextPicked)
+                           : t == picked ? ui_contrast_or(UiColor::AccentListsOn, ui_col(UiColor::TextPicked))
                                          : ui_col(UiColor::Text);
     rows_dl->PushClipRect(row_at, ImVec2(eye_c.x - h * 0.5f, row_end.y), true);
     rows_dl->AddText(ImVec2(icon_c.x + h * 0.6f, row_at.y + style.FramePadding.y), text_col, name.c_str());
@@ -4369,6 +4408,7 @@ static void merge_modifier_body(Context &C, Layer &layer, Modifier &m, int index
     side_dl->AddLine(ImVec2(pc.x - arm, pc.y), ImVec2(pc.x + arm, pc.y), mark, thick);
     side_dl->AddLine(ImVec2(pc.x, pc.y - arm), ImVec2(pc.x, pc.y + arm), mark, thick);
     if (ImGui::BeginPopup("##target_add_menu")) {
+      ui_popup_is_menu();
       static std::string search;
       if (ImGui::IsWindowAppearing()) {
         search.clear();
@@ -5864,8 +5904,8 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
   if (!parent || parent->type == BoneType::Regular) {
     static const char *const NAMES[] = {"Body", "Head", "Tail"};
     static const char *const TIPS[] = {"Follows the whole bone: turn, move, squash and stretch",
-                                       "Follows only the bone's head, never squashed or stretched",
-                                       "Follows only the bone's tip, never squashed or stretched"};
+                                       "Follows only the bone's head: turned over as the bone is flipped, never squashed or stretched",
+                                       "Follows only the bone's tip: turned over as the bone is flipped, never squashed or stretched"};
     static const char *const ARGS[] = {"BODY", "HEAD", "TAIL"};
     const int k = choice_row("Attached To", "##attached_to", int(layer.parent_bone_attach), 3, NAMES, TIPS, bone_usable);
     if (k >= 0) {
@@ -6837,7 +6877,7 @@ static void constraints_panel(Context &C, Layer &armature)
                 if (on) {
                   ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
                 }
-                if (ImGui::Button(FITS[k], ImVec2(w, 0)) && !on) {
+                if (ui_button(FITS[k], w) && !on) {
                   c.shape_fit = ShapeFit(k);
                   C.undo->push("Limit to Shape", doc);
                 }
@@ -6970,7 +7010,7 @@ static void constraints_panel(Context &C, Layer &armature)
           if (end) {
             const Bone *pin_bone = c.pin > 0.0f ? bone_find(armature, uint64_t(c.pin)) : nullptr;
             const char *shown = c.pin == IK_PIN_SCENE ? "Scene" : pin_bone ? pin_bone->name.c_str() : "None (FK)";
-            if (ImGui::BeginCombo("##pin", shown, ImGuiComboFlags_HeightLarge)) {
+            if (ui_begin_keyed_combo("##pin", shown, ImGuiComboFlags_HeightLarge)) {
               if (ImGui::Selectable("None (FK)", c.pin == IK_PIN_NONE)) {
                 pin_to("");
               }
@@ -6998,7 +7038,7 @@ static void constraints_panel(Context &C, Layer &armature)
               C.undo->push("IK End", doc);
             }
             if (ImGui::IsItemHovered()) {
-              ImGui::SetTooltip("The end bone's children keep their angle as the chain bends");
+              ImGui::SetTooltip("The end bone's children keep their angle as the chain bends, in bone groups of their own too");
             }
             ImGui::SameLine(0.0f, ui_space(UI_CHECK_GAP));
             if (ui_checkbox("Soft", &c.soft)) {
@@ -7559,7 +7599,7 @@ static void draw_order_row(Context &C, Layer &layer)
     const char *mode_ids[] = {"NORMAL", "FRONT", "BEHIND"};
     const int current = int(rule.mode);
     ImGui::SetNextItemWidth(mode_w);
-    if (ImGui::BeginCombo("##draw_order_mode", modes[current])) {
+    if (ui_begin_keyed_combo("##draw_order_mode", modes[current])) {
       for (int i = 0; i < 3; i++) {
         if (ImGui::Selectable(modes[i], i == current) && i != current) {
           if (i == 0 || target) {
@@ -7588,7 +7628,7 @@ static void draw_order_row(Context &C, Layer &layer)
                               : target                          ? target->name
                                                                 : std::string("(missing)");
     ImGui::SetNextItemWidth(target_w);
-    if (ImGui::BeginCombo("##draw_order_target", name.c_str())) {
+    if (ui_begin_keyed_combo("##draw_order_target", name.c_str())) {
       const std::string mode = rule.mode == DrawOrderMode::Behind ? "BEHIND" : "FRONT";
       for (const Layer *l : document_layers_flat(doc)) {
         if (l->id == layer.id || layer_inside(doc, l->id, layer.id) || layer_inside(doc, layer.id, l->id)) {
@@ -8056,6 +8096,7 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
     ImGui::SetNextWindowPos(ImVec2(field_at.x, field_at.y + h));
     ImGui::SetNextWindowSizeConstraints(ImVec2(field_w, 0.0f), ImVec2(FLT_MAX, std::round(ui_space(420.0f))));
     if (ImGui::BeginPopup("##layer_list")) {
+      ui_popup_is_menu();
       static std::string search;
       if (ImGui::IsWindowAppearing()) {
         search.clear();
@@ -8431,6 +8472,7 @@ static void mask_cards(Context &C, Layer &layer)
     ImGui::SetNextWindowSizeConstraints(ImVec2(add_w, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
   }
   if (ImGui::BeginPopup("##add_mask")) {
+    ui_popup_is_menu();
     const bool shapes_ok = layer_takes_shape_masks(layer);
     const auto heading = [&](const char *icon, const char *text, const char *after) {
       const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -9442,6 +9484,7 @@ static void mask_cards(Context &C, Layer &layer)
           ImGui::Dummy(ImVec2(0.0f, 0.0f));
         }
         if (ImGui::BeginPopup("##area_menu")) {
+          ui_popup_is_menu();
           const bool here = area.card == i && area.step >= 0 && area.step < int(m.steps.size());
           const int into = here && m.steps[size_t(area.step)].group ? area.step : -1;
           static const char *const ADD_AREA[] = {"      Add Area...", "      Subtract Area...", "      Intersect Area..."};
@@ -9704,7 +9747,7 @@ static void frames_panel(Context &C, const Layer &layer)
   const FrameBlock *block = frame_block_at(blocks, frame);
   ui_row_label("Drawing");
   ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-  if (ImGui::BeginCombo("##frame_drawing", shown ? frame_drawing_name(*owner, shown).c_str() : "None here")) {
+  if (ui_begin_keyed_combo("##frame_drawing", shown ? frame_drawing_name(*owner, shown).c_str() : "None here")) {
     for (const int id : frame_drawings_in_order(*owner)) {
       if (ImGui::Selectable((frame_drawing_name(*owner, id) + "##" + std::to_string(id)).c_str(), id == shown) && id != shown) {
         operator_call(C, "fbf.drawing_place", {{"drawing", id_text(uint64_t(id))}});
@@ -9881,6 +9924,8 @@ static void layer_tab(Context &C)
   const auto own = [&](const char *name) { return layer->is_reference() && layer->reference.own_channels.count(name) > 0; };
   const auto channel_args = [](const char *name) { return std::vector<OpArgs>{{{"kind", "CHANNEL"}, {"path", name}}}; };
   if (ui_panel_begin("Transform")) {
+    const bool unseen = reference_place_unseen(doc, *layer);
+    ImGui::BeginDisabled(unseen);
     bool on = changed_begin(own("position"));
     key_next(C, *layer, {"position"});
     ui_prop_pair(C, ptr, "Location", "location_x", "X", "location_y", "Y", path);
@@ -9897,7 +9942,14 @@ static void layer_tab(Context &C)
     key_next(C, *layer, {"shear"});
     ui_prop_pair(C, ptr, "Shear", "shear_x", "X", "shear_y", "Y", path);
     changed_end(C, on, "##changed_shear", channel_args("shear"), channel_args("shear"));
+    ImGui::EndDisabled();
     ui_panel_end();
+    if (unseen) {
+      /* (Under the rows, over the panel's whole width: they are a table.) */
+      ImGui::PushTextWrapPos(0.0f);
+      ImGui::TextDisabled("%s", REFERENCE_PLACE_UNSEEN);
+      ImGui::PopTextWrapPos();
+    }
   }
   if (ui_panel_begin("Compositing")) {
     ui_prop(C, ptr, "blend_mode", path);
@@ -10215,14 +10267,28 @@ static void media_tab(Context &C)
 
 static void shape_panel(Context &C, Layer &owner_layer, VectorDrawing &drawing, Shape &shape);
 
+/* A brush's Layer Colors, the base's and each layer's above it. */
+using ShapeLayerColors = std::array<std::array<float, 3>, size_t(BRUSH_LAYERS_MOST)>;
+
+static ShapeLayerColors shape_layer_colors(const BrushSettings &brush)
+{
+  ShapeLayerColors colors{};
+  for (size_t i = 0; i < std::min(colors.size(), brush.dual.tip.size() + 1); i++) {
+    const BrushSettings &b = i == 0 ? brush : brush.dual.tip[i - 1];
+    colors[i] = {b.layer_color_r, b.layer_color_g, b.layer_color_b};
+  }
+  return colors;
+}
+
 /* Several shapes picked: what the Shape card changes on the shape it shows (its look: Fill and Outline, Placement, Fill Rule, its
- * colours, Line Width, Brush), every other picked shape takes too, in every layer being edited (not its name; sub shapes
- * have no look). Copied as it changes, and once more just before each undo push made while the card is drawn, so the
- * step holds them all. Material links go through the material operators, which take every picked shape already. */
+ * colours, Line Width, its brush's Layer Colors), every other picked shape takes too, in every layer being edited (not its
+ * name; sub shapes have no look). Copied as it changes, and once more just before each undo push made while the card is
+ * drawn, so the step holds them all. Material links go through the material operators, which take every picked shape already. */
 struct ShapeCardLook {
   uint64_t layer = 0, shape = 0;
   Color fill, line;
   float line_width = 0.0f;
+  ShapeLayerColors layer_colors;
 };
 /* The colours and widths of the card's shape and the others before the drag or the colour picker now open: Esc and a right
  * click put the card's back, and with it each other shape's own. */
@@ -10236,12 +10302,35 @@ struct ShapeCardSpread {
   void *hook_data = nullptr;
 };
 
+/* Takes them: the card's shape as before the card was drawn, the others as they are. */
+static void card_rest_take(const Document &doc, const ShapeCardSpread &spread)
+{
+  const Style &first = spread.before.style;
+  g_card_rest = {{spread.layer, spread.shape, first.fill, first.line, first.line_width, shape_layer_colors(first.brush)}};
+  for (const auto &[layer_id, shape_id] : spread.others) {
+    const Layer *l = layer_find(doc, layer_id);
+    const int i = l ? drawing_shape_index(l->drawing, shape_id) : -1;
+    if (i >= 0) {
+      const Style &look = l->drawing.shapes[size_t(i)].style;
+      g_card_rest.push_back(
+          {layer_id, shape_id, look.fill, look.line, look.line_width, shape_layer_colors(look.brush)});
+    }
+  }
+}
+
 static const ShapeCardLook *card_rest_find(uint64_t layer, uint64_t shape)
 {
   const auto it = std::find_if(g_card_rest.begin(), g_card_rest.end(),
                                [&](const ShapeCardLook &l) { return l.layer == layer && l.shape == shape; });
   return it == g_card_rest.end() ? nullptr : &*it;
 }
+
+/* What the card did this frame that its shape's values alone don't tell: a colour given though the shape had it already (the
+ * others take it all the same), one given back with Esc (each gets its own), and Layer Color's Reset (each to its own brush's). */
+enum class CardColor { Unsaid, Given, Back };
+static CardColor g_card_fill = CardColor::Unsaid, g_card_line = CardColor::Unsaid;
+static bool g_card_layer_reset = false;
+static const ShapeCardSpread *g_card_spread = nullptr;
 
 static void shape_card_spread_apply(Document &doc, const ShapeCardSpread &spread)
 {
@@ -10276,17 +10365,39 @@ static void shape_card_spread_apply(Document &doc, const ShapeCardSpread &spread
       to.use_parent_line = now.use_parent_line;
     }
     const ShapeCardLook *own = back ? card_rest_find(layer_id, shape_id) : nullptr;
-    if (!(now.style.fill == was.style.fill)) {
-      to.style.fill = own && now.style.fill == back->fill ? own->fill : now.style.fill;
-    }
-    if (!(now.style.line == was.style.line)) {
-      to.style.line = own && now.style.line == back->line ? own->line : now.style.line;
-    }
+    const auto color = [&](Color &c, const Color &from, const Color &at, CardColor said, const Color *own_color) {
+      if (said == CardColor::Back && own_color) {
+        c = *own_color;
+      }
+      else if (!(at == from) || said == CardColor::Given) {
+        c = color_taken(c, from, at);
+      }
+    };
+    color(to.style.fill, was.style.fill, now.style.fill, g_card_fill, own ? &own->fill : nullptr);
+    color(to.style.line, was.style.line, now.style.line, g_card_line, own ? &own->line : nullptr);
     if (now.style.line_width != was.style.line_width) {
       to.style.line_width = own && now.style.line_width == back->line_width ? own->line_width : now.style.line_width;
     }
-    if (!(now.style.brush == was.style.brush)) {
-      to.style.brush = now.style.brush;
+    if (g_card_layer_reset) {
+      if (const BrushSettings *saved = brush_preset_settings_find(doc, to.style.brush.preset)) {
+        brush_layer_color_rgbs_copy(*saved, to.style.brush);
+      }
+    }
+    else if (!(now.style.brush == was.style.brush)) {
+      /* Only what changed: each keeps the rest of its own brush. A layer's colour is taken whole, not by its parts. */
+      BrushSettings &brush = to.style.brush;
+      brush_settings_apply_changes(was.style.brush, now.style.brush, brush);
+      const ShapeLayerColors from = shape_layer_colors(was.style.brush), at = shape_layer_colors(now.style.brush);
+      for (size_t i = 0; i < std::min(at.size(), brush.dual.tip.size() + 1); i++) {
+        if (at[i] == from[i]) {
+          continue;
+        }
+        const std::array<float, 3> &c = own && at[i] == back->layer_colors[i] ? own->layer_colors[i] : at[i];
+        BrushSettings &b = i == 0 ? brush : brush.dual.tip[i - 1];
+        b.layer_color_r = c[0];
+        b.layer_color_g = c[1];
+        b.layer_color_b = c[2];
+      }
     }
   }
 }
@@ -10297,6 +10408,9 @@ static void shape_card_spread_begin(Context &C, const Layer &layer, const Shape 
   spread.layer = layer.id;
   spread.shape = shape.id;
   spread.before = shape;
+  g_card_fill = g_card_line = CardColor::Unsaid;
+  g_card_layer_reset = false;
+  g_card_spread = &spread;
   if (shape.parent != 0 || !C.undo) {
     return;
   }
@@ -10317,15 +10431,7 @@ static void shape_card_spread_begin(Context &C, const Layer &layer, const Shape 
   }
   /* (A script's edit comes here with no window drawn.) */
   if (GImGui && GImGui->WithinFrameScope && GImGui->ActiveId == 0 && GImGui->OpenPopupStack.empty()) {
-    g_card_rest = {{layer.id, shape.id, shape.style.fill, shape.style.line, shape.style.line_width}};
-    for (const auto &[layer_id, shape_id] : spread.others) {
-      const Layer *l = layer_find(*C.document, layer_id);
-      const int i = l ? drawing_shape_index(l->drawing, shape_id) : -1;
-      if (i >= 0) {
-        const Style &look = l->drawing.shapes[size_t(i)].style;
-        g_card_rest.push_back({layer_id, shape_id, look.fill, look.line, look.line_width});
-      }
-    }
+    card_rest_take(*C.document, spread);
   }
   spread.hook = C.undo->before_push;
   spread.hook_data = C.undo->before_push_data;
@@ -10342,8 +10448,13 @@ static void shape_card_spread_begin(Context &C, const Layer &layer, const Shape 
 /* After the card: what changed since it began copied (a colour dragged shows on them all as it moves), the hook put back. */
 static void shape_card_spread_end(Context &C, ShapeCardSpread &spread)
 {
+  g_card_spread = nullptr;
   if (spread.others.empty() || !C.undo) {
     return;
+  }
+  /* The picker going on from a colour something else set (undo): Esc now gives each shape the one it has. */
+  if (GImGui && GImGui->WithinFrameScope && color_picker_began_again()) {
+    card_rest_take(*C.document, spread);
   }
   shape_card_spread_apply(*C.document, spread);
   C.undo->before_push = spread.hook;
@@ -10668,7 +10779,7 @@ static void point_groups_panel(Context &C, VectorDrawing &drawing)
     if (sort_by_name) {
       ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
     }
-    if (ImGui::Button("A-Z", ImVec2(h * 2.0f, 0))) {
+    if (ui_button("A-Z", h * 2.0f)) {
       sort_by_name = !sort_by_name;
     }
     if (sort_by_name) {
@@ -11102,6 +11213,10 @@ static void drawing_tab(Context &C, bool shapes_tab)
           only_on_release_layer = only_on_release_shape = 0;
         }
         const bool row_hovered = ImGui::IsItemHovered();
+        /* Icons on a picked row, in a high contrast theme in the colours made for its fill. */
+        const auto on_row = [&](ImU32 otherwise) {
+          return is_shown || picked ? ui_contrast_or(picked_row_text(is_shown, false), otherwise) : otherwise;
+        };
         /* The one the card below shows is the active row; the others selected are picked. */
         if (is_shown || picked) {
           rows_dl->AddRectFilled(row_at, row_end, is_shown ? COL_LIST_ACTIVE : COL_LIST_PICKED);
@@ -11227,8 +11342,8 @@ static void drawing_tab(Context &C, bool shapes_tab)
         }
         ui_icon_centered(rows_dl, shape.shown ? "eye_open" : "eye_closed", eye_c, icon_size,
                          eye_hovered    ? ui_col(UiColor::IconRowHover)
-                         : shape.shown ? ui_col(UiColor::ListIconQuiet)
-                                       : ui_col(UiColor::ListIconFaint));
+                         : shape.shown ? on_row(ui_col(UiColor::ListIconQuiet))
+                                       : on_row(ui_col(UiColor::ListIconFaint)));
         if (sub) {
           /* Its Operation: click for a menu of the four. */
           ImGui::SetCursorScreenPos(ImVec2(icon_c.x - h * 0.5f, row_at.y));
@@ -11240,8 +11355,9 @@ static void drawing_tab(Context &C, bool shapes_tab)
             ImGui::SetTooltip("%s: %s\nClick to change it", SHAPE_OP_NAMES[int(shape.op)], SHAPE_OP_TIPS[int(shape.op)]);
           }
           ui_icon_centered(rows_dl, SHAPE_OP_ICONS[int(shape.op)], icon_c, icon_size,
-                           op_hovered ? ui_col(UiColor::IconRowHover) : ui_col(UiColor::ListIconQuiet));
+                           op_hovered ? ui_col(UiColor::IconRowHover) : on_row(ui_col(UiColor::ListIconQuiet)));
           if (ImGui::BeginPopup("##op_menu")) {
+            ui_popup_is_menu();
             for (int k = 0; k < 4; k++) {
               if (ImGui::Selectable((std::string("      ") + SHAPE_OP_NAMES[k]).c_str(), int(shape.op) == k) &&
                   int(shape.op) != k)
@@ -11266,8 +11382,9 @@ static void drawing_tab(Context &C, bool shapes_tab)
           shape_swatch(rows_dl, icon_c, h * 0.26f, shape, !owner.is_reference() && material_find(doc, shape.material));
         }
         const ImU32 text_col = !shape.shown || shape.tree_empty ? ui_col(UiColor::TextHidden)
-                               : is_shown                     ? ui_col(UiColor::TextPicked)
-                                                              : ui_col(UiColor::Text);
+                               : is_shown ? ui_contrast_or(UiColor::AccentListsOn, ui_col(UiColor::TextPicked))
+                               : picked   ? ui_contrast_or(UiColor::AccentListsPickedOn, ui_col(UiColor::Text))
+                                          : ui_col(UiColor::Text);
         rows_dl->PushClipRect(row_at, ImVec2(eye_c.x - h * 0.5f, row_end.y), true);
         rows_dl->AddText(ImVec2(name_x, row_at.y + style.FramePadding.y), text_col, shape.name.c_str());
         rows_dl->PopClipRect();
@@ -11974,7 +12091,10 @@ static void shape_card_color_take(Context &C, Color &c, const float rgba[4], boo
                                   bool eyedropped)
 {
   if (changed) {
-    c = Color{rgba[0], rgba[1], rgba[2], rgba[3]};
+    const Color was = std::exchange(c, Color{rgba[0], rgba[1], rgba[2], rgba[3]});
+    (fill ? g_card_fill : g_card_line) = !eyedropped && ui_color_edit_given_back()              ? CardColor::Back :
+                                         was == c && (eyedropped || !ui_color_edit_alpha_only()) ? CardColor::Given :
+                                                                                                   CardColor::Unsaid;
   }
   if (finished && C.undo && C.document) {
     C.undo->push(eyedropped ? (fill ? "Eyedropper Fill Color" : "Eyedropper Line Color")
@@ -11991,7 +12111,17 @@ static void layer_colors_rows(Context &C, Document &doc, BrushSettings &brush, c
   }
   ui_group_gap();
   bool finished = false;
-  brush_layer_colors_rows(doc, brush, &finished, "##line_layer_colors");
+  /* Several lines picked: Reset gives each its own brush's, so it is there while any of them has others. */
+  const bool several = g_card_spread && !g_card_spread->others.empty();
+  const bool others_changed = several && std::any_of(
+      g_card_spread->others.begin(), g_card_spread->others.end(), [&](const std::pair<uint64_t, uint64_t> &other) {
+        const Layer *l = layer_find(doc, other.first);
+        const int i = l ? drawing_shape_index(l->drawing, other.second) : -1;
+        const BrushSettings *b = i >= 0 ? &l->drawing.shapes[size_t(i)].style.brush : nullptr;
+        const BrushSettings *saved = b ? brush_preset_settings_find(doc, b->preset) : nullptr;
+        return saved && !brush_layer_color_rgbs_same(*saved, *b);
+      });
+  brush_layer_colors_rows(doc, brush, &finished, "##line_layer_colors", several, others_changed, &g_card_layer_reset);
   if (finished) {
     C.undo->push(undo_name, doc);
   }
@@ -12033,7 +12163,7 @@ static void shape_panel(Context &C, Layer &owner_layer, VectorDrawing &drawing, 
     if (!reference || !original) {
       return -1;
     }
-    const Color from = fill ? original->style.fill : original->style.line;
+    const Color from = shape_setup_color(*original, fill);
     for (size_t i = 0; i < owner->reference.swaps.size(); i++) {
       const ReferenceSwap &sw = owner->reference.swaps[i];
       if ((fill ? sw.fill : sw.line) && same_color(sw.from, from)) {
@@ -12204,17 +12334,43 @@ static void shape_panel(Context &C, Layer &owner_layer, VectorDrawing &drawing, 
         }
         Color &c = fill_side ? shape.style.fill : shape.style.line;
         float rgba[4] = {c.r, c.g, c.b, c.a};
+        /* Keyable, with its key button (a copy's follows its original): a ring round the swatch while it has keys. */
+        const std::string key_path = "shapes[" + std::to_string(drawing_shape_index(drawing, shape.id)) + "]." +
+                                     (fill_side ? "fill_color" : "line_color");
+        const int key_state = reference ? 0 : fields_key_state(doc, owner_layer, {key_path});
+        const float key_w = reference ? 0.0f : ui_key_button_width();
+        const float swatch_w = (fill_side ? ImGui::GetContentRegionAvail().x : half_w) - key_w;
+        const ImVec2 swatch_at = ImGui::GetCursorScreenPos();
         bool revert = false, finished = false;
         const bool color_on = changed_begin((look && (fill_side ? look->fill_set : look->line_set)) || swapped(fill_side) >= 0);
         ui_driver_next(look_layer, look_path(fill_side ? "fill" : "line"));
         const bool color_changed = color_half(C, fill_side ? "##fill" : "##line",
                                               fill_side ? "fill colour" : "line colour", rgba,
-                                              fill_side ? ImGui::GetContentRegionAvail().x : half_w, &finished,
-                                              color_on ? &revert : nullptr);
+                                              swatch_w, &finished, color_on ? &revert : nullptr);
         shape_card_color_take(C, c, rgba, color_changed, finished, fill_side, ui_color_edit_eyedropped());
         material_field_reach(C, shared);
         const std::vector<OpArgs> change = color_change(fill_side, look && (fill_side ? look->fill_set : look->line_set));
         changed_end(C, color_on, fill_side ? "##changed_fill" : "##changed_line", change, change);
+        if (!reference) {
+          if (key_state > 0) {
+            const float in = std::round(ui_space(1.0f));
+            ImGui::GetWindowDrawList()->AddRect(
+                ImVec2(swatch_at.x + in, swatch_at.y + in),
+                ImVec2(swatch_at.x + swatch_w - in, swatch_at.y + ImGui::GetFrameHeight() - in),
+                ui_col(key_state == 2 ? UiColor::FieldKeyedLit : UiColor::FieldAnimatedLit), ImGui::GetStyle().FrameRounding, 0,
+                std::max(2.0f, ui_space(2.0f)));
+          }
+          ImGui::PushID(key_path.c_str());
+          if (ui_key_button("##key", key_state)) {
+            operator_call(C, "anim.keyframe_toggle", {{"layer", std::to_string(owner_layer.id)}, {"paths", key_path}});
+          }
+          ui_flash_row(owner_layer.id, key_path);
+          const int pin = pin_state(owner_layer, {key_path}, key_state);
+          if (ui_pin_menu("##pin", pin)) {
+            pin_toggle(C, owner_layer.id, key_path, pin);
+          }
+          ImGui::PopID();
+        }
         if (revert) {
           for (const OpArgs &args : change) {
             operator_call(C, "layer.reference_revert", args);

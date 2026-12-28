@@ -106,7 +106,7 @@ void publish_info(const std::string &filepath)
   for (const std::filesystem::path &path : {g_server.published, g_server.published_main}) {
     if (!path.empty()) {
       std::ofstream out(path, std::ios::trunc);
-      out << info.dump() << "\n";
+      out << info.dump(-1, ' ', false, json::error_handler_t::replace) << "\n";
     }
   }
   g_server.published_file = filepath;
@@ -114,12 +114,12 @@ void publish_info(const std::string &filepath)
 
 std::string answer(const json &id, const json &result)
 {
-  return json{{"id", id}, {"result", result}}.dump();
+  return json{{"id", id}, {"result", result}}.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 std::string failure(const json &id, const std::string &message)
 {
-  return json{{"id", id}, {"error", message}}.dump();
+  return json{{"id", id}, {"error", message}}.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 bool send_all(SOCKET s, const std::string &data)

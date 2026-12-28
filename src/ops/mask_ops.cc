@@ -10,6 +10,7 @@
 #include <string>
 
 #include "anim/draw_order.hh"
+#include "anim/frame_by_frame.hh"
 #include "core/log.hh"
 #include "data/document.hh"
 #include "ops/edit_ops.hh"
@@ -655,6 +656,124 @@ static bool mask_kind_arg(Context &C, const Document &doc, const Layer &layer, c
   return *r_kind == MaskKind::Alpha || mask_shape_fits(doc, layer, sources);
 }
 
+/* What only shapes have, taken off a card made an Alpha Mask, which takes each layer as it is drawn: the names of what it
+ * had. */
+static std::vector<std::string> mask_card_drop_shape_settings(LayerMask &card)
+{
+  std::vector<std::string> dropped;
+  const auto drop = [&](bool had, const char *name) {
+    if (had && std::find(dropped.begin(), dropped.end(), name) == dropped.end()) {
+      dropped.push_back(name);
+    }
+  };
+  const auto plain = [&](auto &&self, MaskStep &s) -> void {
+    drop(s.grow != 0.0f, "Grow");
+    drop(s.fills_only || s.strokes_only || s.filled, "Mask With");
+    drop(s.inside_stroke || s.under, "Line");
+    drop(s.extend != MaskExtend::None, "Extend");
+    s.grow = 0.0f;
+    s.fills_only = s.strokes_only = s.filled = s.inside_stroke = s.under = false;
+    s.extend = MaskExtend::None;
+    for (MaskStep &child : s.children) {
+      self(self, child);
+    }
+  };
+  for (MaskStep &s : card.steps) {
+    plain(plain, s);
+  }
+  drop(card.cuts != MaskCuts::All || card.end_lines, "Cut");
+  card.cuts = MaskCuts::All;
+  card.end_lines = card.end_lines_flat = false;
+  card.line_reach = 0.0f;
+  card.line_reach_keys = Channel<float>::by_hand();
+  return dropped;
+}
+
+/* Whether any of what a layer draws is see-through, on this frame or another: itself or something in it faded, or a colour. */
+static bool layer_see_through(const Layer &layer)
+{
+  const auto faded = [](const std::vector<Key<float>> &keys) {
+    return std::any_of(keys.begin(), keys.end(), [](const Key<float> &k) { return k.value < 1.0f; });
+  };
+  if (layer.opacity < 1.0f || faded(layer.opacity_keys.keys) ||
+      std::any_of(layer.opacity_keys.actions.begin(), layer.opacity_keys.actions.end(),
+                  [&](const auto &action) { return faded(action.second); }))
+  {
+    return true;
+  }
+  bool see_through = false;
+  const auto look = [&](const VectorDrawing &d) {
+    see_through |= std::any_of(d.shapes.begin(), d.shapes.end(), [](const Shape &s) {
+      return !s.hidden && ((s.has_fill && s.style.fill.a < 1.0f) || (s.has_outline && s.style.line.a < 1.0f));
+    });
+  };
+  look(layer.drawing);
+  /* (Only read.) */
+  frame_drawings_each(const_cast<Layer &>(layer), [&](VectorDrawing &d) { look(d); });
+  return see_through || std::any_of(layer.children.begin(), layer.children.end(), layer_see_through);
+}
+
+/* `own`, card `index` of `base`, as it masks a layer that was clipped to `base` (Convert Clip to Alpha Mask), which showed
+ * only where `base` did: false where nothing need go along. What it can't be on that layer goes into `r_not_kept`. */
+static bool mask_card_through_clip(const Document &doc, const Layer &base, size_t index, const Layer &layer, LayerMask &own,
+                                   std::vector<std::string> &r_not_kept)
+{
+  const auto not_kept = [&](const char *name) {
+    if (std::find(r_not_kept.begin(), r_not_kept.end(), name) == r_not_kept.end()) {
+      r_not_kept.push_back(name);
+    }
+  };
+  own.enabled = own.enabled && layer.clip_show;
+  own.render = own.render && layer.clip_show;
+  if (!own.enabled && !own.render) {
+    return false;
+  }
+  if (own.kind == MaskKind::Alpha) {
+    return true;
+  }
+  /* What it does to the base's lines alone isn't for this layer's: a mask on the lines leaves the fills to show it through. */
+  if (own.cuts == MaskCuts::Lines) {
+    not_kept("Affects Lines");
+    return false;
+  }
+  if (own.cuts == MaskCuts::Fills) {
+    not_kept("Affects Fills");
+  }
+  own.cuts = MaskCuts::All;
+  own.end_lines = own.end_lines_flat = false;
+  own.line_reach = 0.0f;
+  own.line_reach_keys = Channel<float>::by_hand();
+  /* (Line: Under draws the masking layer's lines over the base: this layer ends at their middle, as it did.) */
+  const auto under = [](auto &&self, MaskStep &s) -> void {
+    s.under = false;
+    for (MaskStep &child : s.children) {
+      self(self, child);
+    }
+  };
+  for (MaskStep &s : own.steps) {
+    under(under, s);
+  }
+  if (layer_takes_shape_masks(layer)) {
+    return true;
+  }
+  /* (With every layer it masks by hidden, a Shape Mask masks nothing, where an Alpha Mask hides all.) */
+  const std::vector<LayerMask> cards = layer_mask_cards(doc, base);
+  if (index < cards.size() && cards[index].steps.empty()) {
+    return false;
+  }
+  own.kind = MaskKind::Alpha;
+  for (const std::string &name : mask_card_drop_shape_settings(own)) {
+    not_kept(name.c_str());
+  }
+  for (const uint64_t id : mask_card_layers(own)) {
+    const Layer *l = layer_find(doc, id);
+    if (l && layer_see_through(*l)) {
+      not_kept("Shape Mask by a see-through layer");
+    }
+  }
+  return true;
+}
+
 /* A card put in among a layer's cards where its kind goes (layer_masks_place); its place. */
 static int mask_card_insert(Layer &layer, LayerMask card)
 {
@@ -1092,33 +1211,7 @@ void mask_operators_register()
         }
       }
       else {
-        /* What only shapes have: an Alpha Mask takes each layer as it is drawn. */
-        std::vector<std::string> dropped;
-        const auto drop = [&](bool had, const char *name) {
-          if (had && std::find(dropped.begin(), dropped.end(), name) == dropped.end()) {
-            dropped.push_back(name);
-          }
-        };
-        const auto plain = [&](auto &&self, MaskStep &s) -> void {
-          drop(s.grow != 0.0f, "Grow");
-          drop(s.fills_only || s.strokes_only || s.filled, "Mask With");
-          drop(s.inside_stroke || s.under, "Line");
-          drop(s.extend != MaskExtend::None, "Extend");
-          s.grow = 0.0f;
-          s.fills_only = s.strokes_only = s.filled = s.inside_stroke = s.under = false;
-          s.extend = MaskExtend::None;
-          for (MaskStep &child : s.children) {
-            self(self, child);
-          }
-        };
-        for (MaskStep &s : converted.steps) {
-          plain(plain, s);
-        }
-        drop(converted.cuts != MaskCuts::All || converted.end_lines, "Cut");
-        converted.cuts = MaskCuts::All;
-        converted.end_lines = converted.end_lines_flat = false;
-        converted.line_reach = 0.0f;
-        converted.line_reach_keys = Channel<float>::by_hand();
+        const std::vector<std::string> dropped = mask_card_drop_shape_settings(converted);
         if (!dropped.empty()) {
           std::string names;
           for (size_t i = 0; i < dropped.size(); i++) {
@@ -1402,11 +1495,27 @@ void mask_operators_register()
       Document &doc = *C.document;
       int count = 0;
       bool fills_lost = false;
-      for (Layer *layer : mask_targets(C)) {
-        const Layer *base = layer->clip_to_below ? layer_clip_base(doc, *layer) : nullptr;
-        if (!base) {
-          continue;
+      std::vector<std::string> not_kept;
+      std::vector<std::pair<Layer *, const Layer *>> clips;
+      const auto add = [&](Layer &layer) {
+        const Layer *base = layer.clip_to_below ? layer_clip_base(doc, layer) : nullptr;
+        if (base && std::none_of(clips.begin(), clips.end(), [&](const auto &c) { return c.first == &layer; })) {
+          clips.emplace_back(&layer, base);
         }
+      };
+      for (Layer *layer : mask_targets(C)) {
+        add(*layer);
+      }
+      /* Those clipped above one converted go with it: left, they would be clipped to that one instead. */
+      const size_t picked = clips.size();
+      for (size_t i = 0; i < picked; i++) {
+        int at = 0;
+        std::vector<Layer> *list = layer_container(doc, clips[i].first->id, &at);
+        for (int k = at - 1; list && k >= 0 && (*list)[size_t(k)].clip_to_below; k--) {
+          add((*list)[size_t(k)]);
+        }
+      }
+      for (const auto &[layer, base] : clips) {
         LayerMask card;
         card.kind = MaskKind::Alpha;
         card.name = "Clip to " + base->name;
@@ -1420,6 +1529,13 @@ void mask_operators_register()
         card.steps.push_back(std::move(step));
         fills_lost |= layer->clip_exclude_strokes;
         layer->masks.push_back(std::move(card));
+        /* That layer showed only through its own masks, which an Alpha Mask by it leaves out: they are this one's too. */
+        for (size_t i = 0; i < base->masks.size(); i++) {
+          LayerMask own = base->masks[i];
+          if (mask_card_through_clip(doc, *base, i, *layer, own, not_kept)) {
+            mask_card_insert(*layer, std::move(own));
+          }
+        }
         layer->clip_to_below = false;
         count++;
       }
@@ -1427,8 +1543,19 @@ void mask_operators_register()
         report(ReportType::Info, "No clip to convert");
         return OpStatus::Cancelled;
       }
+      if (clips.size() > picked) {
+        report(ReportType::Info, "The layers clipped above were converted too, as they were clipped to the same layer");
+      }
       if (fills_lost) {
         report(ReportType::Info, "Fills Only was left out: an Alpha Mask takes the layer whole");
+      }
+      if (!not_kept.empty()) {
+        std::string names;
+        for (size_t i = 0; i < not_kept.size(); i++) {
+          names += (i == 0 ? "" : i + 1 == not_kept.size() ? " and " : ", ") + not_kept[i];
+        }
+        report(ReportType::Warning, "The masks of the layer clipped to can't all be this layer's as they are (" + names +
+                                        "): it may show a little differently");
       }
       return OpStatus::Finished;
     };

@@ -179,4 +179,60 @@ goto(40)
 assert oanim.ops.layer.switch_set(layer=str(front_mouth.id), child="Joy") == {'FINISHED'}
 assert side_mouth.switch_active != "Joy" or shown[30][1] == "Joy", "no longer linked"
 
+# --- The group's first switch gone (unlinked, deleted, or all pasted elsewhere): the next, with no child of the name shown, goes on
+# --- showing its own, saved with the file ----------------------------------------------------------------------------------------------
+ops, layers = oanim.ops, oanim.data.layers
+
+
+def lacking():
+    """Three linked switches: the second and third have no child called what the first shows."""
+    assert ops.wm.read_homefile(confirmed="1") == {'FINISHED'}
+    ids = []
+    for name, children, shown in (("A", "12", "2"), ("B", "xyz", "y"), ("C", "xyz", "z")):
+        ops.layer.select_none()
+        layers.active = next(l for l in layers.all() if l.parent is None and l.type != "SWITCH")
+        ops.layer.new_switch()
+        sw = layers.active
+        sw.name = name
+        ids.append(sw.id)
+        for child in children:
+            ops.layer.new()
+            layers.active.name = child
+            if layers.active.parent is None or layers.active.parent.id != sw.id:
+                assert ops.layer.move_to_group(group=str(sw.id)) == {'FINISHED'}
+        assert ops.layer.switch_set(layer=str(sw.id), child=shown) == {'FINISHED'}
+    layers.active = next(l for l in layers.all() if l.id == ids[0])
+    assert ops.layer.switch_link(layers=",".join(map(str, ids))) == {'FINISHED'}
+    return ids
+
+
+def shows():
+    return {l.name: l.switch_active for l in layers.all() if l.type == "SWITCH"}
+
+
+for how in ("unlink", "delete", "copy", "twice"):
+    ids = lacking()
+    was = shows()
+    assert was == {"A": "2", "B": "y", "C": "z"}, was
+    if how in ("unlink", "twice"):
+        assert ops.layer.switch_unlink(layer=str(ids[0])) == {'FINISHED'}
+    if how == "twice":
+        assert ops.layer.switch_unlink(layer=str(ids[1])) == {'FINISHED'}
+    if how in ("delete", "copy"):
+        layers.active = next(l for l in layers.all() if l.id == ids[0])
+        for l in layers.all():
+            l.selected = l.id in (ids if how == "copy" else ids[:1])
+    if how == "delete":
+        assert ops.layer.delete() == {'FINISHED'}
+    if how == "copy":
+        assert ops.layer.copy() == {'FINISHED'}
+        assert ops.wm.read_homefile(confirmed="1") == {'FINISHED'}
+        assert ops.layer.paste() == {'FINISHED'}
+    now = shows()
+    assert all(now[k] == was[k] for k in now) and len(now) == (2 if how == "delete" else 3), (how, was, now)
+    path = str(folder / "lacking.oanim")
+    assert ops.wm.save_as_mainfile(filepath=path) == {'FINISHED'}
+    assert ops.wm.open_mainfile(filepath=path, confirmed="1") == {'FINISHED'}
+    assert shows() == now, (how, "opened again", now, shows())
+
 print("switch links OK")

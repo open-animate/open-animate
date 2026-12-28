@@ -9,6 +9,7 @@
 #include "data/document.hh"
 #include "data/fill_area.hh"
 #include "data/line_end_clear.hh"
+#include "data/raster.hh"
 #include "data/vector.hh"
 
 namespace oanim {
@@ -115,11 +116,38 @@ static bool layer_covers(const Document &doc, const Layer &layer, float2 at, flo
 static bool rows_show_at(const Document &doc, const Layer &owner, const std::vector<LayerMask> &rows, float2 at,
                          int depth);
 
+/* Whether there is a way to ask if `source`, an Alpha Mask's, shows at a place: a gradient, media and the like cover what
+ * their colours say, which isn't worked out here. */
+static bool alpha_source_asked(const Layer &source, const std::vector<uint64_t> &left_out)
+{
+  if (source.edit_out || std::find(left_out.begin(), left_out.end(), source.id) != left_out.end()) {
+    return true;
+  }
+  if (source.is_group()) {
+    return std::all_of(source.children.begin(), source.children.end(),
+                       [&](const Layer &child) { return alpha_source_asked(child, left_out); });
+  }
+  return source.is_raster() || (source.has_shapes() && !source.is_gradient());
+}
+
+static bool alpha_steps_asked(const Document &doc, const std::vector<MaskStep> &steps)
+{
+  return std::all_of(steps.begin(), steps.end(), [&](const MaskStep &step) {
+    return alpha_steps_asked(doc, step.children) &&
+           std::all_of(step.layers.begin(), step.layers.end(), [&](uint64_t id) {
+             const Layer *source = layer_find(doc, id);
+             return !source || alpha_source_asked(*source, step.left_out);
+           });
+  });
+}
+
 /* A layer's cards (and Clip to Below's) that are on in the viewport, without steps naming nothing
- * (nor cards that mask only lines: a layer's fills, which picking and clip bases go by, ignore them). */
+ * (nor cards that mask only lines: a layer's fills, which picking and clip bases go by, ignore them); and its Alpha Masks,
+ * those that can be asked. */
 static std::vector<LayerMask> live_rows(const Document &doc, const Layer &layer)
 {
-  std::vector<LayerMask> cards;
+  std::vector<LayerMask> cards = layer_alpha_cards(doc, layer, false);
+  std::erase_if(cards, [&](const LayerMask &m) { return !alpha_steps_asked(doc, m.steps); });
   for (LayerMask m : layer_mask_cards(doc, layer)) {
     if (!m.enabled || (m.cuts == MaskCuts::Lines && !m.clip)) {
       continue;
@@ -164,14 +192,43 @@ static bool clip_base_shows(const Document &doc, const Layer &base, float2 at, b
          (depth >= 2 || rows_show_at(doc, base, live_rows(doc, base), at, depth + 1));
 }
 
-/* Steps painted on `start`, top to bottom: whether `at` ends up white. */
-static bool steps_paint_at(const Document &doc, const std::vector<MaskStep> &steps, bool start, float2 at, int depth);
+/* An Alpha Mask's masking layer at `at`, as its picture has it (the renderer's draw_alpha_source): its layers shown or hidden,
+ * but for those left out, each under its own masks, the masking layer itself not under its own Clip to Below. */
+static bool alpha_source_shows(const Document &doc, const Layer &source, float2 at, const std::vector<uint64_t> &left_out,
+                               int depth, bool top = true)
+{
+  if (source.edit_out || source.opacity <= 0.0f || std::find(left_out.begin(), left_out.end(), source.id) != left_out.end()) {
+    return false;
+  }
+  if (depth < 2) {
+    std::vector<LayerMask> rows = live_rows(doc, source);
+    if (top) {
+      std::erase_if(rows, [](const LayerMask &m) { return m.clip; });
+    }
+    if (!rows_show_at(doc, source, rows, at, depth + 1)) {
+      return false;
+    }
+  }
+  if (source.is_group()) {
+    return std::any_of(source.children.begin(), source.children.end(), [&](const Layer &child) {
+      return alpha_source_shows(doc, child, at, left_out, depth, false);
+    });
+  }
+  if (source.is_raster()) {
+    return raster_pixel(source.raster, layer_world_transform(doc, source.id).inverted().apply(at)).a > 0.01f;
+  }
+  return layer_covers(doc, source, at, 0.0f, false, false, false);
+}
+
+/* Steps painted on `start`, top to bottom: whether `at` ends up white. (`alpha`: an Alpha Mask's.) */
+static bool steps_paint_at(const Document &doc, const std::vector<MaskStep> &steps, bool start, float2 at, int depth,
+                           bool alpha);
 
 /* Whether `at` is in a step's shape, before Invert. */
-static bool step_covers_at(const Document &doc, const MaskStep &step, float2 at, int depth)
+static bool step_covers_at(const Document &doc, const MaskStep &step, float2 at, int depth, bool alpha)
 {
   if (step.group) {
-    return steps_paint_at(doc, step.children, false, at, depth);
+    return steps_paint_at(doc, step.children, false, at, depth, alpha);
   }
   /* Its layers combined: any of them, the first and none of the others, or all of them. */
   bool inside = false;
@@ -184,6 +241,9 @@ static bool step_covers_at(const Document &doc, const MaskStep &step, float2 at,
     bool here = false;
     if (step.clip) {
       here = clip_base_shows(doc, *source, at, step.fills_only, depth);
+    }
+    else if (alpha) {
+      here = alpha_source_shows(doc, *source, at, step.left_out, depth);
     }
     else {
       here = layer_covers(doc, *source, at, 0.0f, step.fills_only, step.filled, false, step.strokes_only,
@@ -210,11 +270,12 @@ static bool step_covers_at(const Document &doc, const MaskStep &step, float2 at,
   return inside;
 }
 
-static bool steps_paint_at(const Document &doc, const std::vector<MaskStep> &steps, bool start, float2 at, int depth)
+static bool steps_paint_at(const Document &doc, const std::vector<MaskStep> &steps, bool start, float2 at, int depth,
+                           bool alpha)
 {
   bool shows = start;
   for (const MaskStep &step : steps) {
-    if (step.whole || step_covers_at(doc, step, at, depth) != step.invert) {
+    if (step.whole || step_covers_at(doc, step, at, depth, alpha) != step.invert) {
       shows = step.mode == MaskMode::Add;
     }
   }
@@ -223,12 +284,12 @@ static bool steps_paint_at(const Document &doc, const std::vector<MaskStep> &ste
 
 /* Cards, each its steps painted on its start, all of which must show, as the renderer evaluates them
  * (data/layer.hh). A step's mask layers lend their shapes as drawn, before their own masks, as the
- * renderer does; Clip to Below's base counts as it shows. */
+ * renderer does; Clip to Below's base and an Alpha Mask's layers count as they show. */
 static bool rows_show_at(const Document &doc, const Layer & /*owner*/, const std::vector<LayerMask> &cards, float2 at,
                          int depth)
 {
   for (const LayerMask &card : cards) {
-    if (!steps_paint_at(doc, card.steps, card.start_shown, at, depth)) {
+    if (!steps_paint_at(doc, card.steps, card.start_shown, at, depth, card.kind == MaskKind::Alpha)) {
       return false;
     }
   }

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -69,8 +70,9 @@ BoneCopyShift bone_copy_shift(const Layer &armature, const Bone &bone,
                               const std::map<uint64_t, SetupSnapshot::BoneSetup> *now = nullptr, int depth = 0);
 
 /* After the move is recorded (animation_record): every key on another frame of what moved, worked out
- * again against the new setup so it shows the same pose. Returns how many keys changed. */
-int keep_poses(Document &doc, const SetupSnapshot &before);
+ * again against the new setup so it shows the same pose. Returns how many keys changed. `held`: what has no keys is
+ * given one holding its old rest by the caller, so it shows where it did and takes nothing that hangs from it along. */
+int keep_poses(Document &doc, const SetupSnapshot &before, bool held = false);
 
 /* Keep Animation for a change on the setup frame that changes how the bones bend drawings (weights):
  * where each point of `layers` shows on every keyed frame, before the change. */
@@ -96,6 +98,10 @@ struct DrawingsShown {
 /* Whether frame 0 as it plays shows bone layer `armature`'s bones off their rest: posed there, or moved by an action or a fix
  * that plays there with no key on it. */
 bool armature_moved_on_first_frame(Document &doc, uint64_t armature);
+
+/* The frames of the current timeline keyed on what poses bone `id` of `rig`: the bone (its curve's handles, and how much its
+ * constraints hold, too), the bones above it, in the bone groups around as well, and those its constraints follow. */
+void bone_posed_frames(const Document &doc, const Layer &rig, uint64_t id, std::set<int> &r_frames);
 
 /* On the setup frame, before the change: the frames that matter (any keyed on the layers' points, their
  * bone layers' bones, or the transforms placing them) and where the points show on each. */

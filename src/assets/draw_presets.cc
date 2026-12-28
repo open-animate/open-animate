@@ -33,17 +33,6 @@ static std::string path_to_utf8(const fs::path &path)
   return std::string(s.begin(), s.end());
 }
 
-/* A name safe as a file name: characters Windows refuses become "_". */
-static std::string file_safe(std::string name)
-{
-  for (char &c : name) {
-    if (std::string("\\/:*?\"<>|").find(c) != std::string::npos) {
-      c = '_';
-    }
-  }
-  return name.empty() ? std::string("Preset") : name;
-}
-
 EraseSettings erase_defaults(DrawMode mode)
 {
   EraseSettings erase;
@@ -440,14 +429,14 @@ void draw_presets_reload()
   std::error_code ec;
   if (!dir.empty() && fs::is_directory(path_from_utf8(dir), ec)) {
     for (const fs::directory_entry &entry : fs::directory_iterator(path_from_utf8(dir), ec)) {
-      if (entry.path().extension() != DRAW_EXT) {
+      if (entry.path().extension() != DRAW_EXT || !entry.is_regular_file(ec)) {
         continue;
       }
       std::ifstream in(entry.path(), std::ios::binary);
       const json j = json::parse(std::string(std::istreambuf_iterator<char>(in), {}), nullptr, false);
       if (!j.is_discarded() && j.is_object()) {
         try {
-          saved.push_back(preset_from_json(j, path_to_utf8(entry.path().stem())));
+          saved.push_back(preset_from_json(j, text_readable(path_to_utf8(entry.path().stem()))));
         }
         catch (const json::exception &) {
           /* Skipped: a pen that can't be read leaves the others. */
@@ -496,7 +485,7 @@ std::string draw_preset_save(const DrawPreset &preset, std::string *r_error)
                                     [](const std::string &n) { return draw_preset_find(n) != nullptr; });
   std::error_code ec;
   fs::create_directories(path_from_utf8(dir), ec);
-  if (!file_replace(path_from_utf8(dir) / path_from_utf8(file_safe(p.name) + DRAW_EXT), preset_json(p).dump(2))) {
+  if (!file_replace(path_from_utf8(preset_file_new(dir, p.name, DRAW_EXT)), preset_json(p).dump(2, ' ', false, json::error_handler_t::replace))) {
     *r_error = "Couldn't write the pen to " + dir;
     return {};
   }
@@ -520,7 +509,7 @@ bool draw_preset_remove(const std::string &name, std::string *r_error)
     return false;
   }
   std::error_code ec;
-  fs::remove(path_from_utf8(library_dir()) / path_from_utf8(file_safe(name) + DRAW_EXT), ec);
+  fs::remove(path_from_utf8(preset_file_named(library_dir(), name, DRAW_EXT)), ec);
   if (ec) {
     *r_error = "Couldn't delete \"" + name + "\": " + ec.message();
     return false;

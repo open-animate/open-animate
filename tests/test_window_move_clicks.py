@@ -1,6 +1,7 @@
 """Clicks that end a move (a private copy). G or S on keys and points is kept by a click and called off by a right click wherever
 the mouse is by then: no button, row or menu of another editor under it takes the click too, nor the right click that lets go of a
-card.
+card or calls off Find Colours Under Pointer. The same for a brush being sized with F and the timing scaled with Alt S. A number field
+or a colour left while something else goes on (playing, another workspace): Esc leaves no key, and a colour picked has its own step.
 Run: OpenAnimate --background --python tests/test_window_move_clicks.py
 """
 import json
@@ -130,6 +131,151 @@ def in_a_window():
             assert steps()[len(before):] == ([] if button else ["Move"]), (place, button, steps())
             assert state() == was, (place, button, was, state())
 
+        # --- F on a brush and Alt S on the timing, the mouse gone over Properties or a layer's row by the click
+        SHOWN, OPACITY, LAYER = (1477, 511), (1516, 602), (1408, 92)
+        for name in ("F", "Alt S"):
+            go("ops.wm.read_homefile(confirmed='1')\nL.active.add_curve([(0, 0), (.3, 0), (.3, .3)], closed=True, fill=True)\n"
+               "wm.properties_tab('LAYER')\nops.wm.tool_select()", 0.4)
+            if name == "Alt S":
+                go("doc.auto_key = True\nfor f, x in ((10, -.5), (30, .5)):\n    doc.frame_current = f; L.active.location_x = x\n"
+                   "doc.frame_current = 12; doc.motion_paths = True; ops.wm.tool_motion_path()\n"
+                   "ops.anim.motion_path_select(layer=str(L.active.id), frame='20')", 0.6)
+            else:
+                go("ops.wm.tool_draw(mode='FREEHAND')", 0.3)
+            look = lambda: get("[[l.visible for l in L.all()], [l.name for l in L.all() if l.selected], L.active.opacity, _oanim.menu_open()]")
+            for place, button in ((SHOWN, 0), (SHOWN, 1), (LAYER, 1), (OPACITY, None)):
+                if name == "Alt S":
+                    x0, _, _, y1, first, step = get("[list(p) for p in _oanim.timeline_places()][0]")
+                    at = (x0 + (30 - first) / step, y1 + 15)
+                    mouse(*at)
+                    mouse(*at)
+                    key("S", alt=True)
+                else:
+                    at = (500, 300)
+                    mouse(*at)
+                    key("F")
+                mouse(at[0] + 40, at[1])
+                mouse(at[0] + 50, at[1])
+                was, before = look(), steps()
+                mouse(*place)
+                mouse(place[0] + 1, place[1])
+                if button is None:
+                    key("-")
+                else:
+                    click(place[0] + 1, place[1], button)
+                new = steps()[len(before):]
+                assert new in ([], ["Scale Path Spacing"]) and look() == was, (name, place, button, new, was, look())
+                assert (new == []) == (button != 0 or name == "F"), (name, place, button, new)
+                key("Escape")
+
+        # --- F on a brush, then a key that takes another tool or hides the overlays: its size as it was, and clicks work again
+        path = ("doc.auto_key = True\nfor f, x in ((10, -.5), (30, .5)):\n    doc.frame_current = f; L.active.location_x = x\n"
+                "doc.frame_current = 12; doc.motion_paths = True; ops.wm.tool_motion_path()\n"
+                "ops.anim.motion_path_brush_set(brush='GRAB')")
+        for tool, leave, held in ((path, "T", {}), (path, "Z", {"alt": True}), ("ops.wm.tool_sculpt()", "K", {})):
+            go("ops.wm.read_homefile(confirmed='1')\nL.active.add_curve([(0, 0), (.3, 0), (.3, .3)], closed=True, fill=True)\n"
+               "wm.properties_tab('LAYER')\n" + tool, 0.6)
+            mouse(500, 300)
+            mouse(501, 300)
+            key("F")
+            mouse(530, 300)
+            mouse(540, 300)
+            key(leave, **held)
+            time.sleep(0.2)
+            click(*SHOWN)
+            time.sleep(0.2)
+            assert get("L.active.visible") is False, ("a click after F and", leave, tool[:30])
+            if held:
+                key("Z", alt=True)
+
+        # --- G on a key of a motion path with one number typed: the other way it stays, whatever the mouse did
+        go("ops.wm.read_homefile(confirmed='1')\nL.active.add_curve([(0, 0), (.3, 0), (.3, .3)])\nops.mesh.select_none()\n" + path +
+           "\nops.anim.motion_path_brush_set(brush='EDIT')\nops.anim.motion_path_select(layer=str(L.active.id), frame='30')", 0.6)
+        at_30 = lambda: get("[list(k['value']) for k in L.active.keyframes('position') if k['frame'] == 30][0]")
+        was = at_30()
+        mouse(500, 300)
+        mouse(501, 300)
+        key("G")
+        mouse(520, 420)
+        mouse(521, 420)
+        key("1")
+        key("Return")
+        now = at_30()
+        assert abs(now[0] - was[0] - 1) < 1e-3 and abs(now[1] - was[1]) < 1e-3, ("moved by the number typed alone", was, now)
+
+        # --- The timing chart on an IK End's path: a click on a tick picks it there, as on a bone's own
+        for path in ("head", "ik"):
+            bones = ("ops.armature.bone_add(name='u', head_x='0', head_y='0', tail_x='1.2', tail_y='0', parent='')\n"
+                     "ops.armature.bone_add(name='b', head_x='1.2', head_y='0', tail_x='2.4', tail_y='.1', parent='u')\n"
+                     "ops.armature.ik_end_add(bone='b')\n" if path == "ik" else
+                     "ops.armature.bone_add(name='b', head_x='0', head_y='0', tail_x='.3', tail_y='0', parent='')\n")
+            pose = ("L.active.bone_set('u', angle=x * .5); L.active.bone_set('b', angle=y * .9)" if path == "ik" else
+                    "L.active.bone_set('b', position=(x, y))")
+            go("ops.wm.read_homefile(confirmed='1')\nops.layer.new_bone(); L.active.name = 'Arm'\n" + bones +
+               "doc.auto_key = True\nfor f, x, y in ((10, -1.5, -.8), (20, 0, .8), (32, 1.5, -.6), (44, 1.6, .9)):\n"
+               "    doc.frame_current = f; " + pose + "\ndoc.frame_current = 5; L.active.select_bone('b')\n"
+               "doc.motion_paths = True; ops.wm.tool_motion_path(); ops.anim.motion_path_brush_set(brush='EDIT_TIMING')", 0.8)
+            assert "FINISHED" in go("print(ops.anim.motion_path_select(frame='15', layer=str(L.active.id), bone='b', "
+                                    "%s='1'))" % path, 0.6)
+            assert get("len(wm.timing_chart_rows())") == 1, path
+            stretch = get("[t for z in wm.motion_path_timing() for t in z['stretches'] if t['start'] == 32][0]")
+            tick = 32 + (stretch["end"] - 32) * stretch["progress"][38 - 32]
+            x0, _, _, y1, first, step = get("[list(p) for p in _oanim.timeline_places()][0]")
+            click(x0 + (tick - first) / step, y1 + 15)
+            picked = get("[d['frame'] for d in wm.motion_path_dots()]")
+            assert picked == [38], (path, picked)
+
+        # --- Find Colours Under Pointer called off with a right click: no menu of what is under it, nothing picked
+        go("ops.wm.read_homefile(confirmed='1')\nops.layer.new()\n_oanim.preferences_window_open('themes', '')", 0.8)
+        for place in ((300, 300), (1408, 113)):
+            click(1161, 208)
+            assert get("_oanim.colour_sample_on()")
+            was, before = state(), steps()
+            click(*place, 1)
+            assert not get("_oanim.colour_sample_on()")
+            assert (state(), steps()) == (was, before), (place, was, state(), steps())
+            key("Escape")
+        click(1168, 180)
+
+        # --- An animated Opacity while it plays: opened, typed in or dragged, then Esc: no key, no step
+        go("ops.wm.read_homefile(confirmed='1')\nL.active.add_curve([(0, 0), (.3, 0), (.3, .3)])\nwm.properties_tab('LAYER')\n"
+           "doc.auto_key = True\nfor f, v in ((1, .9), (20, .4), (40, .8)):\n    doc.frame_current = f; L.active.opacity = v\n"
+           "ops.anim.previewrange_set(frame_start='1', frame_end='40'); doc.frame_current = 5\nops.mesh.select_all()", 0.6)
+        keys = lambda: get("[[k['frame'], round(k['value'], 3)] for k in L.active.keyframes('opacity')]")
+        was, before = keys(), steps()
+        for how in ("opened", "typed", "dragged", "kept"):
+            mouse(400, 300)
+            go("ops.screen.animation_play()", 0.3)
+            if how == "dragged":
+                drag(OPACITY, (-60, 0), "Escape")
+            else:
+                click(*OPACITY)
+                if how != "opened":
+                    key("A", ctrl=True)
+                    key("F13")
+                    type_in("0.5")
+                time.sleep(0.3)
+                key("Return" if how == "kept" else "Escape")
+            go("ops.screen.animation_cancel()", 0.3)
+            if how != "kept":
+                assert (keys(), steps()) == (was, before), (how, keys(), steps()[len(before):])
+        assert len(keys()) == len(was) + 1 and steps() == before + ["Change Opacity"], (keys(), steps())
+
+        # --- A colour picked, then another workspace with the picker still open: a step of its own
+        go("ops.wm.read_homefile(confirmed='1')\nL.active.add_curve([(0, 0), (.3, 0), (.3, .3)])\nops.mesh.select_all()\n"
+           "wm.properties_tab('DOCUMENT')", 0.6)
+        colour = lambda: get("[round(v, 3) for v in _oanim.document_background()]")
+        was, before = colour(), steps()
+        click(1486, 523)
+        place = get("_oanim.color_picker()['places']['square']")
+        click(place[0] + (place[2] - place[0]) * .8, place[1] + (place[3] - place[1]) * .3)
+        picked = colour()
+        assert picked != was
+        key("PageDown", ctrl=True)
+        time.sleep(0.5)
+        assert steps() == before + ["Color"], steps()
+        go("ops.ed.undo()", 0.3)
+        assert colour() == was, (colour(), was)
         print("in a window", flush=True)
     finally:
         proc.kill()

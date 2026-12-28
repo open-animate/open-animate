@@ -214,6 +214,9 @@ struct Document {
   /* While Edit Frame 0 works on the drawings as they show on another frame (anim/edit_frame_zero.hh): the document there,
    * whose layers' places these have. Null: no such edit under way. */
   const Document *placed_from = nullptr;
+  /* Springs swing nothing meanwhile: every bone where its keys put it (what is measured to be put back must not be the
+   * swing, which goes by the rest and the keys). */
+  bool springs_still = false;
   /* Meanwhile frame-by-frame layers keep the drawing they show, whatever the frame. */
   bool frames_held = false;
   /* The frame the plain values (layer transforms, point positions) were last evaluated at;
@@ -518,6 +521,13 @@ struct ClipState {
   bool on = false;  /* All of those are clipped. */
 };
 ClipState layers_clip_state(const Document &doc, const std::vector<const Layer *> &layers);
+/* Clipped layers grouped without what they clip to: the group clips in their place (`clip_taken_from` before it is added; given
+ * to it before they go in). With their base, or of others, it clips to nothing, wherever it is put. */
+struct ClipTaken {
+  bool on = false, fills_only = false, show = true;
+};
+ClipTaken clip_taken_from(const Document &doc, const std::vector<uint64_t> &ids);
+void clip_give(Document &doc, uint64_t group, const std::vector<uint64_t> &ids, const ClipTaken &clip);
 /* `ids` (top first) were just put where they are: one between a clipped layer and what it clips to joins them, rather
  * than becoming their base. `before`: layer_clip_bases from before, so a base moved in place stays one. */
 void layers_clip_join(Document &doc, const std::vector<uint64_t> &ids, const std::map<uint64_t, uint64_t> &before);
@@ -544,6 +554,21 @@ size_t layer_masks_place(const std::vector<LayerMask> &masks, MaskKind kind);
 bool layer_mask_fits(const Document &doc, const Layer &layer, const LayerMask &card);
 /* The first of `ids` that can't mask in a Shape Mask (a raster or media layer), or null. */
 const Layer *mask_layers_shapeless(const Document &doc, const std::vector<uint64_t> &ids);
+/* While it lives, masks on what is in layer `id` go by the eyes inside it alone: a hidden group that masks is drawn as it
+ * looks shown, and its layers' masks with Masks While Hidden off then mask as they do there. */
+class MasksShownWithin {
+ public:
+  /* (Nothing changes for one that shows.) */
+  MasksShownWithin(const Document &doc, uint64_t id);
+  ~MasksShownWithin();
+  MasksShownWithin(const MasksShownWithin &) = delete;
+  MasksShownWithin &operator=(const MasksShownWithin &) = delete;
+
+ private:
+  bool added_ = false;
+};
+/* Those hidden groups, one within another's picture: for what is kept of a layer's masks, which go by them. */
+const std::vector<uint64_t> &masks_shown_within();
 /* A layer's cards and those of each kind shown as they apply (layer_mask_cards' Shape Masks and the Alpha Masks
  * there are), in layer.masks' places, with Clip to Below's card after them: for the summary. */
 std::vector<LayerMask> layer_mask_cards_both(const Document &doc, const Layer &layer);

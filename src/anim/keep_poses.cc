@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <set>
 #include <type_traits>
 #include <string>
 
 #include "anim/animation.hh"
+#include "anim/bone_curve.hh"
 #include "anim/controller.hh"
 #include "anim/deform.hh"
 #include "anim/draw_order.hh"
@@ -50,6 +52,17 @@ SetupSnapshot setup_snapshot(const Document &doc, const std::vector<uint64_t> &l
       taken.push_back(layer.id);
     }
   });
+  /* The bone layers inside them whose bones hang from theirs, which their move takes along. */
+  for (size_t i = 0; i < taken.size(); i++) {
+    for (const Layer *layer : document_layers_flat(doc)) {
+      if (std::any_of(layer->bones.begin(), layer->bones.end(),
+                      [&](const Bone &b) { return b.outer_bone != 0 && b.outer_layer == taken[i]; }) &&
+          std::find(taken.begin(), taken.end(), layer->id) == taken.end())
+      {
+        taken.push_back(layer->id);
+      }
+    }
+  }
   for (const uint64_t id : taken) {
     const Layer *layer = layer_find(doc, id);
     if (!layer || layer->is_reference()) {
@@ -208,41 +221,175 @@ static bool timeline_value(const Channel<T> &ch, const std::string *name, int fr
   return true;
 }
 
-/* A bone posed on another frame hangs from its parent as that shows there. A parent with keys shows where it did (its
- * keys make up for the setup's move), but one with none goes along with its setup, and what hangs from it with it: how
- * the frame bone `id` carries its children in moved on `frame` of a timeline, from the frame it is now to the one it was
- * (nothing where it stayed). `bones`: as they were keyed. Bones with constraints, or their own angle whatever their
- * parent's, are left alone. `ways`: for directions, which a bone's size leaves as they are (but where it flips them). */
-static Transform2D parent_frame_back(const Layer &layer, const std::vector<Bone> &bones,
-                                     const std::map<uint64_t, SetupSnapshot::BoneSetup> &was, uint64_t id,
-                                     const std::string *name, int frame, bool ways, int depth = 0)
+/* The bones of a bone layer before its keys are changed: as they were keyed, and how they rested. */
+struct RigBefore {
+  std::vector<Bone> bones;
+  const std::map<uint64_t, SetupSnapshot::BoneSetup> *rest = nullptr;
+};
+using RigsBefore = std::map<uint64_t, RigBefore>;
+
+/* Keep End Distance: what the place of a bone resting at `x` along a parent `length` long is taken through where that is
+ * `stretch` times its length (as bone_keep_end_by). */
+static Transform2D end_kept(const Bone &child, float x, float length, float stretch)
 {
-  const Bone *now = id != 0 && depth < 256 ? bone_find(layer, id) : nullptr;
-  const auto keyed = std::find_if(bones.begin(), bones.end(), [&](const Bone &b) { return b.id == id; });
-  const auto rest = was.find(id);
-  if (!now || keyed == bones.end() || rest == was.end() || bone_is_controller(*now) || angle_from_parent_rest(*now) ||
-      now->outer_bone != 0 ||
-      std::any_of(now->constraints.begin(), now->constraints.end(), [](const BoneConstraint &c) { return c.enabled; }))
+  stretch = std::fabs(stretch);
+  if (!child.keep_end_distance || bone_is_controller(child) || std::fabs(stretch - 1.0f) <= 1e-7f || stretch <= 1e-6f ||
+      length <= 1e-9f)
   {
     return Transform2D();
   }
-  const Transform2D above = parent_frame_back(layer, bones, was, now->parent, name, frame, ways, depth + 1);
+  const float end = x > 0.5f * length ? length : 0.0f;
+  return {1.0f / stretch, 0.0f, 0.0f, 1.0f, end - end / stretch, 0.0f};
+}
+
+/* What `child` (a bone of `rig`) hangs from: that bone's size on `frame` of a timeline against its setup's (x along it, y
+ * across), as keyed before and as it will be once its own scale keys make up for a new length; and those lengths. */
+struct ParentSize {
+  float2 was{1.0f, 1.0f}, now{1.0f, 1.0f};
+  float length_was = 0.0f, length_now = 0.0f;
+};
+
+static float2 size_ratio(float2 scale, float2 setup)
+{
+  return {std::fabs(setup.y) > 1e-6f ? scale.y / setup.y : 1.0f, std::fabs(setup.x) > 1e-6f ? scale.x / setup.x : 1.0f};
+}
+
+static ParentSize parent_size(const Document &doc, const RigsBefore &before, const Layer &rig, const Bone &child,
+                              const std::string *name, int frame)
+{
+  ParentSize size;
+  const uint64_t id = child.parent != 0 ? child.parent : child.outer_bone;
+  const Layer *layer = child.parent != 0 ? &rig : child.outer_bone != 0 ? layer_find(doc, child.outer_layer) : nullptr;
+  const auto was = layer ? before.find(layer->id) : before.end();
+  const Bone *now = was != before.end() ? bone_find(*layer, id) : nullptr;
+  if (!now || bone_is_controller(*now)) {
+    return size;
+  }
+  const std::vector<Bone> &bones = was->second.bones;
+  const auto keyed = std::find_if(bones.begin(), bones.end(), [&](const Bone &b) { return b.id == id; });
+  const auto rest = was->second.rest->find(id);
+  if (keyed == bones.end() || rest == was->second.rest->end()) {
+    return size;
+  }
+  float2 scale;
+  const bool sized = timeline_value(keyed->scale_keys, name, frame, now->setup_scale, scale);
+  size.was = size.now = size_ratio(scale, now->setup_scale);
+  size.length_was = rest->second.length;
+  size.length_now = now->length;
+  if (sized && size.length_now > 1e-9f && std::fabs(size.length_now - size.length_was) > 1e-9f) {
+    size.now.x *= size.length_was / size.length_now;
+  }
+  return size;
+}
+
+/* A bone's axes hang from its parent's without the parent's stretch (BonePose::carry), its place from the parent as it
+ * shows, through `kept` (end_kept): what brings the one to the other, in that place's space. */
+static Transform2D axes_unstretched(float2 size, const Transform2D &kept)
+{
+  const float along = std::fabs(size.x), across = std::fabs(size.y);
+  return along < 1e-6f || across < 1e-6f ? Transform2D() : Transform2D::scaling({across / along / kept.a, 1.0f});
+}
+
+/* The size a bone that takes none of its parent's (Inherit Scale) sheds on `frame`: the widths of all it hangs from, up to
+ * the next one that takes none. */
+static float size_shed(const Document &doc, const RigsBefore &before, const Layer &rig, const Bone &child, const std::string *name,
+                       int frame)
+{
+  float width = 1.0f;
+  const Layer *layer = &rig;
+  const Bone *bone = &child;
+  for (int depth = 0; depth < 256; depth++) {
+    width *= std::fabs(parent_size(doc, before, *layer, *bone, name, frame).was.y);
+    const uint64_t up = bone->parent != 0 ? bone->parent : bone->outer_bone;
+    layer = bone->parent != 0 ? layer : bone->outer_bone != 0 ? layer_find(doc, bone->outer_layer) : nullptr;
+    bone = layer ? bone_find(*layer, up) : nullptr;
+    if (!bone || bone->inherit_scale == InheritScale::None) {
+      break;
+    }
+  }
+  return width > 1e-6f ? width : 1.0f;
+}
+
+/* A bone posed on another frame hangs from its parent as that shows there. A parent with keys shows where it did (its
+ * keys make up for the setup's move), but one with none goes along with its setup, and what hangs from it with it: how
+ * the frame the parent of `child` (a bone of `rig`; its parent there, or in a bone layer around it) carries it in moved
+ * on `frame` of a timeline, from the frame it is now to the one it was (nothing where it stayed). Parents with
+ * constraints (but a Limit Angle not reached), or their own angle whatever their parent's, are left alone. `ways`: for
+ * directions, which a bone's size leaves as they are (but where it flips them). */
+static Transform2D parent_frame_back(const Document &doc, const RigsBefore &before, const Layer &rig, const Bone &child,
+                                     const std::string *name, int frame, bool ways, int depth = 0)
+{
+  const uint64_t id = child.parent != 0 ? child.parent : child.outer_bone;
+  const Layer *layer = child.parent != 0 ? &rig : child.outer_bone != 0 ? layer_find(doc, child.outer_layer) : nullptr;
+  const auto was = layer ? before.find(layer->id) : before.end();
+  if (id == 0 || depth >= 256 || was == before.end()) {
+    return Transform2D();
+  }
+  const std::vector<Bone> &bones = was->second.bones;
+  const Bone *now = bone_find(*layer, id);
+  const auto keyed = std::find_if(bones.begin(), bones.end(), [&](const Bone &b) { return b.id == id; });
+  const auto rest = was->second.rest->find(id);
+  if (!now || keyed == bones.end() || rest == was->second.rest->end() || bone_is_controller(*now) || angle_from_parent_rest(*now)) {
+    return Transform2D();
+  }
+  const Transform2D above = parent_frame_back(doc, before, *layer, *now, name, frame, ways, depth + 1);
   float2 t, scale;
   float u;
   const bool placed = timeline_value(keyed->position_keys, name, frame, float2{0.0f, 0.0f}, t);
   const bool turned = timeline_value(keyed->angle_keys, name, frame, 0.0f, u);
   timeline_value(keyed->scale_keys, name, frame, now->setup_scale, scale);
+  const float2 at = rest->second.position + rotate(t, rest->second.angle);
+  const float angle = rest->second.angle + u;
+  /* (Its turn goes by directions alone, as its keys do.) */
+  const Transform2D above_ways =
+      ways || !turned ? above : parent_frame_back(doc, before, *layer, *now, name, frame, true, depth + 1);
+  const float2 way = above_ways.apply_vector(rotate(float2{1.0f, 0.0f}, angle));
+  const float angle_now = turned ? std::atan2(way.y, way.x) : now->setup_angle;
+  const float u_now = turned ? u + std::remainder(angle_now - now->setup_angle - u, 2.0f * PI) : 0.0f;
+  if (std::any_of(now->constraints.begin(), now->constraints.end(), [&](const BoneConstraint &c) {
+        const auto free = [&](float by) { return by >= c.min_angle && by <= c.max_angle; };
+        return c.enabled && !(c.type == BoneConstraintType::LimitAngle && free(u) && free(u_now));
+      }))
+  {
+    return Transform2D();
+  }
+  Transform2D kept_was, kept_now, axes_was, axes_now;
   if (ways) {
     scale = {scale.x < 0.0f ? -1.0f : 1.0f, scale.y < 0.0f ? -1.0f : 1.0f};
   }
-  const auto local = [&](float2 at, float angle) {
-    return Transform2D::translate(at) * Transform2D::rotate(angle) * Transform2D::scaling({scale.y, scale.x});
+  float2 scale_now = scale;
+  if (!ways && std::fabs(now->setup_scale.y) > 1e-6f) {
+    const float stretch = scale.y / now->setup_scale.y;
+    const auto own = before.find(rig.id);
+    const auto child_rest = own != before.end() ? own->second.rest->find(child.id) : std::map<uint64_t, SetupSnapshot::BoneSetup>::const_iterator();
+    const bool known = own != before.end() && child_rest != own->second.rest->end();
+    kept_was = end_kept(child, known ? child_rest->second.position.x : child.setup_position.x, rest->second.length, stretch);
+    const bool resized = std::fabs(now->length - rest->second.length) > 1e-9f;
+    if (resized && depth > 0) {
+      /* Longer or shorter, with what is asked about further down: as it will show, its scale keys changed. */
+      scale_now.y *= parent_size(doc, before, rig, child, name, frame).now.x / stretch;
+      kept_now = end_kept(child, child.setup_position.x, now->length, scale_now.y / now->setup_scale.y);
+    }
+    else {
+      /* (children_keep_places puts right the keys of what hangs from it: not twice.) */
+      kept_now = resized ? kept_was : end_kept(child, child.setup_position.x, now->length, stretch);
+    }
+  }
+  if (!ways) {
+    const ParentSize size = parent_size(doc, before, *layer, *now, name, frame);
+    axes_was = axes_unstretched(size.was, end_kept(*now, rest->second.position.x, size.length_was, size.was.x));
+    axes_now = axes_unstretched(size.now, end_kept(*now, now->setup_position.x, size.length_now, size.now.x));
+    if (now->inherit_scale == InheritScale::None) {
+      const float shed = 1.0f / size_shed(doc, before, *layer, *now, name, frame);
+      axes_was = axes_was * Transform2D::scaling({shed, shed});
+      axes_now = axes_now * Transform2D::scaling({shed, shed});
+    }
+  }
+  const auto local = [&](float2 head, float turn, const Transform2D &axes, float2 size, const Transform2D &kept) {
+    return Transform2D::translate(head) * axes * Transform2D::rotate(turn) * Transform2D::scaling({size.y, size.x}) * kept;
   };
-  const float2 at = rest->second.position + rotate(t, rest->second.angle);
-  const float angle = rest->second.angle + u;
-  const float2 way = above.apply_vector(rotate(float2{1.0f, 0.0f}, angle));
-  const Transform2D shown = local(at, angle), shows = local(placed ? above.apply(at) : now->setup_position,
-                                                            turned ? std::atan2(way.y, way.x) : now->setup_angle);
+  const Transform2D shown = local(at, angle, axes_was, scale, kept_was);
+  const Transform2D shows = local(placed ? above.apply(at) : now->setup_position, angle_now, axes_now, scale_now, kept_now);
   if (std::fabs(shows.a * shows.d - shows.b * shows.c) < 1e-9f) {
     return Transform2D();
   }
@@ -355,7 +502,7 @@ static int children_keep_places(Document &doc, const Layer &rig, const SetupSnap
   return changed;
 }
 
-int keep_poses(Document &doc, const SetupSnapshot &snapshot)
+int keep_poses(Document &doc, const SetupSnapshot &snapshot, bool held)
 {
   /* (Copied only for the rigs with bones that show their own angle.) */
   SetupSnapshot hung;
@@ -371,7 +518,7 @@ int keep_poses(Document &doc, const SetupSnapshot &snapshot)
   std::set<std::string> fixes;
   for (const Layer *l : document_layers_flat(doc)) {
     for (const std::string &name : l->actions) {
-      if (l->is_bone_layer() && action_adds(*l, name)) {
+      if (l->is_bone_layer() && action_adds_or_plays(doc, *l, name)) {
         action_bone_actions.insert(name);
       }
     }
@@ -393,6 +540,12 @@ int keep_poses(Document &doc, const SetupSnapshot &snapshot)
   };
   /* The scale keys of the bones made longer or shorter, as they were, by bone layer. */
   std::vector<std::pair<const Layer *, std::map<uint64_t, Channel<float2>>>> resized;
+  RigsBefore rigs_before;
+  for (const SetupSnapshot::LayerSetup &s : before.layers) {
+    if (const Layer *layer = layer_find(doc, s.layer); layer && !layer->bones.empty()) {
+      rigs_before[layer->id] = {layer->bones, &s.bones};
+    }
+  }
   for (const SetupSnapshot::LayerSetup &s : before.layers) {
     Layer *layer = layer_find(doc, s.layer);
     if (!layer) {
@@ -430,17 +583,26 @@ int keep_poses(Document &doc, const SetupSnapshot &snapshot)
     }
     /* Bones: a key holds the position along the setup's axes and the angle added to the setup's. */
     std::map<uint64_t, Channel<float2>> scales;
-    const std::vector<Bone> bones = layer->bones;
-    /* Whether a bone above `b` rests elsewhere. */
+    /* Whether a bone above `b` rests elsewhere or is of another length, in its bone layer or one around it. */
     const auto parent_moved = [&](const Bone &b) {
-      int depth = 0;
-      for (const Bone *up = bone_find(*layer, b.parent); up && depth < 256; up = bone_find(*layer, up->parent), depth++) {
-        const auto rest = s.bones.find(up->id);
-        if (rest != s.bones.end() && (length(up->setup_position - rest->second.position) > 1e-9f ||
-                                      std::fabs(up->setup_angle - rest->second.angle) > 1e-9f))
+      const Layer *rig = layer;
+      const Bone *bone = &b;
+      for (int depth = 0; depth < 256; depth++) {
+        const uint64_t id = bone->parent != 0 ? bone->parent : bone->outer_bone;
+        rig = bone->parent != 0 ? rig : bone->outer_bone != 0 ? layer_find(doc, bone->outer_layer) : nullptr;
+        const auto was = rig ? rigs_before.find(rig->id) : rigs_before.end();
+        const Bone *up = was != rigs_before.end() ? bone_find(*rig, id) : nullptr;
+        if (!up) {
+          return false;
+        }
+        const auto rest = was->second.rest->find(id);
+        if (rest != was->second.rest->end() && (length(up->setup_position - rest->second.position) > 1e-9f ||
+                                                std::fabs(up->setup_angle - rest->second.angle) > 1e-9f ||
+                                                std::fabs(up->length - rest->second.length) > 1e-9f))
         {
           return true;
         }
+        bone = up;
       }
       return false;
     };
@@ -455,7 +617,7 @@ int keep_poses(Document &doc, const SetupSnapshot &snapshot)
       const BoneCopyShift copied = bone_copy_shift(*layer, b, s.bones);
       const bool moved = length(b.setup_position - was.position) > 1e-9f ||
                          std::fabs(b.setup_angle - was.angle) > 1e-9f || was.hung != 0.0f || copied.any() ||
-                         parent_moved(b);
+                         (!held && parent_moved(b));
       /* An action bone's angle keys in its own action say which turn plays which frame: they keep
        * the turn's meaning as its mainline keys do. */
       std::string own_action_bones;
@@ -466,7 +628,12 @@ int keep_poses(Document &doc, const SetupSnapshot &snapshot)
       }
       if (moved) {
         const auto back = [&](int frame, const std::string *name, bool ways) {
-          return parent_frame_back(*layer, bones, s.bones, b.parent, name, frame, ways);
+          /* (Its own action's keys say which turn of the mainline plays what: they go as the mainline's do.) */
+          static const std::string mainline;
+          const bool own = name && !own_action_bones.empty() && *name == own_action_bones;
+          return held ? Transform2D() :
+                        parent_frame_back(doc, rigs_before, *layer, b, !own ? name : doc.action.empty() ? nullptr : &mainline,
+                                          own ? 1 : frame, ways);
         };
         changed += each_posed_key(b.position_keys, adding_to(*layer, b, &b.position_keys),
                                   [&](float2 &t, int frame, const std::string *name) {
@@ -573,6 +740,126 @@ bool armature_moved_on_first_frame(Document &doc, uint64_t armature)
                      [&](const BonePose &p, const BonePose &q) { return same(p.pose, q.pose) && same(p.knob, q.knob); });
 }
 
+/* What has been looked at for the frames something shows a pose of its own on: bones, and channels by their paths. */
+struct PosedSeen {
+  std::set<std::pair<uint64_t, uint64_t>> bones;
+  std::set<std::pair<uint64_t, std::string>> channels;
+};
+
+static void posed_frames_add(const Document &doc, const Layer &rig, uint64_t id, std::set<int> &r_frames, PosedSeen &seen);
+
+template<typename T> static void keyed_frames_add(const Channel<T> &ch, std::set<int> &r_frames)
+{
+  for (const Key<T> &k : ch.keys) {
+    if (k.frame != 0 || k.posed) {
+      /* (The pose on frame 0.) */
+      r_frames.insert(k.frame != 0 ? k.frame : FRAME_POSE);
+    }
+  }
+}
+
+/* The frames what a driver of `layer`'s channels (those whose path `driven` says yes to) reads is keyed on: another bone's
+ * pose, or a channel of any layer's, with what drives or plays that in turn. */
+static void driver_frames_add(const Document &doc, const Layer &layer, const std::function<bool(const std::string &)> &driven,
+                              std::set<int> &r_frames, PosedSeen &seen)
+{
+  for (const Driver &d : doc.drivers) {
+    if (d.target.layer != layer.id || !driven(d.target.path)) {
+      continue;
+    }
+    for (const DriverVar &var : d.vars) {
+      const Layer *from = layer_find(doc, var.source.layer);
+      const std::string &path = var.source.path;
+      const size_t end = from && path.rfind("bones[\"", 0) == 0 ? bone_path_name_end(path) : std::string::npos;
+      if (const Bone *b = end != std::string::npos ? bone_find_by_name(*from, path.substr(7, end - 7)) : nullptr) {
+        posed_frames_add(doc, *from, b->id, r_frames, seen);
+        continue;
+      }
+      if (!from || !seen.channels.insert({from->id, path}).second) {
+        continue;
+      }
+      /* (A shape's place is its points'.) */
+      const bool points = path.rfind("shapes[", 0) == 0;
+      bool played = false;
+      for (const ChannelRef &ref : layer_channels(*const_cast<Layer *>(from), points)) {
+        if (!points && ref.path != path) {
+          continue;
+        }
+        const auto add = [&](const auto &ch) {
+          keyed_frames_add(ch, r_frames);
+          played = played || !ch.actions.empty();
+        };
+        ref.scalar ? add(*ref.scalar) : ref.vector ? add(*ref.vector) : void();
+      }
+      driver_frames_add(doc, *from, [&](const std::string &to) { return to == path; }, r_frames, seen);
+      /* An action moves it as a bone of a bone layer around it turns. */
+      for (const Layer *rig = played ? layer_armature(doc, from->id) : nullptr; rig; rig = layer_armature(doc, rig->id)) {
+        for (const Bone &b : rig->bones) {
+          posed_frames_add(doc, *rig, b.id, r_frames, seen);
+        }
+      }
+    }
+  }
+}
+
+/* As bone_posed_frames, leaving out what is in `seen`. */
+static void posed_frames_add(const Document &doc, const Layer &rig, uint64_t id, std::set<int> &r_frames, PosedSeen &seen)
+{
+  const Bone *bone = bone_find(rig, id);
+  /* (A bone's id is its bone layer's own.) */
+  if (!bone || !seen.bones.insert({rig.id, id}).second) {
+    return;
+  }
+  std::set<std::string> actions;
+  const auto add = [&](const auto &ch) {
+    keyed_frames_add(ch, r_frames);
+    for (const auto &[name, keys] : ch.actions) {
+      actions.insert(name);
+    }
+  };
+  add(bone->position_keys);
+  add(bone->angle_keys);
+  add(bone->scale_keys);
+  if (bone_curve_has(*bone)) {
+    bone_curve_channels(*bone, [&](std::string_view, const float &, const Channel<float> &keys) { add(keys); });
+  }
+  for (const BoneConstraint &c : bone->constraints) {
+    if (c.enabled) {
+      add(c.influence_keys);
+      add(c.pin_keys);
+      posed_frames_add(doc, rig, c.target, r_frames, seen);
+    }
+  }
+  const std::string own = "bones[\"" + bone->name + "\"].";
+  driver_frames_add(doc, rig, [&](const std::string &to) { return to.rfind(own, 0) == 0; }, r_frames, seen);
+  /* An action played by keys on its own Frame moves it on those. */
+  for (const Layer *owner = &rig; owner; owner = layer_armature(doc, owner->id)) {
+    for (const ActionPlay &play : owner->action_plays) {
+      const std::string path = action_frame_path(play.name);
+      if (!play.mute && actions.count(play.name) && seen.channels.insert({owner->id, path}).second) {
+        keyed_frames_add(play.frame_keys, r_frames);
+        driver_frames_add(doc, *owner, [&](const std::string &to) { return to == path; }, r_frames, seen);
+      }
+    }
+  }
+  if (bone->parent != 0) {
+    posed_frames_add(doc, rig, bone->parent, r_frames, seen);
+  }
+  else if (const Layer *around = bone->outer_bone != 0 ? layer_find(doc, bone->outer_layer) : nullptr) {
+    posed_frames_add(doc, *around, bone->outer_bone, r_frames, seen);
+    /* A knob, a turn, a pin or a driver there can move it on frames of its own. */
+    for (const Bone &b : around->bones) {
+      posed_frames_add(doc, *around, b.id, r_frames, seen);
+    }
+  }
+}
+
+void bone_posed_frames(const Document &doc, const Layer &rig, uint64_t id, std::set<int> &r_frames)
+{
+  PosedSeen seen;
+  posed_frames_add(doc, rig, id, r_frames, seen);
+}
+
 DrawingsShown drawings_shown_capture(Document &doc, const std::vector<uint64_t> &layers)
 {
   DrawingsShown out;
@@ -606,9 +893,7 @@ DrawingsShown drawings_shown_capture(Document &doc, const std::vector<uint64_t> 
       }
     }
     for (const Bone &b : armature->bones) {
-      add(b.position_keys);
-      add(b.angle_keys);
-      add(b.scale_keys);
+      bone_posed_frames(doc, *armature, b.id, frames);
     }
     for (const uint64_t up : {id, armature->id}) {
       for (const Layer *l = layer_find(doc, up); l; l = layer_parent(doc, l->id)) {
@@ -892,6 +1177,21 @@ int drawings_shown_keep(Document &doc, const DrawingsShown &before, bool places)
       keyed_were[fi].push_back(layer ? keyed_was(layer->drawing, before.frames[fi]) : KeyedWas());
     }
   }
+  /* What the keys gave on each frame when it was last worked out: where they give the same still, nothing more is put back
+   * there. (A long timeline's hundreds of frames were each worked out again for every few points put on one of them.) */
+  std::vector<std::vector<KeyedWas>> looked(before.frames.size());
+  const auto keys_now = [&](size_t fi) {
+    std::vector<KeyedWas> now;
+    for (const DrawingsShown::Layer &shown : before.shown[fi]) {
+      const Layer *layer = layer_find(doc, shown.id);
+      now.push_back(layer ? keyed_was(layer->drawing, before.frames[fi]) : KeyedWas());
+    }
+    return now;
+  };
+  const auto same_keys = [](const std::vector<KeyedWas> &a, const std::vector<KeyedWas> &b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [](const KeyedWas &x, const KeyedWas &y) { return x.points == y.points && x.handles == y.handles; });
+  };
   int keyed = 0;
   /* Each frame once; then those a key put on another drew away, till none is (each point is put back once a frame). */
   bool any = true;
@@ -911,6 +1211,12 @@ int drawings_shown_keep(Document &doc, const DrawingsShown &before, bool places)
       }
       if (on.empty()) {
         continue;
+      }
+      if (std::vector<KeyedWas> now = keys_now(fi); again && same_keys(now, looked[fi])) {
+        continue;
+      }
+      else {
+        looked[fi] = std::move(now);
       }
       doc.frame_current = before.frames[fi];
       animation_sync(doc);
@@ -1015,31 +1321,6 @@ static BonesShownAll::Shown bone_shown(const BonePose &p)
   return {frame_angle(p.pose), {length(p.pose.apply_vector({1.0f, 0.0f})), length(p.pose.apply_vector({0.0f, 1.0f}))}};
 }
 
-/* The frames of the current timeline keyed on `bones` or the bones above them. */
-static std::set<int> bones_keyed_frames(const Layer &rig, const std::vector<uint64_t> &bones)
-{
-  std::set<int> frames;
-  const auto add = [&](const auto &ch) {
-    for (const auto &k : ch.keys) {
-      if (k.frame != 0) {
-        frames.insert(k.frame);
-      }
-      else if (k.posed) {
-        /* The pose on frame 0. */
-        frames.insert(FRAME_POSE);
-      }
-    }
-  };
-  for (const uint64_t id : bones) {
-    for (const Bone *b = bone_find(rig, id); b; b = b->parent != b->id ? bone_find(rig, b->parent) : nullptr) {
-      add(b->position_keys);
-      add(b->angle_keys);
-      add(b->scale_keys);
-    }
-  }
-  return frames;
-}
-
 BonesShownAll bones_shown_capture_all(Document &doc, uint64_t armature, const std::vector<uint64_t> &bones)
 {
   BonesShownAll out;
@@ -1062,11 +1343,18 @@ BonesShownAll bones_shown_capture_all(Document &doc, uint64_t armature, const st
     BonesShownAll::Action a;
     a.name = name;
     const Layer *now = layer_find(look, armature);
-    for (const int f : bones_keyed_frames(*now, bones)) {
+    std::set<int> frames;
+    for (const uint64_t id : bones) {
+      bone_posed_frames(look, *now, id, frames);
+    }
+    for (const int f : frames) {
       look.frame_current = f;
       animation_sync(look);
-      const Layer &here = *layer_find(look, armature);
+      Layer &here = *layer_find(look, armature);
+      /* Without what springs add: they answer to where the keys put the bones, those put back too. */
+      const auto springs = std::exchange(here.dynamics_now, {});
       const std::vector<BonePose> poses = armature_pose(here, false);
+      here.dynamics_now = springs;
       for (const BoneFix &fix : here.bone_fixes) {
         if (!name.empty() || std::none_of(fix.follows.begin(), fix.follows.end(), [&](uint64_t id) {
               return std::find(bones.begin(), bones.end(), id) != bones.end();
@@ -1109,6 +1397,8 @@ static int bones_put_back(Document &doc, const BonesShownAll &before, const Bone
     return 0;
   }
   int keyed = 0;
+  /* (As they were taken: bones_shown_capture_all.) */
+  auto springs = std::exchange(rig->dynamics_now, {});
   /* Parents first: a child is put right on its parent as the parent shows again. */
   std::vector<size_t> order(before.bones.size());
   for (size_t i = 0; i < order.size(); i++) {
@@ -1180,6 +1470,7 @@ static int bones_put_back(Document &doc, const BonesShownAll &before, const Bone
       keyed_were[i].scaled = true;
     }
   }
+  rig->dynamics_now = std::move(springs);
   return keyed;
 }
 
@@ -1294,7 +1585,7 @@ int drawings_shown_keep_all(Document &doc, const DrawingsShownAll &before, bool 
     if (!it->shown.empty()) {
       use_action(doc, it->owner, it->name);
       const Layer *owner = it->name.empty() ? nullptr : layer_find(doc, it->owner);
-      const bool adds = owner && (action_adds(*owner, it->name) || bone_fix_find(*owner, it->name));
+      const bool adds = owner && (action_adds_or_plays(doc, *owner, it->name) || bone_fix_find(*owner, it->name));
       keyed += drawings_shown_keep(doc, it->shown, !(rest_moved && adds));
     }
   }

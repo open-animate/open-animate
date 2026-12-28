@@ -102,6 +102,19 @@ for kind in ("SHAPE", "ALPHA"):
     pick("Masker")
     assert ops.layer.ungroup() == {'FINISHED'} and find("Masker") is None
 
+# A live copy of a group shows what its original holds: broken first, and the message reads so.
+pick("a", "b")
+assert ops.layer.group() == {'FINISHED'}
+layers.active.name = "Shown"
+assert ops.layer.make_reference() == {'FINISHED'}
+layers.active.name = "Copy"
+assert ops.layer.ungroup() == {'CANCELLED'}
+said = oanim.wm.banner_report()[3]
+assert said.startswith('"Copy" is a live copy, which shows') and "Break Reference first" in said, said
+assert ops.layer.delete() == {'FINISHED'}
+pick("Shown")
+assert ops.layer.ungroup() == {'FINISHED'} and find("Shown") is None
+
 # Not a group: nothing to ungroup.
 pick("a")
 assert ops.layer.ungroup() == {'CANCELLED'}

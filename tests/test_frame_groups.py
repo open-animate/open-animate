@@ -196,4 +196,21 @@ for what in ("location_x", "opacity"):
     # Around it as it is, nothing is lost: the new group goes above it.
     setattr(named("Around"), what, 0.0 if what == "location_x" else 1.0)
     assert ops.layer.group_as_fbf() == FIN and named("In").parent.name != "Around", what
+# Clipped layers grouped so clip as the group, once; with what they clip to, or above a clipped layer, the group clips to nothing.
+for picked, clips in (("AB", True), ("BaseAB", False)):
+    fresh()
+    for name in ("Base", "A", "B"):
+        ops.layer.new_fbf_vector()
+        layers.active.name = name
+        go(1)
+        assert stroke(0.1) == FIN
+        if name != "Base":
+            assert ops.mask.clip_to_below(layer=name, set="1") == FIN
+    for name in ("Base", "A", "B"):
+        named(name).selected = name in picked
+    layers.active = named("B")
+    assert ops.layer.group_as_fbf() == FIN
+    around = named("B").parent
+    assert around.frame_by_frame and around.clip_to_below == clips, (picked, around.clip_to_below)
+    assert named("A").clip_to_below == named("B").clip_to_below == (not clips), picked
 print("frame groups: ok")

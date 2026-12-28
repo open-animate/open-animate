@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <functional>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -16,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include "anim/animation.hh"
+#include "anim/controller.hh"
 #include "anim/controller_preview.hh"
 #include "anim/deform.hh"
 #include "anim/merge.hh"
@@ -60,6 +62,33 @@ std::string lower(std::string s)
 {
   std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
   return s;
+}
+
+/* A saved pose's pairs of numbers, as Copy Pose writes them. */
+float2 pair_of(const json &j, const char *name)
+{
+  const auto it = j.find(name);
+  return it != j.end() && it->is_array() && it->size() == 2 && (*it)[0].is_number() && (*it)[1].is_number() ?
+             float2{(*it)[0].get<float>(), (*it)[1].get<float>()} :
+             float2();
+}
+
+void pair_set(json &j, const char *name, float2 v)
+{
+  j[name] = json::array({v.x, v.y});
+}
+
+float number_of(const json &j, const char *name)
+{
+  const auto it = j.find(name);
+  return it != j.end() && it->is_number() ? it->get<float>() : 0.0f;
+}
+
+/* Whether `lj`, a layer in a saved pose, is `layer`: by id, or by name where its own is gone. */
+bool pose_layer_is(const Document &doc, const json &lj, const Layer &layer)
+{
+  const uint64_t id = lj.value("id", uint64_t(0));
+  return id == layer.id || (!layer_find(doc, id) && lj.value("name", std::string()) == layer.name);
 }
 
 /* What saving a pose takes, as Copy Pose: the selected bones of the bone layer and its sub bone groups (each with its
@@ -230,6 +259,177 @@ bool has_selection(Context &C)
 }
 
 }  // namespace
+
+PosesCarried::PosesCarried(Document &doc, const std::vector<uint64_t> &drawings)
+    : doc_(doc), drawings_(drawings), shown_(doc.poses.size()), changed_(doc.poses.size(), 0)
+{
+  for (const PoseAsset &pose : doc.poses) {
+    poses_.push_back(json::parse(pose.pose, nullptr, false));
+  }
+  for (size_t n = 0; n < poses_.size(); n++) {
+    posed(n, [&](json &, const Layer &layer, const std::vector<Transform2D> &skins) {
+      Drawing &at = shown_[n][layer.id];
+      const VectorDrawing &d = layer.drawing;
+      for (size_t i = 0; i < d.points.size(); i++) {
+        at.points[d.points[i].id] = skins[i].apply(d.points[i].pos);
+      }
+      for (size_t c = 0; c < d.curves.size(); c++) {
+        for (size_t j = 0; j < d.curves[c].points.size(); j++) {
+          const CurvePoint &cp = d.curves[c].points[j];
+          at.handles[{c, j}] = {skins[size_t(cp.point)].apply_vector(cp.handle_in),
+                                skins[size_t(cp.point)].apply_vector(cp.handle_out)};
+        }
+      }
+    });
+  }
+}
+
+/* `f` for each of the drawings pose `n` holds points of, with the pose on (in a copy). */
+void PosesCarried::posed(size_t n, const std::function<void(json &, const Layer &, const std::vector<Transform2D> &)> &f)
+{
+  if (!poses_[n].is_object() || !poses_[n].contains("layers")) {
+    return;
+  }
+  Document copy;
+  for (json &lj : poses_[n]["layers"]) {
+    if (!lj.contains("points")) {
+      continue;
+    }
+    for (const uint64_t id : drawings_) {
+      const Layer *layer = layer_find(doc_, id);
+      if (!layer || !pose_layer_is(doc_, lj, *layer)) {
+        continue;
+      }
+      if (copy.layers.empty()) {
+        off_setup_copy(doc_, copy);
+        copy.springs_still = true;
+        Context C;
+        C.document = &copy;
+        PoseApplyOptions options;
+        options.anywhere = true;
+        options.quiet = true;
+        options.warn = false;
+        if (pose_apply(C, poses_[n], false, options) != OpStatus::Finished) {
+          return;
+        }
+        animation_refresh_action_bones(copy);
+      }
+      const Layer &with = *layer_find(copy, id);
+      std::vector<Transform2D> skins = layer_point_skins(copy, with);
+      skins.resize(with.drawing.points.size());
+      f(lj, with, skins);
+      break;
+    }
+  }
+}
+
+void PosesCarried::bones(const SetupSnapshot &before)
+{
+  for (const SetupSnapshot::LayerSetup &s : before.layers) {
+    const Layer *layer = layer_find(doc_, s.layer);
+    for (size_t n = 0; layer && n < poses_.size(); n++) {
+      if (!poses_[n].is_object() || !poses_[n].contains("layers")) {
+        continue;
+      }
+      for (json &lj : poses_[n]["layers"]) {
+        if (!lj.contains("bones") || !pose_layer_is(doc_, lj, *layer)) {
+          continue;
+        }
+        for (json &bj : lj["bones"]) {
+          const Bone *b = bone_find_by_name(*layer, bj.value("name", std::string()));
+          const auto it = b ? s.bones.find(b->id) : s.bones.end();
+          /* (A controller's pose is its knob's frames in its box, wherever the box is.) */
+          if (it == s.bones.end() || bone_is_controller(*b)) {
+            continue;
+          }
+          const SetupSnapshot::BoneSetup &was = it->second;
+          const BoneCopyShift copied = bone_copy_shift(*layer, *b, s.bones);
+          if (length(b->setup_position - was.position) <= 1e-9f && std::fabs(b->setup_angle - was.angle) <= 1e-9f &&
+              was.hung == 0.0f && !copied.any())
+          {
+            continue;
+          }
+          /* As its keys are (keep_poses). */
+          const float2 where = was.position + rotate(pair_of(bj, "transform"), was.angle) + copied.position;
+          pair_set(bj, "transform", rotate(where - b->setup_position, -b->setup_angle));
+          pair_set(bj, "transform_add", rotate(pair_of(bj, "transform_add"), was.angle - b->setup_angle));
+          bj["turn"] = number_of(bj, "turn") + was.angle + was.hung - b->setup_angle + copied.angle;
+          if (bj.contains("setup_angle")) {
+            pair_set(bj, "setup_position", b->setup_position);
+            bj["setup_angle"] = b->setup_angle;
+          }
+          changed_[n] = 1;
+        }
+      }
+    }
+  }
+}
+
+int PosesCarried::finish()
+{
+  int count = 0;
+  for (size_t n = 0; n < poses_.size() && n < doc_.poses.size(); n++) {
+    /* Each point by as much as puts it back where it showed, in the space its bones put it in now. */
+    posed(n, [&](json &lj, const Layer &layer, const std::vector<Transform2D> &skins) {
+      const Drawing &was = shown_[n][layer.id];
+      const VectorDrawing &d = layer.drawing;
+      std::map<uint64_t, size_t> points;
+      for (size_t i = 0; i < d.points.size(); i++) {
+        if (std::fabs(skins[i].a * skins[i].d - skins[i].b * skins[i].c) > 1e-6f) {
+          points[d.points[i].id] = i;
+        }
+      }
+      for (json &pj : lj["points"]) {
+        const auto it = points.find(pj.value("id", uint64_t(0)));
+        const auto at = it != points.end() ? was.points.find(it->first) : was.points.end();
+        if (at == was.points.end()) {
+          continue;
+        }
+        const MeshPoint &p = d.points[it->second];
+        const float2 by = skins[it->second].inverted().apply(at->second) - p.pos;
+        if (length(by) > 1e-5f) {
+          pair_set(pj, "key", pair_of(pj, "key") + by);
+          changed_[n] = 1;
+        }
+        if (pj.contains("setup")) {
+          pair_set(pj, "setup", p.setup_pos);
+        }
+      }
+      if (!lj.contains("curve_points")) {
+        return;
+      }
+      for (json &cj : lj["curve_points"]) {
+        const size_t c = cj.value("curve", size_t(0)), j = cj.value("index", size_t(0));
+        const auto it = points.find(cj.value("point", uint64_t(0)));
+        const auto at = was.handles.find({c, j});
+        if (it == points.end() || at == was.handles.end() || !cj.contains("in") ||
+            size_t(d.curves[c].points[j].point) != it->second)
+        {
+          continue;
+        }
+        const CurvePoint &cp = d.curves[c].points[j];
+        for (const bool in : {true, false}) {
+          const float2 now = in ? cp.handle_in : cp.handle_out, setup = in ? cp.setup_in : cp.setup_out;
+          const float2 wanted = skins[it->second].inverted().apply_vector(in ? at->second.first : at->second.second);
+          const char *name = in ? "in" : "out", *setup_name = in ? "setup_in" : "setup_out";
+          if (distance(now, wanted) > 1e-5f) {
+            const float near = (in ? cp.change_in : cp.change_out).x;
+            pair_set(cj, name, pair_of(cj, name) + handle_change(setup, wanted, near, in) - handle_change(setup, now, near, in));
+            changed_[n] = 1;
+          }
+          if (cj.contains(setup_name)) {
+            pair_set(cj, setup_name, setup);
+          }
+        }
+      }
+    });
+    if (changed_[n]) {
+      doc_.poses[n].pose = poses_[n].dump();
+      count++;
+    }
+  }
+  return count;
+}
 
 std::vector<uint64_t> pose_selection_collections(Context &C)
 {

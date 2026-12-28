@@ -1,6 +1,8 @@
 #include "data/media_layer.hh"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -8,6 +10,8 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 
 #include "core/log.hh"
 #include "data/document.hh"
@@ -59,9 +63,37 @@ std::string media_clip_file(const MediaClip &clip)
   return clip.packed.empty() ? clip.filepath : media_packed_path(clip.packed);
 }
 
+/* The videos' own rates by file, as they were last read since the app started: a file that goes missing meanwhile is
+ * known by it. */
+static std::shared_mutex g_rates_mutex;
+static std::map<std::string, double> g_rates;
+
 MediaInfo media_clip_info(const MediaClip &clip)
 {
-  return media_probe(media_clip_file(clip), clip.sequence);
+  const std::string file = media_clip_file(clip);
+  const MediaInfo info = media_probe(file, clip.sequence);
+  if (info.kind == MediaKind::Video && info.fps > 0.0) {
+    {
+      std::shared_lock lock(g_rates_mutex);
+      if (const auto it = g_rates.find(file); it != g_rates.end() && it->second == info.fps) {
+        return info;
+      }
+    }
+    std::unique_lock lock(g_rates_mutex);
+    g_rates[file] = info.fps;
+  }
+  return info;
+}
+
+double media_clip_own_rate(const MediaClip &clip)
+{
+  const MediaInfo info = media_clip_info(clip);
+  if (info.kind != MediaKind::None) {
+    return info.kind == MediaKind::Video ? info.fps : 0.0;
+  }
+  std::shared_lock lock(g_rates_mutex);
+  const auto it = g_rates.find(media_clip_file(clip));
+  return it != g_rates.end() ? it->second : clip.file_fps;
 }
 
 bool media_clip_missing(const MediaClip &clip)
@@ -77,7 +109,7 @@ bool media_clip_missing(const MediaClip &clip)
  * a file per frame), the file's own frame by frame. */
 static double clip_rate(const Document &doc, const MediaClip &clip, const MediaInfo &info)
 {
-  const double fps = info.kind == MediaKind::Video ? info.fps : info.kind == MediaKind::None ? clip.file_fps : 0.0;
+  const double fps = info.kind == MediaKind::Video ? info.fps : info.kind == MediaKind::None ? media_clip_own_rate(clip) : 0.0;
   return clip.timing == MediaTiming::FrameByFrame && fps > 0.0 ? fps : double(doc.fps);
 }
 
@@ -467,6 +499,8 @@ struct PackedFile {
   std::string name;
   std::shared_ptr<const std::string> bytes;
   std::string path;
+  /* When the copy at `path` was last looked for (steady clock, milliseconds). */
+  std::shared_ptr<std::atomic<int64_t>> seen = std::make_shared<std::atomic<int64_t>>(INT64_MIN / 2);
 };
 
 static std::map<std::string, PackedFile> &packed()
@@ -533,6 +567,29 @@ std::string media_packed_name(const std::string &id)
   return it == packed().end() ? std::string() : it->second.name;
 }
 
+/* The packed `bytes` at `file`, unless they are there: whether they are now. */
+static bool packed_write(const fs::path &file, const std::string &bytes, bool *r_written = nullptr)
+{
+  std::error_code ec;
+  const auto whole = [&] { return fs::is_regular_file(file, ec) && fs::file_size(file, ec) == bytes.size(); };
+  if (!whole()) {
+    fs::create_directories(file.parent_path(), ec);
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), std::streamsize(bytes.size()));
+    if (r_written) {
+      *r_written = true;
+    }
+  }
+  return whole();
+}
+
+void media_packed_look_again()
+{
+  for (const auto &[id, p] : packed()) {
+    p.seen->store(INT64_MIN / 2);
+  }
+}
+
 std::string media_packed_path(const std::string &id)
 {
   auto it = packed().find(id);
@@ -540,21 +597,32 @@ std::string media_packed_path(const std::string &id)
     return {};
   }
   PackedFile &p = it->second;
+  const int64_t now =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  /* The system cleans its temp folder now and then while the app stays open: gone, the copy is written again. (Asked for on
+   * every redraw, so looked for once a second, and from several threads, of which one looks.) */
+  if (int64_t seen = p.seen->load(); !p.path.empty() && now - seen >= 1000 && p.seen->compare_exchange_strong(seen, now)) {
+    bool written = false;
+    const bool there = packed_write(path_from_utf8(p.path), *p.bytes, &written);
+    if (!there) {
+      /* (Another user has the folder now: the next one, below.) */
+      p.path.clear();
+    }
+    else if (written) {
+      /* (Read while it was gone, it was taken for a file that isn't there.) */
+      media_reload(p.path);
+    }
+  }
   if (p.path.empty()) {
+    p.seen->store(now);
     std::error_code ec;
     const fs::path temp = fs::temp_directory_path(ec);
     /* A temp folder shared by a computer's users: the first one's folder can't be written by the next, who gets one more. */
     bool there = false;
     for (int n = 1; n <= 9 && !there; n++) {
       const fs::path folder = temp / (n == 1 ? std::string("OpenAnimate") : "OpenAnimate_" + std::to_string(n)) / "packed" / id;
-      fs::create_directories(folder, ec);
       const fs::path file = folder / path_from_utf8(p.name);
-      const auto whole = [&] { return fs::is_regular_file(file, ec) && fs::file_size(file, ec) == p.bytes->size(); };
-      if (!whole()) {
-        std::ofstream out(file, std::ios::binary | std::ios::trunc);
-        out.write(p.bytes->data(), std::streamsize(p.bytes->size()));
-      }
-      there = whole();
+      there = packed_write(file, *p.bytes);
       if (there || n == 1) {
         p.path = path_to_utf8(file);
       }

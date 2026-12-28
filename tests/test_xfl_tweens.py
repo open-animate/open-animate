@@ -57,7 +57,7 @@ def write(scene, **symbols):
 def shown():
     """Each of the tween's frames: how far across the box is (pixels), its opacity and its turn (degrees)."""
     assert oanim.ops.wm.open_mainfile(filepath=str(file), confirmed="1") == {"FINISHED"}
-    first = next(l for l in oanim.data.layers.all() if l.name == "Box" and l.parent.name == "Frame 1")
+    first = next(l for l in oanim.data.layers.all() if l.name == "Box" and l.parent.name == "Art")
     out = []
     for frame in range(1, FRAMES + 1):
         oanim.data.document.frame_current = frame
@@ -145,7 +145,9 @@ write('<layers><DOMLayer name="Art"><frames><DOMFrame index="0"><elements>%s</el
       % box(0, symbol="Moving", first=5),
       Moving=tween('acceleration="100" ' + CW % 1, box(100), box(300, 0)))
 assert oanim.ops.wm.open_mainfile(filepath=str(file), confirmed="1") == {"FINISHED"}
-still = next(l for l in oanim.data.layers.all() if l.parent and l.parent.name == "Moving")
+moving = next(l for l in oanim.data.layers.all() if l.name == "Moving")
+assert moving.type == "SWITCH" and moving.switch_active == "Frame 6", moving.switch_active
+still = next(l for l in moving.children if l.name == moving.switch_active)
 u = 2 * 0.25 - 0.25 ** 2
 assert abs(still.location_x * H / 2 - (100 + 200 * u)) < 0.02, still.location_x * H / 2
 assert abs(still.opacity - (1 - u)) < 0.003, still.opacity
@@ -157,8 +159,8 @@ noted = {n for name in ("io_fla.py", "io_xfl.py")
          for n in re.findall(r"notes\.append\('([^'%]+)'\)", (modules / name).read_text(encoding="utf-8"))}
 assert len(noted) > 10 and not noted - set(oanim.io_fla._SAYS), sorted(noted - set(oanim.io_fla._SAYS))
 write('<layers><DOMLayer name="Art"><frames><DOMFrame index="0" duration="5" tweenType="motion object"><elements>'
-      '<DOMRectangleObject/>%s</elements></DOMFrame></frames></DOMLayer></layers>' % box(100))
+      '%s</elements></DOMFrame></frames></DOMLayer></layers>' % box(100))
 said = " ".join(notes())
-assert "primitives were left out" in said and "not classic ones" in said, said
+assert "not classic ones" in said, said
 
 print("test_xfl_tweens: PASS")

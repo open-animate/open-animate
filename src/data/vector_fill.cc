@@ -314,6 +314,13 @@ bool vector_fill_plan(const std::vector<VectorFillSource> &sources, float2 at, f
     br.to = {land.source, land.curve, land.segment, best.t};
     if (best.t > 0.0f && best.t < 1.0f) {
       land.splits.push_back({best.t, q});
+      /* Its flattened line goes through the place too: a hair off it, the bridge would cross it just before its end or not
+       * reach it, and nothing would close there. */
+      const auto after = std::lower_bound(land.ts.begin(), land.ts.end(), best.t);
+      if (after == land.ts.end() || *after != best.t) {
+        land.pts.insert(land.pts.begin() + (after - land.ts.begin()), q);
+        land.ts.insert(after, best.t);
+      }
     }
     Piece bp;
     for (int k = 0; k < 4; k++) {
@@ -1151,7 +1158,8 @@ void fill_follow_lines(Document &doc, Layer &target, const std::vector<VectorFil
           if ((f == FRAME_POSE) != pose) {
             continue;
           }
-          const float2 value = change(there.at(f));
+          /* (Frame 0 is the setup the others are changes from: worked out again, it is a rounding or so off that.) */
+          const float2 value = f == 0 ? float2() : change(there.at(f));
           changes = changes || length(value) > 1e-6f;
           Key<float2> &key = keys.set_key(f, value);
           for (const Channel<float2> *src : timed) {

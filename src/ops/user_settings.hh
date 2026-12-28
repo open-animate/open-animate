@@ -14,7 +14,8 @@ struct Context;
 
 /* This version's settings folder (UTF-8). */
 std::string settings_dir();
-/* Makes it at start-up. The first version to keep its own takes a copy of what every version shared before. */
+/* Makes it at start-up. The first version to keep its own takes a copy of what every version shared before, and the
+ * Microsoft Store's copy one of those of a copy installed from elsewhere. */
 void settings_dir_prepare();
 
 /* The newest version older than this one with settings to bring over ("0.1"), or "". */

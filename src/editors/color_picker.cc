@@ -75,6 +75,8 @@ struct OpenPicker {
   /* The undo steps made when it opened, and whether its colour, as it is now, has its step already. */
   int steps = 0;
   bool stepped = false;
+  /* Something other than the Alpha row changed it since it opened. */
+  bool color_changed = false;
   int frame = 0;
   ImVec2 place;
   /* A drag across a track or the square: where it has gone, past the ends too, and where the mouse was. */
@@ -86,6 +88,8 @@ struct OpenPicker {
   std::string hex;
 };
 OpenPicker g_open;
+/* One went with its swatch (another workspace, its editor closed), its colour changed: nobody is left to make the step. */
+bool g_step_owed = false;
 
 /* What is kept in the settings: read when first wanted, which only a window's picker does. */
 struct Kept {
@@ -684,6 +688,14 @@ static void closed()
   g_open = {};
 }
 
+/* The frame one last began again on. */
+static int g_began_again = -1;
+
+bool color_picker_began_again()
+{
+  return g_began_again == ImGui::GetFrameCount();
+}
+
 ColorPickerResult color_picker_draw(const char *popup, float rgba[4], bool alpha)
 {
   ColorPickerResult result;
@@ -699,6 +711,8 @@ ColorPickerResult color_picker_draw(const char *popup, float rgba[4], bool alpha
     g_open.alpha = alpha;
     take(rgba);
     now_rgba(now);
+    result.began_again = true;
+    g_began_again = ImGui::GetFrameCount();
   }
   std::copy(rgba, rgba + 4, g_open.given);
 
@@ -749,19 +763,23 @@ ColorPickerResult color_picker_draw(const char *popup, float rgba[4], bool alpha
       changed |= sliders(LAB_ROWS);
       break;
   }
+  g_open.color_changed |= changed;
   if (g_open.alpha) {
     gap_down(alpha_gap);
     changed |= slider_row(ALPHA_ROW);
   }
   gap_down(SECTION_GAP);
-  changed |= recent_draw();
+  bool chosen = recent_draw();
   gap_down(GAP);
-  changed |= chosen_draw(&result.eyedropper, &back);
+  chosen |= chosen_draw(&result.eyedropper, &back);
+  g_open.color_changed |= chosen;
+  changed |= chosen;
   /* (Its size: everything above is placed by hand.) */
   const ImVec2 end = ImGui::GetCursorScreenPos();
   ImGui::SetCursorScreenPos(at);
   ImGui::Dummy(ImVec2(ui_space(PICKER_WIDTH), end.y - at.y));
 
+  result.alpha_only = !g_open.color_changed;
   if (changed) {
     now_rgba(rgba);
     g_open.changed = result.changed = true;
@@ -770,12 +788,12 @@ ColorPickerResult color_picker_draw(const char *popup, float rgba[4], bool alpha
   if (back) {
     g_open.now = g_open.was;
     std::copy(g_open.was_rgba, g_open.was_rgba + 4, rgba);
-    result.changed = true;
+    result.changed = result.given_back = true;
   }
   if (esc && !g_open.field_held) {
     if (g_open.changed) {
       std::copy(g_open.was_rgba, g_open.was_rgba + 4, rgba);
-      result.changed = true;
+      result.changed = result.given_back = true;
       /* A step made meanwhile (another edit's, a save's) holds the picked colour: putting it back is an edit too. */
       result.finished = undo_steps_made() != g_open.steps;
     }
@@ -801,6 +819,7 @@ void color_picker_recent_add(const float rgba[4], bool alpha)
 void color_picker_frame_end()
 {
   if (g_open.id != 0 && g_open.frame < ImGui::GetFrameCount() - 1) {
+    g_step_owed |= color_picker_changed();
     closed();
   }
 }
@@ -818,6 +837,11 @@ void color_picker_place_add(const std::string &name, ImVec2 min, ImVec2 max)
     g_places.clear();
   }
   g_places[name] = ImVec4(min.x, min.y, max.x, max.y);
+}
+
+bool color_picker_step_take()
+{
+  return std::exchange(g_step_owed, false);
 }
 
 bool color_picker_changed()

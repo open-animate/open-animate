@@ -805,6 +805,26 @@ void frame_pictures_each(Layer &layer, const std::function<void(RasterImage &)> 
   }
 }
 
+void frame_drawings_change(Layer &layer, const std::function<void(int, VectorDrawing &)> &change)
+{
+  store(layer);
+  for (FrameDrawing &d : layer.frame_drawings) {
+    if (!d.vector) {
+      continue;
+    }
+    VectorDrawing now = *d.vector;
+    change(d.id, now);
+    if (now == *d.vector) {
+      continue;
+    }
+    d.vector = std::make_shared<const VectorDrawing>(std::move(now));
+    if (d.id == layer.frame_loaded) {
+      layer.drawing = *d.vector;
+    }
+  }
+  layer_touch(layer);
+}
+
 const VectorDrawing *frame_artwork(const Layer &layer, int id)
 {
   if (id != 0 && layer.frame_loaded == id) {
@@ -880,6 +900,12 @@ int layer_to_frames(Document &doc, Layer &layer)
   }
   for (Shape &shape : layer.drawing.shapes) {
     drop(shape.smoothing_keys, shape.smoothing);
+    shape_each_color(shape, [&](ColorKeys &keys, Color &color, bool /*fill*/) {
+      for (size_t i = 0; i < COLOR_PARTS && keys.made(); i++) {
+        drop(keys[i], color_part(color, i));
+      }
+      keys.clear();
+    });
   }
   layer.frame_by_frame = true;
   layer.key_whole_drawing = false;
@@ -1006,6 +1032,91 @@ std::string frames_group_refuses(const Document &doc, const Layer &group, const 
          frames_said(frames);
 }
 
+std::map<int, FrameShown> frame_drawings_part(Document &doc, Layer &layer,
+                                              const std::function<std::vector<float>(int, const FrameShown &)> &at,
+                                              const std::function<int(const std::string &)> &last, int *r_added)
+{
+  Layer *group = layer.frame_group ? layer_find(doc, layer.frame_group->group) : nullptr;
+  Layer &owner = group && group->frame_by_frame ? *group : layer;
+  const std::vector<Layer *> held = held_by(owner);
+  for (Layer *l : held) {
+    store(*l);
+  }
+  std::map<int, FrameShown> shown;
+  /* The drawings made of each, the first keeping its id, by what they get. */
+  std::map<int, std::vector<std::pair<std::vector<float>, int>>> made;
+  int added = 0;
+  const auto drawing_on = [&](int id, const FrameShown &on) {
+    const std::vector<float> gets = at(id, on);
+    std::vector<std::pair<std::vector<float>, int>> &parts = made[id];
+    for (const auto &[has, part] : parts) {
+      if (has == gets) {
+        return part;
+      }
+    }
+    int part = id;
+    if (!parts.empty()) {
+      part = frame_drawing_copy(owner, id);
+      added++;
+    }
+    parts.push_back({gets, part});
+    shown[part] = on;
+    return part;
+  };
+  const std::string open = in_open_action(doc, owner) ? doc.action : std::string();
+  const int now = frame_drawing_now(owner);
+  /* (The main timeline first: its drawings stay the ones they were.) */
+  for (const auto &[name, blocks] : timelines_of(doc, owner)) {
+    std::vector<std::pair<int, int>> starts;
+    for (const FrameBlock &b : blocks) {
+      if (!frame_drawing_find(owner, b.drawing)) {
+        continue;
+      }
+      int on = b.drawing;
+      for (int f = b.start; f == b.start || (f < b.end && f <= last(name)); f++) {
+        if (const int part = drawing_on(b.drawing, {name, f}); part != on) {
+          starts.push_back({f, part});
+          on = part;
+        }
+      }
+    }
+    if (starts.empty()) {
+      continue;
+    }
+    std::vector<Key<float>> &keys = name == open ? owner.frame_keys.keys : owner.frame_keys.actions[name];
+    const auto put = [&](int frame, int id) {
+      auto it = std::find_if(keys.begin(), keys.end(), [&](const Key<float> &k) { return k.frame >= frame; });
+      if (it == keys.end() || it->frame != frame) {
+        Key<float> key;
+        key.frame = frame;
+        key.interp = Interp::Step;
+        it = keys.insert(it, key);
+      }
+      it->value = float(id);
+    };
+    if (keys.empty()) {
+      /* The one drawing on every frame had no key. */
+      put(0, blocks.front().drawing);
+    }
+    for (const auto &[frame, id] : starts) {
+      put(frame, id);
+    }
+  }
+  if (r_added) {
+    *r_added = added;
+  }
+  if (added == 0) {
+    return shown;
+  }
+  value_from_keys(doc, owner, owner.frame_value);
+  const int id = owner.frame_action_set ? now : frame_drawing_now(owner);
+  for (Layer *l : held) {
+    load(*l, frame_drawing_find(owner, id) ? id : 0);
+  }
+  frames_group_link(owner);
+  return shown;
+}
+
 /* `group`'s timing as its layers keep it. */
 static FrameTiming timing_of(const Layer &group)
 {
@@ -1069,6 +1180,14 @@ static void timing_taken(Layer &layer)
   layer.frame_step = was->step;
   layer.frame_keys = was->keys;
   layer.frame_value = was->value;
+}
+
+void frame_timing_own(const Document &doc, Layer &layer)
+{
+  store(layer);
+  timing_taken(layer);
+  /* (The timing kept doesn't say what the frame shown has: without it, it would show no drawing until the frame changes.) */
+  value_from_keys(doc, layer, layer.frame_value);
 }
 
 /* A copy of `group`, or of a layer of it put back: it follows that timing already, by the same ids. */

@@ -28,6 +28,8 @@ std::vector<std::string> preferences_search_rows(Context &C, const std::string &
 /* Themes > All Colours seen by name (0) or as the tree (1), and one of its pop-ups opened: "check" (Check Theme),
  * "matching" (Set Matching) or "rule:<colour>" (a colour's rule). */
 void preferences_colour_tools_show(int all_view, const std::string &popup);
+/* Test hook: Check Theme's Fix of a colour by name, or its Fix All (""). */
+void preferences_theme_fix(Context &C, const std::string &color);
 /* Test hook: the rows Find Colours Under Pointer's pick last listed (Set on This, Worked Out From) and its label. */
 void preferences_pick_rows(std::vector<std::string> *r_set, std::vector<std::string> *r_from, std::string *r_label);
 /* Test hooks: the last pick's other settings listed (Icon Rim, Font, the strengths), and those colours drawn by

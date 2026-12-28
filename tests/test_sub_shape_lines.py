@@ -104,6 +104,14 @@ placed_rest, _ = layer.shape_placed(0)
 assert all(on_square(p, 3e-3, inset=0.01) for p in placed_rest[0][0] if p[0] < 0.98), "the parent's line inside"
 far = [p for p in placed_arc[0][0] if p[0] > 1.1]
 assert far and all(on_circle(p, 3e-3, RADIUS - 0.02) for p in far), ("the sub shape's line inside too, by its width", far)
+# With no line of its own there, nothing makes room for one: the parent's fill reaches the edge, whichever way it is placed.
+layer.set_shape_style(1, has_outline=False)
+for way in ("INSIDE", "OUTSIDE"):
+    layer.set_shape_style(0, line_align=way)
+    fill, _ = layer.shape_placed(0)
+    far = [p for p in fill[0][0] if p[0] > 1.1]
+    assert far and all(on_circle(p, 1e-3) for p in far), (way, "the fill stops short of the edge", far[:4])
+layer.set_shape_style(1, has_outline=True)
 layer.set_shape_style(0, line_align="MIDDLE")
 
 # --- Saved and opened again ----------------------------------------------------------------------------------------

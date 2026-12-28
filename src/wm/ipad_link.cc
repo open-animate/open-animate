@@ -523,7 +523,7 @@ std::string ipad_engine_brush(const std::string &name)
                                     {"max_size", brush_picture_max_size()},
                                     {"defaults", nlohmann::ordered_json::parse(brush_settings_to_json(brush->defaults))},
                                     {"pictures", pictures}};
-  return j.dump();
+  return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 /* Keeps only the layers in `cut` and the layers around them, their masks left out (an eraser's scene is the cut
@@ -601,7 +601,7 @@ std::string ipad_engine_grain(const std::string &name)
                                     {"h", px.height},
                                     {"reduced", px.reduced},
                                     {"rgba", ipad_base64_text(packed.data(), size)}};
-  return j.dump();
+  return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 /* Every grain a document's lines are printed through (each "grainName" its file names). */
@@ -636,7 +636,7 @@ std::string ipad_engine_view(Context &C)
       grains.push_back({{"name", name}, {"hash", hash}});
     }
   }
-  return "{\"grains\":" + grains.dump() + ",\"doc\":" + doc + "}";
+  return "{\"grains\":" + grains.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + ",\"doc\":" + doc + "}";
 }
 
 /* The iPad's view, a layer at a time (ipad_engine_view_message): each layer as last made (CBOR), the revision it was
@@ -1089,14 +1089,14 @@ std::string ipad_engine_view_message(Context &C, int width, int height, std::str
       list.push_back({{"name", name}, {"hash", hash}});
     }
   }
-  out += ",\"grains\":" + list.dump();
+  out += ",\"grains\":" + list.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
   list = nlohmann::ordered_json::array();
   for (const std::string &name : brushes) {
     if (std::string hash = ipad_engine_brush_hash(name); !hash.empty()) {
       list.push_back({{"name", name}, {"hash", hash}});
     }
   }
-  out += ",\"brushes\":" + list.dump();
+  out += ",\"brushes\":" + list.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
   onion_append(out, C, width, height, true);
   out += "}";
   if (r_more) {
@@ -1289,7 +1289,7 @@ std::string ipad_engine_context(Context &C, int width, int height)
     }
     j["guides"].push_back({{"type", int(guide.type)}, {"points", points}});
   }
-  return j.dump();
+  return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string ipad_engine_selection(Context &C)
@@ -1315,7 +1315,7 @@ std::string ipad_engine_pens(Context &C, const std::vector<std::string> &names)
 {
   nlohmann::ordered_json out = nlohmann::ordered_json::object();
   if (!C.document) {
-    return out.dump();
+    return out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
   }
   for (const std::string &name : names) {
     const DrawPreset *p = draw_preset_find(name);
@@ -1329,7 +1329,7 @@ std::string ipad_engine_pens(Context &C, const std::vector<std::string> &names)
     const nlohmann::ordered_json setup_json = stroke_setup_to_json(setup);
     out[name] = {{"setup", setup_json}, {"brushes", engine_brushes(setup)}, {"grains", engine_grains(setup_json)}};
   }
-  return out.dump();
+  return out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 void ipad_stroke_cancel()

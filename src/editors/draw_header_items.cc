@@ -78,7 +78,7 @@ HeaderItem choice(std::string id, std::string key, std::vector<HeaderOption> opt
 
 std::string quoted(const char *name)
 {
-  return json(name).dump();
+  return json(name).dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 /* The eraser's own choices (EraseSettings): what it erases, how much of a line goes and where a cut line ends. */
@@ -734,7 +734,7 @@ std::string draw_header_json(const DrawHeader &header)
   for (const HeaderItem &it : header.right) {
     j["right"].push_back(item_json(it));
   }
-  return j.dump();
+  return j.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 }  // namespace oanim

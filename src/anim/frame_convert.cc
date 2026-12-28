@@ -9,8 +9,10 @@
 #include <vector>
 
 #include "anim/animation.hh"
+#include "anim/draw_order.hh"
 #include "anim/frame_by_frame.hh"
 #include "anim/switch.hh"
+#include "core/log.hh"
 #include "data/document.hh"
 #include "data/layer.hh"
 
@@ -104,6 +106,73 @@ static bool place_path(const std::string &path)
   return path == "visible" || path == "draw_order";
 }
 
+/* Whether `layer` shows whatever the frame: its eye and its groups' on, never keyed, no switch's drawing. */
+static bool always_shown(Document &doc, const Layer &layer)
+{
+  for (const Layer *l = &layer; l; l = layer_parent(doc, l->id)) {
+    const Layer *up = layer_parent(doc, l->id);
+    if (!l->visible || l->visible_keys.animated() || !l->visible_keys.actions.empty() || (up && up->is_switch())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Layer `id`, made a switch, in others' Shape Masks: with Masks While Hidden on, every drawing of it would mask at once. It goes
+ * off where all the area names shows anyway, which is then the same; where something there masks hidden, it is said. */
+static void masks_follow_switch(Document &doc, uint64_t id)
+{
+  const std::string name = layer_find(doc, id)->name;
+  std::vector<std::string> left;
+  const auto shown = [&](uint64_t named) {
+    const Layer *top = layer_find(doc, named);
+    const auto inside = [&](auto &&self, const Layer &l) -> bool {
+      return std::all_of(l.children.begin(), l.children.end(), [&](const Layer &child) {
+        return child.visible && !child.visible_keys.animated() && child.visible_keys.actions.empty() && !l.is_switch() &&
+               (child.id == id || self(self, child));
+      });
+    };
+    return !top || (always_shown(doc, *top) && (named == id || inside(inside, *top)));
+  };
+  const auto steps = [&](auto &&self, const Layer &masked, std::vector<MaskStep> &list) -> void {
+    for (MaskStep &s : list) {
+      self(self, masked, s.children);
+      /* (Named itself, or in a group that is.) */
+      if (!s.hidden_masks || std::none_of(s.layers.begin(), s.layers.end(), [&](uint64_t named) {
+            return named == id || (layer_find(doc, named) && layer_inside(doc, id, named));
+          }))
+      {
+        continue;
+      }
+      if (std::all_of(s.layers.begin(), s.layers.end(), shown)) {
+        s.hidden_masks = false;
+      }
+      else if (left.empty() || left.back() != masked.name) {
+        left.push_back(masked.name);
+      }
+    }
+  };
+  const auto each = [&](auto &&self, std::vector<Layer> &layers) -> void {
+    for (Layer &l : layers) {
+      for (LayerMask &card : l.masks) {
+        if (card.kind == MaskKind::Shape) {
+          steps(steps, l, card.steps);
+        }
+      }
+      self(self, l.children);
+    }
+  };
+  each(each, doc.layers);
+  if (!left.empty()) {
+    std::string names;
+    for (const std::string &n : left) {
+      names += (names.empty() ? "" : ", ") + n;
+    }
+    report(ReportType::Warning, "All of " + name + "'s drawings mask " + names +
+                                    " at once now: their masks work while hidden (the eye on the mask's row)");
+  }
+}
+
 std::string frames_to_switch(Document &doc, uint64_t id)
 {
   Layer *found = layer_find(doc, id);
@@ -185,6 +254,7 @@ std::string frames_to_switch(Document &doc, uint64_t id)
   if (!layer_find(doc, doc.active_layer)) {
     doc.active_layer = id;
   }
+  masks_follow_switch(doc, id);
   animation_evaluate(doc, doc.frame_current);
   return "";
 }
@@ -276,6 +346,84 @@ static bool settings_join(Layer &to, const Layer &sw, std::string &r_both)
                 to.parent_bone_turn = sw.parent_bone_turn;
                 to.modifiers = sw.modifiers;
               });
+}
+
+/* Other layers' links to a switch's layers, which are Frame by Frame drawings now (`gone`: each one's id, and what has its place):
+ * masks, Draw Order, bones' shapes and modifiers. Masks the drawings not shown took part in are said. */
+static void links_follow_frames(Document &doc, uint64_t id, const std::map<uint64_t, uint64_t> &gone, size_t drawings)
+{
+  std::set<uint64_t> shared_inside;
+  std::vector<std::string> changed;
+  const auto steps = [&](auto &&self, std::vector<MaskStep> &list, const auto &f) -> void {
+    for (MaskStep &s : list) {
+      f(s);
+      self(self, s.children, f);
+    }
+  };
+  const auto masks = [&](Layer &l, const auto &f) {
+    for (LayerMask &card : l.masks) {
+      steps(steps, card.steps, f);
+    }
+  };
+  /* Those in it name each other's as the first drawing's already; an area they share with others is no longer one. */
+  const auto inside = [&](auto &&self, Layer &l) -> void {
+    masks(l, [&](const MaskStep &s) { shared_inside.insert(s.global); });
+    for (Layer &child : l.children) {
+      self(self, child);
+    }
+  };
+  inside(inside, *layer_find(doc, id));
+  const auto each = [&](auto &&self, std::vector<Layer> &layers) -> void {
+    for (Layer &l : layers) {
+      if (l.id == id) {
+        continue;
+      }
+      std::vector<uint64_t> shared;
+      bool less = false;
+      masks(l, [&](const MaskStep &s) {
+        shared.push_back(s.global);
+        /* The same as before only where the one shown masked alone, whichever it is: every drawing's named. */
+        std::map<uint64_t, size_t> named;
+        for (const uint64_t layer : s.layers) {
+          const auto it = gone.find(layer);
+          if (layer == id || it != gone.end()) {
+            named[it != gone.end() ? it->second : id] += layer == id ? drawings : 1;
+          }
+        }
+        less = less || (drawings > 1 && std::any_of(named.begin(), named.end(), [&](const auto &n) {
+                 return s.hidden_masks || n.second < drawings;
+               }));
+      });
+      bool touched = false;
+      layer_links_map(l, [&](uint64_t was) {
+        const auto it = gone.find(was);
+        touched = touched || it != gone.end();
+        return it != gone.end() ? it->second : was;
+      });
+      size_t n = 0;
+      masks(l, [&](MaskStep &s) {
+        std::set<uint64_t> seen;
+        std::erase_if(s.layers, [&](uint64_t layer) { return !seen.insert(layer).second; });
+        s.global = shared_inside.count(shared[n]) ? s.global : shared[n];
+        n++;
+      });
+      if (touched) {
+        layer_touch(l);
+      }
+      if (less) {
+        changed.push_back(l.name);
+      }
+      self(self, l.children);
+    }
+  };
+  each(each, doc.layers);
+  if (!changed.empty()) {
+    std::string names;
+    for (const std::string &n : changed) {
+      names += (names.empty() ? "" : ", ") + n;
+    }
+    report(ReportType::Warning, "Only the drawing " + layer_find(doc, id)->name + " shows masks " + names + " now");
+  }
 }
 
 std::string switch_to_frames(Document &doc, uint64_t id, int *r_keyed)
@@ -377,6 +525,15 @@ std::string switch_to_frames(Document &doc, uint64_t id, int *r_keyed)
   to.name = sw.name;
   to.frame_by_frame = true;
   to.switch_aliases.clear();
+  /* What each layer of the switch, and each in one, is from now on. */
+  std::map<uint64_t, uint64_t> gone;
+  for (const Layer &child : sw.children) {
+    gone[child.id] = id;
+    for (size_t i = 0; i < child.children.size(); i++) {
+      gone[child.children[i].id] = to.children[i].id;
+    }
+  }
+  const size_t count = sw.children.size();
   std::map<uint64_t, int> drawings;
   const auto empty = [](Layer &l) {
     l.frame_drawings.clear();
@@ -411,7 +568,13 @@ std::string switch_to_frames(Document &doc, uint64_t id, int *r_keyed)
   to.children = std::move(kept);
   const float fallback = switch_default(sw);
   const auto drawing_of = [&](float value) {
-    const auto it = drawings.find(uint64_t((value < -0.5f ? fallback : value) + 0.5f));
+    const float named = value < -0.5f ? fallback : value;
+    const Layer *shown = switch_child(sw, named);
+    if (!shown && named > 0.5f) {
+      /* One deleted shows the switch's default. */
+      shown = switch_child(sw, fallback);
+    }
+    const auto it = shown ? drawings.find(shown->id) : drawings.end();
     return it != drawings.end() ? float(it->second) : 0.0f;
   };
   const auto keys_of = [&](const std::vector<Key<float>> &keys) {
@@ -440,6 +603,7 @@ std::string switch_to_frames(Document &doc, uint64_t id, int *r_keyed)
   *layer_find(doc, id) = std::move(to);
   Layer &now = *layer_find(doc, id);
   frames_group_link(now);
+  links_follow_frames(doc, id, gone, count);
   /* What was picked inside the switch is gone. */
   if (doc.active_layer != id && !layer_find(doc, doc.active_layer)) {
     doc.active_layer = id;

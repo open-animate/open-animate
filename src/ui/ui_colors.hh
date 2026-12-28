@@ -32,6 +32,15 @@ const char *ui_color_name(UiColor color);
 const char *ui_color_description(UiColor color);
 /* The Contrast Border (ImU32) in a high contrast theme, `otherwise` in the others: for outlines drawn by hand. */
 unsigned int ui_contrast_border_or(unsigned int otherwise);
+/* `on` (ImU32) in a high contrast theme, `otherwise` in the others: words and icons on a picked row, a switched-on button or a
+ * slider's filled part, whose fill there is the system's highlight colour, not a shade the plain text shows on. */
+unsigned int ui_contrast_or(UiColor on, unsigned int otherwise);
+/* `text` (ImU32) as it shows on `fill`: black or white in a high contrast theme where it hardly would (a keyed field's own
+ * tint, which is no colour of the system's). */
+unsigned int ui_contrast_text(unsigned int fill, unsigned int text);
+/* What marks selected `text` (ImU32) in a field of `fill`: `selected`, in a high contrast theme only as strong as leaves the
+ * text showing on it. */
+unsigned int ui_contrast_selection(unsigned int fill, unsigned int text, unsigned int selected);
 /* The colour a name names (or named before, ui_colors_aliases.hh); false for a name that isn't one. */
 bool ui_color_find(const std::string &name, UiColor *r_color);
 /* A colour's name as it is now (an old name's new one), or `name` itself. */

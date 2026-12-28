@@ -154,11 +154,103 @@ double distance_to_chord(const c2::PointD &p, const c2::PointD &a, const c2::Poi
   return std::sqrt(qx * qx + qy * qy);
 }
 
+/* The pieces of some outlines by where they are across, for asking which ones a place is on: with many corners, asking each
+ * piece at each of them took most of the time. */
+class PiecesNear {
+ public:
+  /* As far as two places snapped to the grid can be apart and still be the same line, and some. */
+  static constexpr double REACH = 4.0 / GRID;
+
+  struct Piece {
+    c2::PointD a, b;
+    /* Its loop, and which of its pieces. */
+    int loop, g;
+  };
+
+  void add(const c2::PathD &path, int loop)
+  {
+    for (size_t i = 0; i < path.size(); i++) {
+      pieces_.push_back({path[i], path[(i + 1) % path.size()], loop, int(i)});
+    }
+  }
+
+  void ready()
+  {
+    x0_ = std::numeric_limits<double>::max();
+    double x1 = std::numeric_limits<double>::lowest();
+    for (const Piece &p : pieces_) {
+      x0_ = std::min({x0_, p.a.x, p.b.x});
+      x1 = std::max({x1, p.a.x, p.b.x});
+    }
+    columns_.assign(std::clamp(pieces_.size() / 2, size_t(1), size_t(4096)), {});
+    width_ = std::max((x1 - x0_) / double(columns_.size()), 1e-9);
+    for (size_t i = 0; i < pieces_.size(); i++) {
+      const auto [low, high] = std::minmax(pieces_[i].a.x, pieces_[i].b.x);
+      for (size_t c = column(low - REACH); c <= column(high + REACH); c++) {
+        columns_[c].push_back(int(i));
+      }
+    }
+  }
+
+  /* `f(piece)` for those that may be within REACH of `p`, in the order they were added. */
+  template<typename F> void each(const c2::PointD &p, const F &f) const
+  {
+    if (pieces_.empty()) {
+      return;
+    }
+    for (const int i : columns_[column(p.x)]) {
+      const Piece &piece = pieces_[size_t(i)];
+      if (std::min(piece.a.y, piece.b.y) - REACH <= p.y && p.y <= std::max(piece.a.y, piece.b.y) + REACH) {
+        f(piece);
+      }
+    }
+  }
+
+  /* How far `p` is from the nearest. */
+  double distance(const c2::PointD &p) const
+  {
+    double nearest = std::numeric_limits<double>::max();
+    each(p, [&](const Piece &piece) { nearest = std::min(nearest, distance_to_chord(p, piece.a, piece.b, nullptr)); });
+    if (nearest > REACH) {
+      for (const Piece &piece : pieces_) {
+        nearest = std::min(nearest, distance_to_chord(p, piece.a, piece.b, nullptr));
+      }
+    }
+    return nearest;
+  }
+
+ private:
+  std::vector<Piece> pieces_;
+  std::vector<std::vector<int>> columns_;
+  double x0_ = 0.0, width_ = 1.0;
+
+  size_t column(double x) const
+  {
+    return size_t(std::clamp((x - x0_) / width_, 0.0, double(columns_.size() - 1)));
+  }
+};
+
 /* What one solve reads: the loops of every shape in the tree, and where each of their samples is. */
 struct Solve {
   const VectorDrawing *drawing = nullptr;
   std::vector<Loop> loops;
   std::unordered_map<uint64_t, Tag> tags;
+  /* The loops' pieces, made when first asked for, and of how many loops. */
+  mutable PiecesNear near_;
+  mutable size_t near_loops = 0;
+
+  const PiecesNear &pieces() const
+  {
+    if (near_loops != loops.size()) {
+      near_ = {};
+      for (size_t l = 0; l < loops.size(); l++) {
+        near_.add(loops[l].samples, int(l));
+      }
+      near_.ready();
+      near_loops = loops.size();
+    }
+    return near_;
+  }
 
   Tag tag_of(const c2::PointD &p) const
   {
@@ -269,31 +361,44 @@ c2::PointD ring_walk(const c2::PathD &ring, int i, int dir, double along, int *r
 }
 
 /* The way the ring runs at `at`, on its edge from vertex e: the drawing's curve's own direction there where the edge
- * runs between two samples next to each other on a loop, else the edge's. */
+ * runs along a piece of a loop between two samples, else the edge's. */
 float2 ring_tangent(const Solve &S, const c2::PathD &ring, int e, const c2::PointD &at)
 {
   const int n = int(ring.size());
   const c2::PointD &p = ring[size_t(e)], &q = ring[size_t((e + 1) % n)];
   const Tag ta = S.tag_of(p), tb = S.tag_of(q);
+  const float2 chord = unit(p, q);
+  /* From sample g0 of a loop to the next. */
+  const auto on_piece = [&](const Loop &loop, int g0) {
+    double f = 0.0;
+    distance_to_chord(at, loop.samples[size_t(g0)], loop.samples[size_t((g0 + 1) % loop.size())], &f);
+    const int edge = g0 / STEPS;
+    const float t = float((g0 - edge * STEPS + f) / STEPS);
+    const float2 d = bezier_tangent(loop.beziers[size_t(edge)], std::clamp(t, 0.0f, 1.0f));
+    return length(d) > 1e-12f ? normalize(d) * (dot(d, chord) < 0.0f ? -1.0f : 1.0f) : chord;
+  };
   if (ta.loop >= 0 && ta.loop == tb.loop) {
     const Loop &loop = S.loops[size_t(ta.loop)];
     const int m = loop.size();
     const int forward = ((tb.g - ta.g) % m + m) % m;
     if (forward == 1 || forward == m - 1) {
-      const int g0 = forward == 1 ? ta.g : tb.g;
-      const c2::PointD &s0 = loop.samples[size_t(g0)], &s1 = loop.samples[size_t((g0 + 1) % m)];
-      double f = 0.0;
-      distance_to_chord(at, s0, s1, &f);
-      const int edge = g0 / STEPS;
-      const float t = float((g0 - edge * STEPS + f) / STEPS);
-      const float2 d = bezier_tangent(loop.beziers[size_t(edge)], std::clamp(t, 0.0f, 1.0f)) *
-                       (forward == 1 ? 1.0f : -1.0f);
-      if (length(d) > 1e-12f) {
-        return normalize(d);
-      }
+      return on_piece(loop, forward == 1 ? ta.g : tb.g);
     }
   }
-  return unit(p, q);
+  /* An end is a crossing, or a place put in on the way to one: the piece both ends are on. (Left to the edge, the way
+   * jumped as a crossing went from one piece to the next.) */
+  const Loop *on = nullptr;
+  int on_g = 0;
+  double off = 2.0 / GRID;
+  S.pieces().each(p, [&](const PiecesNear::Piece &piece) {
+    const double d = std::max(distance_to_chord(p, piece.a, piece.b, nullptr), distance_to_chord(q, piece.a, piece.b, nullptr));
+    if (d < off) {
+      off = d;
+      on = &S.loops[size_t(piece.loop)];
+      on_g = piece.g;
+    }
+  });
+  return on ? on_piece(*on, on_g) : chord;
 }
 
 /* One step of the tree: `b` acting on `a`. With Smoothing, each corner where the result's outline goes from one's
@@ -341,6 +446,15 @@ c2::PathsD combine(const Solve &S, const c2::PathsD &a, const c2::PathsD &b, Sha
     const Tag t = S.tag_of(p);
     return t.loop < 0 ? -1 : t.loop < a_loops ? 0 : t.loop < b_loops ? 1 : -1;
   };
+  PiecesNear of_a, of_b;
+  for (const c2::PathD &path : a) {
+    of_a.add(path, 0);
+  }
+  for (const c2::PathD &path : b) {
+    of_b.add(path, 1);
+  }
+  of_a.ready();
+  of_b.ready();
   c2::PathsD out;
   for (const c2::PathD &ring : r) {
     const int n = int(ring.size());
@@ -352,12 +466,30 @@ c2::PathsD combine(const Solve &S, const c2::PathsD &a, const c2::PathsD &b, Sha
     for (int i = 0; i < n; i++) {
       sides[size_t(i)] = side(ring[size_t(i)]);
     }
-    /* The corners: the vertices with one side's sample before and the other's after. */
-    std::vector<int> corners;
+    /* Whose outline each edge of the ring runs along: its ends' samples say, or else (an end is a crossing, or one of the
+     * places added on the way to one) which its middle is on. -1: on both. */
+    std::vector<int> along(static_cast<size_t>(n));
     for (int i = 0; i < n; i++) {
-      const int before = sides[size_t((i + n - 1) % n)], after = sides[size_t((i + 1) % n)];
-      if (before >= 0 && after >= 0 && before != after) {
+      const c2::PointD &p = ring[size_t(i)], &q = ring[size_t((i + 1) % n)];
+      const int from = sides[size_t(i)], to = sides[size_t((i + 1) % n)];
+      if (from >= 0 && from == to) {
+        along[size_t(i)] = from;
+        continue;
+      }
+      const c2::PointD middle((p.x + q.x) * 0.5, (p.y + q.y) * 0.5);
+      const double on_a = of_a.distance(middle), on_b = of_b.distance(middle);
+      along[size_t(i)] = std::fabs(on_a - on_b) < 1.0 / GRID ? -1 : on_a < on_b ? 0 : 1;
+    }
+    /* The corners: the vertices where the ring goes from one's outline to the other's. */
+    std::vector<int> corners;
+    int last = -1;
+    for (int i = n - 1; i >= 0 && last < 0; i--) {
+      last = along[size_t(i)];
+    }
+    for (int i = 0; i < n; i++) {
+      if (along[size_t(i)] >= 0 && along[size_t(i)] != last) {
         corners.push_back(i);
+        last = along[size_t(i)];
       }
     }
     if (corners.empty()) {
@@ -375,6 +507,35 @@ c2::PathsD combine(const Solve &S, const c2::PathsD &a, const c2::PathsD &b, Sha
       const double d = at[size_t(to)] - at[size_t(from)];
       return d > 0.0 ? d : d + total;
     };
+    /* How far a rounding may reach from vertex i one way, at most `most`: not past a corner of the outline's own, which
+     * stays as sharp as it is drawn (past it the arc left the shape, or cut the corner away). A bend counts little by little
+     * from about 14 degrees to 40, so one being straightened out lets go without a jump. */
+    const auto corner_room = [&](int i, int dir, double most) {
+      double far = 0.0;
+      int at_vertex = i;
+      for (int step = 0; step + 1 < n; step++) {
+        const int next = ((at_vertex + dir) % n + n) % n;
+        const c2::PointD &p = ring[size_t(at_vertex)], &q = ring[size_t(next)], &on = ring[size_t(((next + dir) % n + n) % n)];
+        far += std::hypot(q.x - p.x, q.y - p.y);
+        if (far >= most) {
+          break;
+        }
+        at_vertex = next;
+        /* (The places next to a crossing are a step or two of the grid from it.) */
+        if (far < 8.0 / GRID || dot(unit(p, q), unit(q, on)) > 0.985f) {
+          continue;
+        }
+        const int edge_before = ((next - 1) % n + n) % n;
+        const float2 in = ring_tangent(S, ring, edge_before, q), out_way = ring_tangent(S, ring, next, q);
+        const double turn = std::acos(std::clamp(dot(in, out_way), -1.0f, 1.0f));
+        const double f = std::clamp((turn - 0.25) / 0.45, 0.0, 1.0), sharp = f * f * (3.0 - 2.0 * f);
+        if (sharp > 1e-6) {
+          /* (A hair short of it: on it, the way there is the next side's.) */
+          most = std::min(most, far * 0.9999 / sharp);
+        }
+      }
+      return most;
+    };
     struct Cut {
       int corner, edge_in, edge_out;
       c2::PointD from, to;
@@ -385,16 +546,23 @@ c2::PathsD combine(const Solve &S, const c2::PathsD &a, const c2::PathsD &b, Sha
     for (int c = 0; c < count; c++) {
       const int i = corners[size_t(c)];
       const c2::PointD &x = ring[size_t(i)];
-      const float2 din = unit(ring[size_t((i + n - 1) % n)], x), dout = unit(x, ring[size_t((i + 1) % n)]);
+      /* The ways in and out, a little off the corner: the place next to a crossing can be a step of the grid from it, the way
+       * there anything. */
+      constexpr double WAY = 200.0 / GRID;
+      int edge_in = 0, edge_out = 0;
+      float2 way;
+      const double before = gap(corners[size_t((c + count - 1) % count)], i), after = gap(i, corners[size_t((c + 1) % count)]);
+      const c2::PointD in = ring_walk(ring, i, -1, std::min(WAY, 0.5 * before), &edge_in, &way),
+                       out_at = ring_walk(ring, i, 1, std::min(WAY, 0.5 * after), &edge_out, &way);
+      const float2 din = ring_tangent(S, ring, edge_in, in), dout = ring_tangent(S, ring, edge_out, out_at);
       const float turn = std::acos(std::clamp(dot(din, dout), -1.0f, 1.0f));
       if (turn < 1e-3f) {
         continue;
       }
       /* A rounding of radius rr touches each outline rr tan(turn / 2) from the corner. */
       const double t = std::tan(std::min(double(turn), PI - 1e-3) * 0.5);
-      const double room = count > 1 ? 0.5 * std::min(gap(corners[size_t((c + count - 1) % count)], i),
-                                                      gap(i, corners[size_t((c + 1) % count)]))
-                                    : 0.5 * total;
+      double room = 0.5 * std::min(before, after);
+      room = std::min(corner_room(i, -1, room), corner_room(i, 1, room));
       const double reach = std::min({k * t, 4.0 * smoothing, room});
       if (!(reach > 1e-6)) {
         continue;
@@ -458,14 +626,16 @@ c2::PathsD combine(const Solve &S, const c2::PathsD &a, const c2::PathsD &b, Sha
 
 bool child_acts(const VectorDrawing &d, int c)
 {
-  return d.shapes[c].shown && shape_closed_all(d, d.shapes[c]);
+  /* (One that is nothing may have no edges at all: a Boolean's target on a frame it shows no drawing.) */
+  return d.shapes[c].shown && (shape_closed_all(d, d.shapes[c]) || (d.shapes[c].tree_empty && d.shapes[c].edges.empty()));
 }
 
 /* What shape `s` is with its sub shapes acting on it, lowest first (up to `upto`, by index; -1 all). */
 c2::PathsD tree_region(Solve &S, int s, int upto, int depth)
 {
   const VectorDrawing &d = *S.drawing;
-  c2::PathsD acc = own_region(S, s);
+  /* (Nothing, where a tree or a Boolean worked out before left nothing of it: its curves are still its own.) */
+  c2::PathsD acc = d.shapes[s].tree_empty ? c2::PathsD() : own_region(S, s);
   if (depth > 32) {
     return acc;
   }
@@ -718,6 +888,60 @@ bool extend_to(const Solve &S, const Run &run, bool at_end, const c2::PointD &x,
   return false;
 }
 
+/* The stretch from `p` to `q` as a run where both are on one loop, straight between them, though neither is a sample of it (what
+ * two roundings leave between them of an outline, where no sample of it is). */
+bool run_between(const Solve &S, const c2::PointD &p, const c2::PointD &q, Run *r_run)
+{
+  if (std::hypot(q.x - p.x, q.y - p.y) < 1e-3) {
+    return false;
+  }
+  constexpr double ON = 2.0 / GRID;
+  struct Place {
+    int loop;
+    double u, off;
+  };
+  const auto places = [&](const c2::PointD &x) {
+    std::vector<Place> on;
+    S.pieces().each(x, [&](const PiecesNear::Piece &piece) {
+      double along = 0.0;
+      const double off = distance_to_chord(x, piece.a, piece.b, &along);
+      if (off <= ON) {
+        on.push_back({piece.loop, piece.g + along, off});
+      }
+    });
+    return on;
+  };
+  const std::vector<Place> from = places(p);
+  double best = std::numeric_limits<double>::max();
+  if (!from.empty()) {
+    for (const auto &[l, u1, off1] : places(q)) {
+      const Loop &loop = S.loops[size_t(l)];
+      const int m = loop.size();
+      for (const auto &[from_loop, u0, off0] : from) {
+        if (from_loop != l) {
+          continue;
+        }
+        double by = std::fmod(u1 - u0 + 1.5 * m, double(m)) - 0.5 * m;
+        if (off0 + off1 >= best || std::fabs(by) < 1e-6) {
+          continue;
+        }
+        bool straight = true;
+        for (int g = int(std::ceil(std::min(u0, u0 + by))); straight && g <= int(std::floor(std::max(u0, u0 + by))); g++) {
+          straight = distance_to_chord(loop.samples[size_t((g % m + m) % m)], p, q, nullptr) <= ON;
+        }
+        if (straight) {
+          best = off0 + off1;
+          r_run->loop = l;
+          r_run->dir = by > 0.0 ? 1 : -1;
+          r_run->u0 = u0;
+          r_run->u1 = u0 + by;
+        }
+      }
+    }
+  }
+  return best < std::numeric_limits<double>::max();
+}
+
 /* One ring of the result as nodes: runs along the loops as their edges are, the crossings found exactly, roundings
  * fitted. */
 ShapeTreeLoop rebuild_ring(const Solve &S, const c2::PathD &ring)
@@ -799,25 +1023,11 @@ ShapeTreeLoop rebuild_ring(const Solve &S, const c2::PathD &ring)
       items.push_back(item);
       k += count;
     }
-    const int count = int(items.size());
+    int count = int(items.size());
     std::vector<int> runs;
     for (int k = 0; k < count; k++) {
       if (items[size_t(k)].is_run) {
         runs.push_back(k);
-      }
-    }
-    if (runs.empty()) {
-      /* Nothing of the drawing's outlines: a smooth closed curve through what's left. */
-      const c2::PathD path = c2::SimplifyPath(ring, 0.0005, true);
-      const int m = int(path.size());
-      for (int i = 0; m >= 3 && i < m; i++) {
-        const float2 p = to_f2(path[size_t(i)]), prev = to_f2(path[size_t((i + m - 1) % m)]),
-                     next = to_f2(path[size_t((i + 1) % m)]), after = to_f2(path[size_t((i + 2) % m)]);
-        const float2 t0 = normalize(next - prev), t1 = normalize(after - p);
-        const float len = distance(p, next) / 3.0f;
-        ShapeTreeNode node;
-        node.pos = p;
-        b.add(node, {p, p + t0 * len, next - t1 * len, next});
       }
     }
     /* Each run reaching out over the loose vertices on its loop just past its ends. A run of one vertex goes whichever
@@ -845,6 +1055,46 @@ ShapeTreeLoop rebuild_ring(const Solve &S, const c2::PathD &ring)
         if (reached || !single) {
           break;
         }
+      }
+    }
+    /* What is left between two roundings of an outline, no sample of it there: a run too. */
+    std::vector<bool> gone(size_t(count), false);
+    for (int k = 0; k < count && count > 1; k++) {
+      const int j = (k + 1) % count;
+      Item &at = items[size_t(k)];
+      const Item &to = items[size_t(j)];
+      const auto loose = [](const Item &x) { return !x.is_run && !x.by_end && !x.by_start; };
+      if (!gone[size_t(k)] && !gone[size_t(j)] && loose(at) && loose(to) &&
+          run_between(S, ring[size_t(at.vertex)], ring[size_t(to.vertex)], &at.run))
+      {
+        at.is_run = true;
+        gone[size_t(j)] = true;
+      }
+    }
+    std::vector<Item> kept;
+    runs.clear();
+    for (int k = 0; k < count; k++) {
+      if (!gone[size_t(k)]) {
+        if (items[size_t(k)].is_run) {
+          runs.push_back(int(kept.size()));
+        }
+        kept.push_back(items[size_t(k)]);
+      }
+    }
+    items = std::move(kept);
+    count = int(items.size());
+    if (runs.empty()) {
+      /* Nothing of the drawing's outlines: a smooth closed curve through what's left. */
+      const c2::PathD path = c2::SimplifyPath(ring, 0.0005, true);
+      const int m = int(path.size());
+      for (int i = 0; m >= 3 && i < m; i++) {
+        const float2 p = to_f2(path[size_t(i)]), prev = to_f2(path[size_t((i + m - 1) % m)]),
+                     next = to_f2(path[size_t((i + 1) % m)]), after = to_f2(path[size_t((i + 2) % m)]);
+        const float2 t0 = normalize(next - prev), t1 = normalize(after - p);
+        const float len = distance(p, next) / 3.0f;
+        ShapeTreeNode node;
+        node.pos = p;
+        b.add(node, {p, p + t0 * len, next - t1 * len, next});
       }
     }
     for (size_t r = 0; r < runs.size(); r++) {
@@ -964,7 +1214,7 @@ uint64_t tree_hash(const VectorDrawing &d, int s, int upto)
   uint64_t h = mix(uint64_t(upto + 1), d.shapes.size());
   for (const int m : shape_tree_members(d, s)) {
     const Shape &shape = d.shapes[size_t(m)];
-    h = mix(h, shape.id * 16 + uint64_t(shape.op) * 2 + uint64_t(shape.shown));
+    h = mix(h, shape.id * 32 + uint64_t(shape.tree_empty) * 16 + uint64_t(shape.op) * 2 + uint64_t(shape.shown));
     h = mix(h, uint64_t(shape.fill_rule) + uint64_t(m) * 4 + (shape.parent << 8));
     h = mix_float(h, shape.smoothing);
     for (const ShapeEdge &e : shape.edges) {
@@ -1173,6 +1423,9 @@ static void tree_result_put(VectorDrawing &drawing, int s, const Solved &solved)
     shape.tree_empty = true;
     shape.merged_fill = shape.merged_line = true;
     return;
+  }
+  if (std::exchange(shape.tree_empty, false)) {
+    shape.merged_fill = shape.merged_line = false;
   }
   shape.edges.clear();
   const size_t first_curve = drawing.curves.size();

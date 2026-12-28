@@ -44,7 +44,8 @@ Transform2D layer_group_deform_at(const Document &doc, const Layer &layer, float
 void layer_pose_drawing(const Document &doc, const Layer &layer, VectorDrawing &drawing);
 /* With `r_rigid`: when the bones carry the whole drawing as one piece (turned and moved, as by a head
  * bone), their move is left out of the result and put there, to draw it with; otherwise identity. A
- * drawing kept that way while bones turn is drawn again from what was made of it before. */
+ * drawing kept that way while bones turn is drawn again from what was made of it before. A Match Original
+ * reference's place on its original is left out so too, with the sizing in it. */
 /* As layer_evaluated_drawing, a layer shown at rest (Document::rest_layers) posed all the same: for what bends by it. */
 VectorDrawing layer_evaluated_drawing_posed(const Document &doc, const Layer &layer, bool render,
                                             Transform2D *r_rigid = nullptr);
@@ -61,8 +62,10 @@ struct EvaluatedDrawing {
 std::vector<EvaluatedDrawing> layers_evaluated_drawings(const Document &doc, const std::vector<const Layer *> &layers,
                                                         bool render, int *r_threads = nullptr);
 /* The layer's drawing as drawn on the setup frame, with its Bevel and Resample modifiers (bones don't bend
- * it there): what brushed lines lay their dabs out on, so they stick to the artwork. */
+ * it there): what brushed lines lay their dabs out on, so they stick to the artwork. It is that of the drawing
+ * layer_evaluated_drawing gives with `r_rigid`; `_placed`, of the one it gives without: a reference's is on its original there. */
 VectorDrawing layer_setup_drawing(const Document &doc, const Layer &layer, bool render);
+VectorDrawing layer_setup_drawing_placed(const Document &doc, const Layer &layer, bool render);
 /* For each of the layer's own points: from where it is stored to where it shows (layer space).
  * Identity everywhere when no bones move it. */
 std::vector<Transform2D> layer_point_skins(const Document &doc, const Layer &layer);

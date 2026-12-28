@@ -243,6 +243,8 @@ struct Draw {
   /* LineBlend: what is under the line, its blend mode and the line's opacity (its colour's alpha). */
   Texture base;
   int line_blend = 0;
+  /* LayerBlend: the page (solid) the finished image is shown over, taken as lying under it; clear for none. */
+  float page[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   /* AlphaMask: how much further on in `texture` and `base` a pixel lies than their place on the canvas says (a picture
    * that is one of several side by side in an image). */
   int texture_shift[2] = {0, 0}, base_shift[2] = {0, 0};

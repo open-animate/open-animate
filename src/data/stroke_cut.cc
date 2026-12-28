@@ -1,8 +1,10 @@
 #include "data/stroke_cut.hh"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <map>
+#include <optional>
 #include <utility>
 
 #include "anim/deform.hh"
@@ -220,6 +222,153 @@ std::vector<uint64_t> stroke_cut_reached(Document &doc, const std::vector<uint64
   return out;
 }
 
+/* `d` turned over by `by`; with `moves` its keys too. */
+static void drawing_turn_over(VectorDrawing &d, const Transform2D &by, bool moves)
+{
+  /* (A handle is an offset.) */
+  const Transform2D way{by.a, by.b, by.c, by.d, 0.0f, 0.0f};
+  for (MeshPoint &p : d.points) {
+    p.pos = by.apply(p.pos);
+    if (moves) {
+      p.setup_pos = by.apply(p.setup_pos);
+      p.transform = by.apply_vector(p.transform);
+      place_keys_carry(p.pos_keys, by);
+    }
+  }
+  for (Curve &curve : d.curves) {
+    for (CurvePoint &cp : curve.points) {
+      if (moves) {
+        handle_keys_carry(cp, true, way);
+        handle_keys_carry(cp, false, way);
+      }
+      cp.handle_in = by.apply_vector(cp.handle_in);
+      cp.handle_out = by.apply_vector(cp.handle_out);
+    }
+  }
+}
+
+/* The points of `was`'s shapes that aren't in `now` as they were: each with where it is on a curve (-1: on none). */
+static std::map<size_t, std::pair<int, int>> shapes_changed_points(const VectorDrawing &was, const VectorDrawing &now)
+{
+  const auto ids = [](const VectorDrawing &d, const Shape &shape) {
+    std::vector<uint64_t> out;
+    for (const ShapeEdge &e : shape.edges) {
+      int from = -1, to = -1;
+      curve_segment_points(d.curves[size_t(e.curve)], e.segment, &from, &to);
+      out.push_back(d.points[size_t(from)].id);
+      out.push_back(d.points[size_t(to)].id);
+    }
+    return out;
+  };
+  std::map<size_t, std::pair<int, int>> points;
+  for (const Shape &shape : was.shapes) {
+    const auto same = std::find_if(now.shapes.begin(), now.shapes.end(), [&](const Shape &s) { return s.id == shape.id; });
+    if (same != now.shapes.end() && ids(now, *same) == ids(was, shape)) {
+      continue;
+    }
+    for (const ShapeEdge &e : shape.edges) {
+      const Curve &curve = was.curves[size_t(e.curve)];
+      for (size_t i = 0; i < curve.points.size(); i++) {
+        points[size_t(curve.points[i].point)] = {e.curve, int(i)};
+      }
+    }
+  }
+  return points;
+}
+
+/* Paint on a keyed fill and its image (`to`: from the one side to the other), where what they were joined to on each side was the
+ * other's image, moving as it did: the image's points move as the paint's own do. Worked out by themselves they needn't: where two
+ * fills cross it is a toss-up which a corner goes on with, and the second is joined to what the first has changed. `side` is the
+ * drawing painted on before and `painted` after it, its points from `made` on new; `other` the image's before, null where it is
+ * the same one. */
+static void fill_image_moves_alike(const VectorDrawing &side, VectorDrawing painted, const VectorDrawing *other, VectorDrawing &onto,
+                                   const Transform2D &to, uint64_t made, uint64_t image_made, float pixel)
+{
+  constexpr float NEAR = 1e-4f;
+  const auto alike = [&](const auto &a, const auto &b) {
+    const auto keys_alike = [&](const std::vector<Key<float2>> &x, const std::vector<Key<float2>> &y) {
+      return std::equal(x.begin(), x.end(), y.begin(), y.end(), [&](const Key<float2> &k, const Key<float2> &l) {
+        return k.frame == l.frame && k.interp == l.interp && distance(k.value, l.value) < NEAR;
+      });
+    };
+    if (!keys_alike(a.keys, b.keys) || a.actions.size() != b.actions.size()) {
+      return false;
+    }
+    for (const auto &[name, keys] : a.actions) {
+      const auto it = b.actions.find(name);
+      if (it == b.actions.end() || !keys_alike(keys, it->second)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  VectorDrawing over = side;
+  drawing_turn_over(over, to, true);
+  const auto theirs = shapes_changed_points(other ? *other : side, onto);
+  const auto mine = other ? shapes_changed_points(side, painted) : theirs;
+  for (const auto &[i, at] : theirs) {
+    const MeshPoint &p = (other ? *other : side).points[i];
+    const CurvePoint &cp = (other ? *other : side).curves[size_t(at.first)].points[size_t(at.second)];
+    if (std::none_of(mine.begin(), mine.end(), [&](const auto &m) {
+          const MeshPoint &q = over.points[m.first];
+          const CurvePoint &cq = over.curves[size_t(m.second.first)].points[size_t(m.second.second)];
+          return distance(p.pos, q.pos) < NEAR && alike(p.pos_keys, q.pos_keys) &&
+                 ((alike(cp.handle_in_keys, cq.handle_in_keys) && alike(cp.handle_out_keys, cq.handle_out_keys)) ||
+                  (alike(cp.handle_in_keys, cq.handle_out_keys) && alike(cp.handle_out_keys, cq.handle_in_keys)));
+        }))
+    {
+      return;
+    }
+  }
+  drawing_turn_over(painted, to, true);
+  for (Curve &curve : onto.curves) {
+    for (CurvePoint &cp : curve.points) {
+      MeshPoint &p = onto.points[size_t(cp.point)];
+      if (p.id < image_made) {
+        continue;
+      }
+      /* (The same paint's: on the one place but for rounding.) */
+      const CurvePoint *image = nullptr;
+      float nearest = pixel * 0.1f;
+      for (const Curve &c : painted.curves) {
+        for (const CurvePoint &cq : c.points) {
+          const MeshPoint &q = painted.points[size_t(cq.point)];
+          if (const float d = q.id >= made ? distance(q.pos, p.pos) : FLT_MAX; d < nearest) {
+            nearest = d;
+            image = &cq;
+          }
+        }
+      }
+      if (!image) {
+        continue;
+      }
+      const MeshPoint &q = painted.points[size_t(image->point)];
+      /* (Its place alone: what weighs on it here is this side's.) */
+      p.pos = q.pos;
+      p.setup_pos = q.setup_pos;
+      p.transform = q.transform;
+      p.pos_keys = q.pos_keys;
+      /* (Not one both sides' strokes cut the edge of, shorter than its image by that.) */
+      const auto take = [&](bool in, bool of) {
+        const float2 handle = of ? image->handle_in : image->handle_out;
+        if (distance(in ? cp.handle_in : cp.handle_out, handle) > pixel * 0.1f) {
+          return false;
+        }
+        (in ? cp.handle_in : cp.handle_out) = handle;
+        (in ? cp.setup_in : cp.setup_out) = of ? image->setup_in : image->setup_out;
+        (in ? cp.change_in : cp.change_out) = of ? image->change_in : image->change_out;
+        (in ? cp.handle_in_keys : cp.handle_out_keys) = of ? image->handle_in_keys : image->handle_out_keys;
+        return true;
+      };
+      for (const bool in : {true, false}) {
+        if (!take(in, in)) {
+          take(in, !in);
+        }
+      }
+    }
+  }
+}
+
 /* A drawing turned over for a mirrored stroke of the Fill Pen, and back: its keys with it, or what goes into a keyed fill
  * would take its motion from handles turning the wrong way round. */
 class FillTurnedOver {
@@ -306,30 +455,47 @@ class FillTurnedOver {
   bool moves_ = false;
   VectorDrawing was_, over_;
 
-  void turn(VectorDrawing &d, const Transform2D &by) const
-  {
-    /* (A handle is an offset.) */
-    const Transform2D way{by.a, by.b, by.c, by.d, 0.0f, 0.0f};
-    for (MeshPoint &p : d.points) {
-      p.pos = by.apply(p.pos);
-      if (moves_) {
-        p.setup_pos = by.apply(p.setup_pos);
-        p.transform = by.apply_vector(p.transform);
-        place_keys_carry(p.pos_keys, by);
-      }
+  void turn(VectorDrawing &d, const Transform2D &by) const { drawing_turn_over(d, by, moves_); }
+};
+
+/* What the image of a Fill Pen's paint joins, where the paint itself joined `joined`: the images of those (`images`, by id), in
+ * the same drawing or (not `same`) the partner's. Nothing: one of them has no image. */
+static std::optional<FillJoin> fill_join_mirrored(const FillJoin &joined, const std::map<uint64_t, uint64_t> &images, bool same)
+{
+  FillJoin as;
+  if (same) {
+    as.near = joined.near;
+  }
+  if (joined.into == 0) {
+    return as;
+  }
+  std::vector<uint64_t> sides = {joined.into};
+  sides.insert(sides.end(), joined.others.begin(), joined.others.end());
+  const std::vector<uint64_t> first = sides;
+  bool one = false;
+  for (uint64_t &id : sides) {
+    const auto found = images.find(id);
+    if (found == images.end()) {
+      return std::nullopt;
     }
-    for (Curve &curve : d.curves) {
-      for (CurvePoint &cp : curve.points) {
-        if (moves_) {
-          handle_keys_carry(cp, true, way);
-          handle_keys_carry(cp, false, way);
-        }
-        cp.handle_in = by.apply_vector(cp.handle_in);
-        cp.handle_out = by.apply_vector(cp.handle_out);
-      }
+    id = found->second;
+    one = one || (same && std::find(first.begin(), first.end(), id) != first.end());
+  }
+  if (one) {
+    /* Something of both sides' (a body across the axis) is in the first side's shape by now: the rest goes there. */
+    as.into = joined.into;
+    std::erase_if(sides, [&](uint64_t id) { return std::find(first.begin(), first.end(), id) != first.end(); });
+    as.others = sides;
+  }
+  else {
+    as.into = sides.front();
+    as.others.assign(sides.begin() + 1, sides.end());
+    if (same) {
+      as.near.push_back(joined.into);
     }
   }
-};
+  return as;
+}
 
 bool stroke_fill_paint(Document &doc, Layer &layer, const std::vector<FillPiece> &area, const Style &style, float pixel,
                        float fidelity, float2 start, bool join)
@@ -346,17 +512,61 @@ bool stroke_fill_paint(Document &doc, Layer &layer, const std::vector<FillPiece>
     layers.push_back(partner);
   }
   const RestKnown rest(doc, layers);
-  drawing_fill_paint(layer.drawing, area, style, pixel, tolerance, start, join ? 0 : before);
+  drawing_ensure_ids(layer.drawing);
+  const uint64_t own_from = layer.drawing.next_id;
+  std::vector<int> images;
+  /* Each shape's image by id (its own, where it lies across the axis), found before the paint changes any. */
+  std::map<uint64_t, uint64_t> image_ids;
+  Transform2D image;
+  if (layer_mirror_x_self(doc, layer.id) || layer_mirror_shown_line_to(doc, layer, image)) {
+    Layer *partner = layer_mirror_partner(doc, layer.id);
+    if (partner) {
+      drawing_ensure_ids(partner->drawing);
+    }
+    for (int s = 0; s < before; s++) {
+      Layer *in = nullptr;
+      int at = -1;
+      const bool found = layer_mirror_shape(doc, layer, s, &in, &at);
+      const Shape &shape = layer.drawing.shapes[size_t(s)];
+      if (found) {
+        image_ids[shape.id] = in->drawing.shapes[size_t(at)].id;
+      }
+      else if (const std::vector<int> points = shape_points(layer.drawing, shape);
+               !partner && !points.empty() && std::all_of(points.begin(), points.end(), [&](int p) {
+                 const int q = drawing_find_mirror_point(layer.drawing, p, true, false);
+                 return std::find(points.begin(), points.end(), q) != points.end();
+               }))
+      {
+        image_ids[shape.id] = shape.id;
+      }
+      if (layer_mirror_x_self(doc, layer.id)) {
+        images.push_back(found ? at : -1);
+      }
+    }
+  }
+  const bool mirrored = layer_mirror_shown_line_to(doc, layer, image) && drawing_points_move(layer.drawing);
+  const VectorDrawing side = mirrored ? layer.drawing : VectorDrawing();
+  FillJoin joined;
+  drawing_fill_paint(layer.drawing, area, style, pixel, tolerance, start, join ? 0 : before, UINT64_MAX,
+                     images, nullptr, &joined);
   /* Mirror X: its image too, worked into what is on that side as this one is here: the same paint on that side's drawing
    * turned over, and turned back, so the two sides' points stay each other's exact images. */
-  if (Transform2D image; layer_mirror_shown_line_to(doc, layer, image)) {
+  if (layer_mirror_shown_line_to(doc, layer, image)) {
     Layer *partner = layer_mirror_partner(doc, layer.id);
     Layer &onto = partner ? *partner : layer;
     const Transform2D to = layer_world_transform(doc, onto.id).inverted() * layer_world_transform(doc, layer.id) * image;
+    const VectorDrawing painted = mirrored ? layer.drawing : VectorDrawing();
+    const VectorDrawing other = mirrored && partner ? partner->drawing : VectorDrawing();
+    const uint64_t image_made = onto.drawing.next_id;
+    const std::optional<FillJoin> as = fill_join_mirrored(joined, image_ids, partner == nullptr);
     const FillTurnedOver turned(onto.drawing, to.inverted());
     drawing_fill_paint(onto.drawing, area, style, pixel, tolerance, start,
-                       join ? 0 : partner ? int(onto.drawing.shapes.size()) : before);
+                       join ? 0 : partner ? int(onto.drawing.shapes.size()) : before,
+                       partner ? UINT64_MAX : own_from, {}, as ? &*as : nullptr);
     turned.back(onto.drawing, to);
+    if (mirrored) {
+      fill_image_moves_alike(side, painted, partner ? &other : nullptr, onto.drawing, to, own_from, image_made, pixel);
+    }
     document_mirror_new_done(doc, layer.id);
   }
   return true;

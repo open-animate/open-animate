@@ -80,8 +80,22 @@ float g_live_clock = 0.0f;
 
 /* By bone layer id. */
 std::map<uint64_t, Simulation> g_simulations;
+/* A thread's own, while it works frames out on copies (see DynamicsApart). */
+thread_local std::map<uint64_t, Simulation> *t_simulations = nullptr;
+
+std::map<uint64_t, Simulation> &simulations()
+{
+  return t_simulations ? *t_simulations : g_simulations;
+}
+
 /* Something is being dragged (see dynamics_hold_cache). */
 bool g_hold_cache = false;
+
+/* (Nothing is in the copies a thread has simulations of its own for.) */
+bool cache_held()
+{
+  return g_hold_cache && !t_simulations;
+}
 
 const BoneConstraint *dynamics_of(const Bone &bone)
 {
@@ -240,6 +254,12 @@ uint64_t signature(const Document &doc, const Layer &armature)
     if (b.outer_bone != 0 && around.insert(b.outer_layer).second) {
       const Layer *outer = layer_find(doc, b.outer_layer);
       h.value(outer && outer != &armature ? signature(doc, *outer) : uint64_t(0));
+    }
+  }
+  /* And those whose actions can move its bones. */
+  for (const Layer *l : path) {
+    if (l != &armature && l->is_bone_layer() && !l->actions.empty() && around.insert(l->id).second) {
+      h.value(signature(doc, *l));
     }
   }
   /* How its actions and fixes play. */
@@ -409,6 +429,49 @@ void bone_added_then(Bone &b, const Bone &keyed, const Bone &shown)
   take(b.scale_keys, b.scale, keyed.scale, shown.scale);
 }
 
+/* What action bones and fixes add on `frame` to what lies along `path`, the layers down to a bone layer: to that one's
+ * bones (`bones`, as their keys alone have them there, or null) and to where the layers are (`places`, as many, likewise,
+ * or null). Those of the bone layers around it and its own, outermost first, as each picks its frame by where those
+ * around it have put it. */
+void actions_added_at(const Document &doc, const std::vector<const Layer *> &path, int frame, std::vector<Bone> *bones,
+                      std::vector<Layer> *places)
+{
+  /* (Outside the open action's bone layer nothing plays.) */
+  const size_t held = path_held(doc, path);
+  std::vector<std::vector<Bone>> own(path.size());
+  const auto bones_of = [&](size_t i) { return bones && i + 1 == path.size() ? bones : &own[i]; };
+  for (size_t i = held; i < path.size(); i++) {
+    if (!path[i]->is_bone_layer() || bones_of(i) != &own[i]) {
+      continue;
+    }
+    own[i] = path[i]->bones;
+    for (Bone &b : own[i]) {
+      b.position = bone_position_at(b, frame, true);
+      b.angle = bone_angle_at(b, frame, true);
+      b.scale = at_frame(b.scale_keys, b.scale, frame);
+    }
+  }
+  for (size_t i = held; i < path.size(); i++) {
+    if (!path[i]->is_bone_layer()) {
+      continue;
+    }
+    std::vector<ActionBonesInside> inside;
+    for (size_t j = i; j < path.size(); j++) {
+      inside.push_back({path[j], j > i && path[j]->is_bone_layer() ? bones_of(j) : nullptr,
+                        places ? &(*places)[j] : nullptr});
+    }
+    const bool open = !doc.action.empty() && path[i]->id == doc.action_layer;
+    action_bone_actions_add_at(*path[i], frame, *bones_of(i), !open, inside, open ? doc.action : std::string());
+  }
+}
+
+std::vector<const Layer *> path_of(const Document &doc, const Layer &layer)
+{
+  std::vector<const Layer *> path;
+  layer_path(doc.layers, layer.id, path);
+  return path;
+}
+
 /* The bone layer as its keys have it on `frame` (`live`: the frame shown, from the bones as they
  * are now, a drag not yet keyed included). */
 Layer keyed_layer(const Document &doc, const Layer &armature, int frame, bool live)
@@ -447,14 +510,21 @@ Layer keyed_layer(const Document &doc, const Layer &armature, int frame, bool li
   /* And what action bone actions add there, as the frame shown has it (a head turned by an action bone turns
    * the hair hanging from it on every frame it is simulated through). */
   const std::vector<Bone> keyed = at.bones;
-  action_bone_actions_add_at(armature, frame, at.bones, doc.action.empty() || armature.id != doc.action_layer,
-                             armature.id == doc.action_layer ? doc.action : std::string());
+  actions_added_at(doc, path_of(doc, armature), frame, &at.bones, nullptr);
   for (size_t i = 0; i < at.bones.size(); i++) {
     bone_added_then(at.bones[i], keyed[i], armature.bones[i]);
   }
   /* The bones hung from one of a bone layer around it: from where that one is on this frame, its own springs too
    * (bone_outer_parents_update's, which is the frame shown's). */
-  std::map<uint64_t, std::vector<BonePose>> around;
+  struct Around {
+    std::vector<Bone> bones;
+    std::vector<BonePose> poses, still;
+    /* An action or a fix has a bone without keys of its own elsewhere than on the frame shown. */
+    bool played = false;
+  };
+  std::map<uint64_t, Around> around;
+  /* Their poses by their keys on the frames IK's keyed poses are on (Bone::outer_keyed), where that is so. */
+  std::map<std::pair<uint64_t, int>, std::vector<BonePose>> around_keyed;
   Transform2D here;
   for (Bone &b : at.bones) {
     const Layer *outer = b.outer_bone != 0 ? layer_find(doc, b.outer_layer) : nullptr;
@@ -471,18 +541,51 @@ Layer keyed_layer(const Document &doc, const Layer &armature, int frame, bool li
       const int then_frame = path_held(doc, path) == path.size() && !path.empty() ? 0 : frame;
       Layer then = keyed_layer(doc, *outer, then_frame, false);
       then.dynamics_now = states_at(doc, *outer, then_frame);
-      it = around.emplace(outer->id, armature_pose(then, false)).first;
+      const std::vector<BonePose> poses = armature_pose(then, false);
+      bool played = false;
+      for (size_t i = 0; i < then.bones.size() && !played; i++) {
+        const Bone &x = then.bones[i], &shown = outer->bones[i];
+        played = (!x.angle_keys.animated() && x.angle != shown.angle) || (!x.scale_keys.animated() && x.scale != shown.scale) ||
+                 (!x.position_keys.animated() && x.position != shown.position);
+      }
+      const std::vector<BonePose> still = armature_still_pose(then);
+      it = around.emplace(outer->id, Around{std::move(then.bones), poses, still, played}).first;
     }
-    const BonePose *parent = bone_pose_find(it->second, b.outer_bone);
+    const BonePose *parent = bone_pose_find(it->second.poses, b.outer_bone);
     const Bone *pb = bone_find(*outer, b.outer_bone);
     if (!parent || !pb) {
       continue;
     }
     const Transform2D to_here = here * layer_world_at(doc, *outer, frame, false);
-    b.outer_pose = to_here * parent->pose;
-    b.outer_carry = to_here * parent->carry;
+    /* (Its rest too, which is held in this bone layer's space as the layers lie now, and what IK's keyed poses hang from.) */
+    const Transform2D since_shown = to_here * layer_relative_transform(doc, armature.id, outer->id).inverted();
+    for (auto &[k, keyed_at] : b.outer_keyed) {
+      if (it->second.played) {
+        /* (With what is played on this frame, as the frame shown has them with what is played there.) */
+        const std::vector<const Layer *> path = path_of(doc, *outer);
+        auto posed = around_keyed.find({outer->id, k});
+        if (posed == around_keyed.end()) {
+          const int then_frame = path_held(doc, path) == path.size() && !path.empty() ? 0 : k;
+          posed = around_keyed.emplace(std::pair{outer->id, k}, bones_posed_by_keys(it->second.bones, then_frame)).first;
+        }
+        if (const BonePose *then = bone_pose_find(posed->second, b.outer_bone)) {
+          keyed_at = bone_outer_at(to_here, *then, pb, b);
+          continue;
+        }
+      }
+      keyed_at.pose = since_shown * keyed_at.pose;
+      keyed_at.carry = since_shown * keyed_at.carry;
+      keyed_at.flip = flip_seen(since_shown, keyed_at.flip);
+    }
+    b.outer_setup = to_here * parent->setup;
+    b.outer_pose = to_here * bone_hung_from(*parent, pb, b);
+    b.outer_carry = to_here * bone_axes_hung_from(*parent, pb, b);
     b.outer_flip = flip_seen(to_here, parent->flip);
     b.outer_stretch = bone_is_controller(*pb) ? 1.0f : parent->stretch;
+    b.outer_still.reset();
+    if (const BonePose *still = bone_pose_find(it->second.still, b.outer_bone)) {
+      b.outer_still = bone_outer_at(to_here, *still, pb, b);
+    }
   }
   return at;
 }
@@ -494,18 +597,30 @@ Transform2D layer_world_at(const Document &doc, const Layer &armature, int frame
   layer_path(doc.layers, armature.id, path);
   const size_t held = path_held(doc, path);
   Transform2D world;
+  if (live) {
+    for (const Layer *l : path) {
+      world = world * l->local_transform();
+    }
+    return world;
+  }
+  std::vector<Layer> places(path.size());
+  bool played = false;
   for (size_t i = 0; i < path.size(); i++) {
     const Layer *l = path[i];
-    if (live) {
-      world = world * l->local_transform();
-      continue;
-    }
     const int f = i < held ? 0 : frame;
-    Layer at;
+    Layer &at = places[i];
     at.position = at_frame(l->position_keys, l->position, f);
     at.rotation = at_frame(l->rotation_keys, l->rotation, f);
     at.scale = at_frame(l->scale_keys, l->scale, f);
     at.shear = at_frame(l->shear_keys, l->shear, f);
+    played = played || !(l->position_keys.actions.empty() && l->rotation_keys.actions.empty() &&
+                         l->scale_keys.actions.empty() && l->shear_keys.actions.empty());
+  }
+  /* And where action bones and fixes move them, as on the frame shown. */
+  if (played) {
+    actions_added_at(doc, path, frame, nullptr, &places);
+  }
+  for (const Layer &at : places) {
     world = world * at.local_transform();
   }
   return world;
@@ -1059,13 +1174,13 @@ std::map<uint64_t, Motion> advance(const Document &doc, const Layer &armature, i
 Simulation &simulation_of(const Document &doc, const Layer &armature)
 {
   const int start = std::max(1, doc.simulation_start);
-  Simulation &sim = g_simulations[armature.id];
+  Simulation &sim = simulations()[armature.id];
   const uint64_t sig = signature(doc, armature);
   /* While a drag goes on, the frames before keep what they were simulated from: each update would
    * otherwise simulate them all again (a bone without keys changes every frame as it is dragged, and
    * while playing, recording keys it on every frame). Frames played on to are added from there. The
    * signature stays the old one, so they are all simulated again once it ends. */
-  const bool held = g_hold_cache && sim.signature != 0 && sim.start == start;
+  const bool held = cache_held() && sim.signature != 0 && sim.start == start;
   if ((sim.signature != sig || sim.start != start) && !held) {
     sim = {};
     sim.signature = sig;
@@ -1417,6 +1532,7 @@ void document_inputs(Document &doc)
       b.selected = b.select_head = b.select_tail = b.outer_carried = false;
       b.outer_setup = b.outer_carry = b.outer_flip = Transform2D();
       b.outer_stretch = 1.0f;
+      b.outer_still.reset();
       b.outer_length = 0.0f;
       b.outer_keyed.clear();
     }
@@ -1481,6 +1597,12 @@ struct FrameRun {
 /* The last used first: the document's and a copy's of it (a motion path's, holding some of it still). */
 constexpr size_t RUNS_KEPT = 2;
 std::vector<FrameRun> g_runs;
+thread_local std::vector<FrameRun> *t_runs = nullptr;
+
+std::vector<FrameRun> &runs()
+{
+  return t_runs ? *t_runs : g_runs;
+}
 
 /* The bones of `doc` where the frame has them, for springs to swing from: hung from the bone layers around them,
  * following their points and kept in their shapes, the springs worked out so far included. */
@@ -1558,37 +1680,37 @@ void simulate_frames(Document &doc, const Tree &tree, const std::vector<uint64_t
   }
   /* What was simulated from the same (dragging, from as it was when the drag began: simulation_of; a copy's made in the
    * drag from the last used). */
-  auto run = g_runs.end();
-  if (g_hold_cache) {
+  auto run = runs().end();
+  if (cache_held()) {
     const auto fits = [&](const FrameRun &r) {
       return r.rigs == order && r.from.simulation_start == doc.simulation_start;
     };
-    run = std::find_if(g_runs.begin(), g_runs.end(),
+    run = std::find_if(runs().begin(), runs().end(),
                        [&](const FrameRun &r) { return r.docs.count(&doc) != 0 && fits(r); });
-    if (run == g_runs.end()) {
-      run = std::find_if(g_runs.begin(), g_runs.end(), fits);
+    if (run == runs().end()) {
+      run = std::find_if(runs().begin(), runs().end(), fits);
     }
   }
-  const bool held = run != g_runs.end();
+  const bool held = run != runs().end();
   if (!held) {
     Document from = document_behind(doc, kept);
     document_inputs(from);
-    run = std::find_if(g_runs.begin(), g_runs.end(), [&](const FrameRun &r) {
+    run = std::find_if(runs().begin(), runs().end(), [&](const FrameRun &r) {
       return r.rigs == order && r.stepped_preview == stepped_preview() && inputs_same(r.from, from);
     });
-    if (run == g_runs.end()) {
-      if (g_runs.size() >= RUNS_KEPT) {
-        g_runs.pop_back();
+    if (run == runs().end()) {
+      if (runs().size() >= RUNS_KEPT) {
+        runs().pop_back();
       }
       FrameRun made;
       made.stepped_preview = stepped_preview();
       made.rigs = order;
-      g_runs.push_back(std::move(made));
-      run = g_runs.end() - 1;
+      runs().push_back(std::move(made));
+      run = runs().end() - 1;
     }
     /* (As it is now, keys picked since and all, so the next look finds it the same at once.) */
     run->from = std::move(from);
-    for (FrameRun &r : g_runs) {
+    for (FrameRun &r : runs()) {
       r.docs.erase(&doc);
     }
     if (run->docs.size() > 16) {
@@ -1596,8 +1718,8 @@ void simulate_frames(Document &doc, const Tree &tree, const std::vector<uint64_t
     }
     run->docs.insert(&doc);
   }
-  std::rotate(g_runs.begin(), run, run + 1);
-  FrameRun &sim = g_runs.front();
+  std::rotate(runs().begin(), run, run + 1);
+  FrameRun &sim = runs().front();
   /* As far as the end frame, as simulate() goes. */
   const int upto = std::min(frame, std::max(start, doc.frame_end));
   if (held && int(sim.frames.size()) < upto - start) {
@@ -1635,7 +1757,7 @@ void simulate_frames(Document &doc, const Tree &tree, const std::vector<uint64_t
       frame_step(doc, frame, order, behind, before >= 0 ? &sim.frames[size_t(before)] : nullptr);
   for (auto &[id, motion] : shown) {
     /* (Where live dynamics start from.) */
-    g_simulations[id].shown = std::move(motion);
+    simulations()[id].shown = std::move(motion);
   }
 }
 
@@ -1691,7 +1813,7 @@ void dynamics_live_tick(Document &doc, double seconds, bool allowed)
       live = Live();
       live.frame = frame;
       live.aim = aim;
-      if (const auto sim = g_simulations.find(armature.id); sim != g_simulations.end() && allowed && frame != 0) {
+      if (const auto sim = simulations().find(armature.id); sim != simulations().end() && allowed && frame != 0) {
         live.motion = sim->second.shown;
       }
       continue;
@@ -1706,7 +1828,7 @@ void dynamics_live_tick(Document &doc, double seconds, bool allowed)
     }
     if (!live.running) {
       /* Quiet: keep what is shown, to start from. */
-      if (const auto sim = g_simulations.find(armature.id); sim != g_simulations.end()) {
+      if (const auto sim = simulations().find(armature.id); sim != simulations().end()) {
         live.motion = sim->second.shown;
       }
       continue;
@@ -1736,7 +1858,7 @@ void dynamics_live_quiet(Document &doc, uint64_t armature_id)
   live = Live();
   live.frame = doc.frame_current;
   live.aim = aim_signature(doc, *armature);
-  if (const auto sim = g_simulations.find(armature_id); sim != g_simulations.end()) {
+  if (const auto sim = simulations().find(armature_id); sim != simulations().end()) {
     live.motion = sim->second.shown;
   }
 }
@@ -1780,9 +1902,29 @@ void dynamics_hold_cache(bool hold)
 
 void dynamics_clear_cache()
 {
-  g_simulations.clear();
-  g_runs.clear();
+  simulations().clear();
+  runs().clear();
   g_live.clear();
+}
+
+struct DynamicsApart::Kept {
+  std::map<uint64_t, Simulation> simulations;
+  std::vector<FrameRun> runs;
+};
+
+DynamicsApart::DynamicsApart() : kept_(std::make_unique<Kept>()) {}
+DynamicsApart::~DynamicsApart() = default;
+
+DynamicsApart::Use::Use(DynamicsApart &apart) : simulations_(t_simulations), runs_(t_runs)
+{
+  t_simulations = &apart.kept_->simulations;
+  t_runs = &apart.kept_->runs;
+}
+
+DynamicsApart::Use::~Use()
+{
+  t_simulations = static_cast<std::map<uint64_t, Simulation> *>(simulations_);
+  t_runs = static_cast<std::vector<FrameRun> *>(runs_);
 }
 
 bool dynamics_in(const Document &doc)
@@ -1935,7 +2077,7 @@ void dynamics_update(Document &doc)
     }
     armature.dynamics_now.clear();
     /* (None on frame 0, at rest or posed: they start from there.) */
-    if (frame_number(frame) == 0 || !has_dynamics(armature)) {
+    if (frame_number(frame) == 0 || doc.springs_still || !has_dynamics(armature)) {
       continue;
     }
     if (tree && moved_by_frame(doc, *tree, armature)) {
@@ -2010,10 +2152,11 @@ static bool springs_move_in(const Document &doc, const Layer &rig, const std::st
              std::any_of(ch.actions.at(name).begin(), ch.actions.at(name).end(), [](const auto &k) { return k.frame > 0; })) ||
             ...);
   };
-  std::set<const Layer *> seen;
+  /* (The layers carrying them, and the bone layers whose own bones were looked at: one is around the other.) */
+  std::set<const Layer *> seen, rigs;
   const auto carried = [&](auto &&self, const Layer *layer) -> bool {
     std::vector<const Layer *> path;
-    if (!layer || !layer_path(doc.layers, layer->id, path)) {
+    if (!layer || !rigs.insert(layer).second || !layer_path(doc.layers, layer->id, path)) {
       return false;
     }
     for (const Layer *l : path) {
@@ -2023,10 +2166,14 @@ static bool springs_move_in(const Document &doc, const Layer &rig, const std::st
       if (keyed(l->position_keys, l->rotation_keys, l->scale_keys, l->shear_keys)) {
         return true;
       }
+      /* (One around it whose actions can move its bones.) */
+      if (l != layer && l->is_bone_layer() && !l->actions.empty() && self(self, l)) {
+        return true;
+      }
     }
     for (const Bone &b : layer->bones) {
       if (keyed(b.position_keys, b.angle_keys, b.scale_keys) ||
-          (b.outer_bone != 0 && seen.count(layer_find(doc, b.outer_layer)) == 0 && self(self, layer_find(doc, b.outer_layer))))
+          (b.outer_bone != 0 && self(self, layer_find(doc, b.outer_layer))))
       {
         return true;
       }
@@ -2070,7 +2217,80 @@ static void bake_stops_in(Document &doc, const Layer &rig, std::vector<std::stri
   }
 }
 
-int dynamics_bake(Document &doc, Layer *only, DynamicsBakeNotes *r_notes)
+/* The bones a bake leaves their springs, by bone layer and id. */
+using BakeKept = std::set<std::pair<uint64_t, uint64_t>>;
+
+/* The chain IK End or Base `c` of bone `i` turns between its keys: pinned, or with a shaped path. Empty with neither. */
+static std::vector<size_t> ik_chain_held(const Layer &rig, size_t i, const BoneConstraint &c)
+{
+  bool holds = c.pin != IK_PIN_NONE || c.pin_keys.animated();
+  for (size_t k = 1; k < c.path_keys.keys.size() && !holds; k++) {
+    holds = c.type == BoneConstraintType::IKEnd && ik_fk_stretch_shaped(c.path_keys, c.path_keys.keys[k - 1].frame, c.path_keys.keys[k].frame);
+  }
+  return holds ? armature_ik_chain(rig, i, c.type) : std::vector<size_t>();
+}
+
+/* What a bake of `rig` keys besides the bones with springs, by bone layer: a pinned IK End or Base (or one with a shaped path)
+ * turns its chain between that's keys, and a spring in it, baked, keys it on every frame. Those would then show by their own
+ * values, so the chain's other bones, and those Keep Angle turns back, take what IK gave them. So does a chain keyed on a frame
+ * baked that hangs from one with a spring, however far up: its path runs from where its keys and those of what it hangs from
+ * have it, and those now have the swing in them. `only`: the one bone layer baked, or null for them all; `start`: from this frame. */
+static void bake_chains_in(const Document &doc, const Layer &rig, const Layer *only, int start, const BakeKept &kept,
+                           std::map<uint64_t, std::set<size_t>> &r_bones)
+{
+  const auto baked = [&](const Layer &layer, const Bone &b) {
+    return dynamics_of(b) && (!only || layer.id == only->id) && !kept.contains({layer.id, b.id});
+  };
+  const auto hangs_from_baked = [&](size_t i) {
+    const Layer *layer = &rig;
+    const Bone *b = &rig.bones[i];
+    for (int depth = 0; layer && b && depth < 256; depth++) {
+      if (b->parent == 0 && b->outer_bone != 0) {
+        layer = layer_find(doc, b->outer_layer);
+        b = layer ? bone_find(*layer, b->outer_bone) : nullptr;
+      }
+      else {
+        b = bone_find(*layer, b->parent);
+      }
+      if (b && baked(*layer, *b)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (size_t i = 0; i < rig.bones.size(); i++) {
+    for (const BoneConstraint &c : rig.bones[i].constraints) {
+      if ((c.type != BoneConstraintType::IKEnd && c.type != BoneConstraintType::IKBase) || !c.enabled) {
+        continue;
+      }
+      const std::vector<size_t> chain = ik_chain_held(rig, i, c);
+      const auto keyed_from = [&](const auto &ch) {
+        return std::any_of(ch.keys.begin(), ch.keys.end(), [&](const auto &k) { return k.frame >= start; });
+      };
+      if (std::none_of(chain.begin(), chain.end(), [&](size_t j) { return baked(rig, rig.bones[j]); })) {
+        const bool keyed = keyed_from(c.pin_keys) || keyed_from(c.path_keys) || std::any_of(chain.begin(), chain.end(), [&](size_t j) {
+          const Bone &b = rig.bones[j];
+          return keyed_from(b.angle_keys) || keyed_from(b.position_keys) || keyed_from(b.scale_keys);
+        });
+        /* (Springs of its own that aren't baked now would swing it once more on top.) */
+        if (chain.empty() || !keyed || !hangs_from_baked(chain.back()) ||
+            std::any_of(chain.begin(), chain.end(), [&](size_t j) { return dynamics_of(rig.bones[j]); }))
+        {
+          continue;
+        }
+      }
+      r_bones[rig.id].insert(chain.begin(), chain.end());
+      for (const auto &[layer, j] : c.type == BoneConstraintType::IKEnd ? armature_ik_kept_bones(doc, rig, i) :
+                                                                          std::vector<std::pair<uint64_t, size_t>>())
+      {
+        r_bones[layer].insert(j);
+      }
+    }
+  }
+}
+
+/* A bake that leaves the bones in `kept` their springs. Into `r_driven` go those baked for nothing: a driver sets what was keyed. */
+static int dynamics_bake_but(Document &doc, Layer *only, const BakeKept &kept, DynamicsBakeNotes *r_notes, BakeKept &r_driven)
 {
   struct Baked {
     Layer *armature;
@@ -2092,17 +2312,29 @@ int dynamics_bake(Document &doc, Layer *only, DynamicsBakeNotes *r_notes)
   std::vector<Baked> baked;
   const int keep = doc.frame_current;
   const int start = std::max(1, doc.simulation_start);
-  /* Work every frame out first: keys set while baking would change what later frames aim at. */
-  for (int f = start; f <= doc.frame_end; f++) {
+  std::map<uint64_t, std::set<size_t>> chained;
+  for (const Layer *flat : document_layers_flat(doc)) {
+    if (flat->is_bone_layer()) {
+      bake_chains_in(doc, *flat, only, start, kept, chained);
+    }
+  }
+  const auto in_chain = [&](const Layer &rig, size_t i) {
+    const auto it = chained.find(rig.id);
+    return it != chained.end() && it->second.contains(i) && !kept.contains({rig.id, rig.bones[i].id});
+  };
+  /* Work every frame out first: keys set while baking would change what later frames aim at. (A chain's from the first: the
+   * keys on the frames before the springs start have it show by its own values there too.) */
+  for (int f = chained.empty() ? start : 1; f <= doc.frame_end; f++) {
     /* The frame from its keys (dynamics work from the bones as shown), and its drivers, which go by the frame shown. */
     doc.frame_current = f;
     animation_evaluate(doc, f);
     for (const Layer *flat : document_layers_flat(doc)) {
-      if (!flat->is_bone_layer() || (only && flat->id != only->id)) {
+      if (!flat->is_bone_layer() || (only && flat->id != only->id && !chained.contains(flat->id))) {
         continue;
       }
       Layer &armature = *layer_find(doc, flat->id);
-      if (armature.dynamics_now.empty()) {
+      const bool springs = f >= start && (!only || flat->id == only->id);
+      if ((!springs || armature.dynamics_now.empty()) && !chained.contains(armature.id)) {
         continue;
       }
       Layer at = Layer();
@@ -2116,8 +2348,7 @@ int dynamics_bake(Document &doc, Layer *only, DynamicsBakeNotes *r_notes)
         b.scale = at_frame(b.scale_keys, b.scale, f);
       }
       const std::vector<Bone> keyed = at.bones;
-      action_bone_actions_add_at(armature, f, at.bones, doc.action.empty() || armature.id != doc.action_layer,
-                                 armature.id == doc.action_layer ? doc.action : std::string());
+      actions_added_at(doc, path_of(doc, armature), f, &at.bones, nullptr);
       for (size_t i = 0; i < at.bones.size(); i++) {
         bone_added_then(at.bones[i], keyed[i], armature.bones[i]);
       }
@@ -2132,10 +2363,15 @@ int dynamics_bake(Document &doc, Layer *only, DynamicsBakeNotes *r_notes)
       for (size_t i = 0; i < at.bones.size(); i++) {
         const Bone &b = at.bones[i];
         const auto it = armature.dynamics_now.find(b.id);
-        if (it == armature.dynamics_now.end()) {
+        const bool swings = springs && it != armature.dynamics_now.end() && !kept.contains({armature.id, b.id});
+        if (!swings && !in_chain(armature, i)) {
           continue;
         }
-        const BoneDynamicsState &d = it->second;
+        BoneDynamicsState d;
+        if (swings) {
+          d = it->second;
+        }
+        d.angle_on = d.angle_on || in_chain(armature, i);
         if (bone_is_controller(b)) {
           /* Its knob is what the springs move, pulled as its constraints pull it, the box staying: its keys take
            * that pull and turn (what the springs add to where its keys and other constraints have it). */
@@ -2172,9 +2408,10 @@ int dynamics_bake(Document &doc, Layer *only, DynamicsBakeNotes *r_notes)
     if (!bone) {
       continue;
     }
+    const bool from_first = in_chain(*k.armature, size_t(bone - k.armature->bones.data()));
     const auto key = [&](auto channel, const auto &value, const auto &plain) {
       auto &ch = bone->*channel;
-      if (k.frame == start && start > 1) {
+      if (k.frame == start && start > 1 && !(from_first && std::is_same_v<decltype(channel), Channel<float> Bone::*>)) {
         std::vector<std::decay_t<decltype(ch.evaluate(0))>> was;
         for (int f = 1; f < start; f++) {
           was.push_back(ch.animated() ? ch.evaluate(f) : plain - ch.from_action_bones);
@@ -2228,7 +2465,7 @@ int dynamics_bake(Document &doc, Layer *only, DynamicsBakeNotes *r_notes)
     }
     for (Bone &b : layer_find(doc, flat->id)->bones) {
       for (BoneConstraint &c : b.constraints) {
-        if (c.type == BoneConstraintType::Dynamics) {
+        if (c.type == BoneConstraintType::Dynamics && !kept.contains({flat->id, b.id})) {
           c.enabled = false;
         }
       }
@@ -2238,7 +2475,10 @@ int dynamics_bake(Document &doc, Layer *only, DynamicsBakeNotes *r_notes)
   /* Its other constraints go on shaping it, on top of keys that have what they did in them, as does the IK End of the
    * bone it hangs from, turning it back as the chain reaches (Keep Angle): a frame at a time, the keys take off what a
    * bone is out by until it stands where the springs had it. */
-  const auto turned_back = [](const Layer &rig, const Bone &bone) {
+  const auto turned_back = [&](const Layer &rig, const Bone &bone) {
+    if (bone.outer_bone != 0 && in_chain(rig, size_t(&bone - rig.bones.data()))) {
+      return true;
+    }
     return bone.parent != 0 && std::any_of(rig.bones.begin(), rig.bones.end(), [&](const Bone &at) {
       return std::any_of(at.constraints.begin(), at.constraints.end(), [&](const BoneConstraint &c) {
         return c.type == BoneConstraintType::IKEnd && c.enabled && c.keep_angle &&
@@ -2257,6 +2497,10 @@ int dynamics_bake(Document &doc, Layer *only, DynamicsBakeNotes *r_notes)
     }
   }
   std::set<std::string> differ;
+  /* (A chain's frames before the start are among them: what it hangs from is to be on those as it was first.) */
+  for (size_t i = 0; i < before.size() && !chained.empty(); i++) {
+    before[i]();
+  }
   for (const auto &[frame, bones] : shaped) {
     struct Was {
       float angle = 0.0f;
@@ -2328,6 +2572,7 @@ int dynamics_bake(Document &doc, Layer *only, DynamicsBakeNotes *r_notes)
   struct Driven {
     Layer *rig;
     std::string path, bone;
+    uint64_t id = 0;
   };
   std::vector<Driven> drivers;
   for (const Driver &d : doc.drivers) {
@@ -2343,11 +2588,10 @@ int dynamics_bake(Document &doc, Layer *only, DynamicsBakeNotes *r_notes)
                    ((angle && k.angle_on) || (position && k.position_on) || (scale && k.scale_on));
           }))
       {
-        drivers.push_back({rig, d.target.path, b.name});
+        drivers.push_back({rig, d.target.path, b.name, b.id});
       }
     }
   }
-  std::set<std::string> driven;
   for (int frame = start; frame <= doc.frame_end && !drivers.empty(); frame++) {
     doc.frame_current = frame;
     animation_evaluate(doc, frame);
@@ -2361,19 +2605,175 @@ int dynamics_bake(Document &doc, Layer *only, DynamicsBakeNotes *r_notes)
                                     length(*ch.vector_value - ch.vector->evaluate(frame) - ch.vector->from_action_bones -
                                            ch.vector->fix_between);
       if (out > 1e-3f) {
-        driven.insert(d.bone);
         differ.erase(d.bone);
+        r_driven.insert({d.rig->id, d.id});
       }
       return out > 1e-3f;
     });
   }
   if (r_notes) {
+    for (const auto &[id, bones] : chained) {
+      const Layer &rig = *layer_find(doc, id);
+      for (const size_t j : bones) {
+        const bool sprung = std::any_of(rig.bones[j].constraints.begin(), rig.bones[j].constraints.end(),
+                                        [](const BoneConstraint &c) { return c.type == BoneConstraintType::Dynamics; });
+        if (count > 0 && !sprung) {
+          r_notes->chained.push_back(rig.bones[j].name);
+        }
+      }
+    }
     r_notes->differ.assign(differ.begin(), differ.end());
-    r_notes->driven.assign(driven.begin(), driven.end());
   }
   doc.frame_current = keep;
   animation_evaluate(doc, keep);
   return count;
+}
+
+/* Every springing bone of the strand bone `id` is in, down from the first one above it that springs: they are simulated as one, each
+ * going by how many hang on, so one of them baked would change how the others swing. */
+static std::vector<uint64_t> strand_of(const Layer &rig, uint64_t id)
+{
+  const auto top_of = [&](uint64_t from) {
+    uint64_t top = 0;
+    const Bone *b = bone_find(rig, from);
+    for (int depth = 0; b && depth < 256; depth++) {
+      top = dynamics_of(*b) ? b->id : top;
+      b = bone_find(rig, b->parent);
+    }
+    return top;
+  };
+  std::vector<uint64_t> out;
+  const uint64_t top = top_of(id);
+  for (const Bone &b : rig.bones) {
+    if (top && dynamics_of(b) && top_of(b.id) == top) {
+      out.push_back(b.id);
+    }
+  }
+  return out;
+}
+
+/* The bones with springs in the chains IK holds that a bone in `kept` hangs from, their strands with them. Live, its springs go by the
+ * chain as IK turns it with no springs in it; baked, by its keys, which have what IK did about them. */
+static BakeKept chains_around(const Document &doc, const BakeKept &kept)
+{
+  BakeKept above;
+  for (const auto &[id, bone] : kept) {
+    const Layer *layer = layer_find(doc, id);
+    const Bone *b = bone_find(*layer, bone);
+    for (int depth = 0; layer && b && depth < 256; depth++) {
+      above.insert({layer->id, b->id});
+      const bool out = b->parent == 0 && b->outer_bone != 0;
+      const uint64_t up = out ? b->outer_bone : b->parent;
+      layer = out ? layer_find(doc, b->outer_layer) : layer;
+      b = layer ? bone_find(*layer, up) : nullptr;
+    }
+  }
+  BakeKept out;
+  for (const Layer *rig : document_layers_flat(doc)) {
+    for (size_t i = 0; i < rig->bones.size(); i++) {
+      for (const BoneConstraint &c : rig->bones[i].constraints) {
+        if ((c.type != BoneConstraintType::IKEnd && c.type != BoneConstraintType::IKBase) || !c.enabled) {
+          continue;
+        }
+        const std::vector<size_t> chain = ik_chain_held(*rig, i, c);
+        if (std::none_of(chain.begin(), chain.end(), [&](size_t j) { return above.contains({rig->id, rig->bones[j].id}); })) {
+          continue;
+        }
+        for (const size_t j : chain) {
+          if (dynamics_of(rig->bones[j]) && !kept.contains({rig->id, rig->bones[j].id})) {
+            for (const uint64_t other : strand_of(*rig, rig->bones[j].id)) {
+              out.insert({rig->id, other});
+            }
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/* Both ends of each bone in `bones` on every frame played. */
+static std::vector<std::vector<float2>> bones_played(Document doc, const BakeKept &bones)
+{
+  std::vector<std::vector<float2>> out(bones.size());
+  for (int f = 1; f <= doc.frame_end; f++) {
+    doc.frame_current = f;
+    animation_evaluate(doc, f);
+    std::map<uint64_t, std::vector<BonePose>> poses;
+    size_t n = 0;
+    for (const auto &[id, bone] : bones) {
+      const Layer &layer = *layer_find(doc, id);
+      if (!poses.contains(id)) {
+        poses[id] = armature_pose(layer, false);
+      }
+      const BonePose &pose = *bone_pose_find(poses[id], bone);
+      out[n].push_back(pose.head);
+      out[n++].push_back(pose.tail);
+    }
+  }
+  return out;
+}
+
+int dynamics_bake(Document &doc, Layer *armature, DynamicsBakeNotes *r_notes)
+{
+  const uint64_t only = armature ? armature->id : 0;
+  const bool may_be_driven = std::any_of(doc.drivers.begin(), doc.drivers.end(), [&](const Driver &d) {
+    const Layer *rig = layer_find(doc, d.target.layer);
+    return rig && rig->is_bone_layer();
+  });
+  const std::optional<Document> before = may_be_driven ? std::optional<Document>(doc) : std::nullopt;
+  BakeKept kept, sets, around;
+  for (;;) {
+    DynamicsBakeNotes notes;
+    BakeKept driven;
+    const int count = dynamics_bake_but(doc, only ? layer_find(doc, only) : nullptr, kept, &notes, driven);
+    /* (One without springs of its own, keyed with a chain, is where its driver has it all the same.) */
+    std::erase_if(driven, [&](const auto &at) { return !before || strand_of(*layer_find(*before, at.first), at.second).empty(); });
+    if (driven.empty()) {
+      for (const auto &[layer, id] : kept) {
+        (sets.contains({layer, id})   ? notes.driven :
+         around.contains({layer, id}) ? notes.around :
+                                        notes.strand)
+            .push_back(bone_find(*layer_find(doc, layer), id)->name);
+      }
+      if (count > 0 && !kept.empty()) {
+        dynamics_clear_cache();
+        const auto was = bones_played(*before, kept);
+        dynamics_clear_cache();
+        const auto now = bones_played(doc, kept);
+        size_t n = 0;
+        for (const auto &[layer, id] : kept) {
+          bool off = false;
+          for (size_t i = 0; i < was[n].size(); i++) {
+            off = off || distance(was[n][i], now[n][i]) > 1e-3f;
+          }
+          if (off) {
+            notes.kept_differ.push_back(bone_find(*layer_find(doc, layer), id)->name);
+          }
+          n++;
+        }
+        dynamics_clear_cache();
+        animation_evaluate(doc, doc.frame_current);
+      }
+      if (r_notes) {
+        *r_notes = std::move(notes);
+      }
+      return count;
+    }
+    /* Keys under a driver play nothing: baked again from the start, those bones' strands keeping their springs. */
+    for (const auto &[layer, id] : driven) {
+      sets.insert({layer, id});
+      for (const uint64_t other : strand_of(*layer_find(*before, layer), id)) {
+        kept.insert({layer, other});
+      }
+    }
+    for (BakeKept more = chains_around(*before, kept); !more.empty(); more = chains_around(*before, kept)) {
+      kept.insert(more.begin(), more.end());
+      around.insert(more.begin(), more.end());
+    }
+    doc = *before;
+    dynamics_clear_cache();
+  }
 }
 
 }  // namespace oanim

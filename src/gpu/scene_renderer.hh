@@ -142,6 +142,10 @@ class SceneRenderer {
   void set_show_guides(bool show) { show_guides_ = show; }
   /* A final render's background left out: clear where nothing is drawn (the pixels premultiplied, as ever). */
   void set_clear_background(bool on) { clear_background_ = on; }
+  /* Its image is shown over the document's background colour (a viewport's): a layer with a blend mode mixes with that
+   * where nothing else is under it, as in a final render, though the image stays clear there. (Not where renders leave
+   * the background out, Document::render_transparent.) */
+  void set_over_page(bool on) { over_page_ = on; }
   /* Wait for media frames to be decoded, as a final render does (a render to a file of a reference). */
   void set_wait_for_media(bool wait) { wait_for_media_ = wait; }
   /* The viewport's renders, one a frame: a drawing seen at a new zoom may be drawn as made for the
@@ -417,6 +421,8 @@ class SceneRenderer {
   uint64_t run_view_ = 0;
   /* The last render's steps and signatures, to see which changed. */
   std::vector<uint64_t> last_layers_, last_signatures_;
+  /* The layers inside each step that is a group drawn as one, all the way down. */
+  std::vector<std::vector<uint64_t>> last_inside_;
   /* And each step's signature leaving out its drawing (step_rest_signature): the same, and only the drawing changed,
    * so a partial render can redraw only the paint steps that differ (changed_region). */
   std::vector<uint64_t> last_rests_, rests_now_;
@@ -650,7 +656,7 @@ class SceneRenderer {
   /* One area (a group's worked out first, from nothing) painted onto the mask image `into` by its verb. */
   AlphaMaskImage alpha_mask_area(const Document &doc, const MaskStep &step, const PixelRect &region);
   /* A layer drawn as it is, shown or hidden, without its own masks, into `into` (cleared first). */
-  void draw_alpha_source(const Document &doc, uint64_t id, Target *into);
+  void draw_alpha_source(const Document &doc, uint64_t id, const std::vector<uint64_t> &left_out, Target *into);
   /* Clip to Below's base drawn as it shows (hidden, nothing), its own masks on it, into `into` (cleared first);
    * `fills_only`: its lines left out (`fills_only_`). */
   void draw_clip_source(const Document &doc, uint64_t id, bool fills_only, Target *into);
@@ -670,6 +676,10 @@ class SceneRenderer {
   }
   uint64_t picturing_layer_ = 0;
   bool alpha_source_pass_ = false;
+  /* The masking layers being drawn, each for the one before it. */
+  std::vector<uint64_t> alpha_sources_;
+  /* The layers left out of the masking group being drawn (MaskStep::left_out). */
+  const std::vector<uint64_t> *alpha_left_out_ = nullptr;
   bool lines_only_ = false;
   bool fills_only_ = false;
   /* The layers whose pictures are being made. */
@@ -725,6 +735,9 @@ class SceneRenderer {
 
   bool final_render_ = false;
   bool clear_background_ = false;
+  bool over_page_ = false;
+  /* That colour in this render (clear: none, or nothing is blended). */
+  Color page_{0.0f, 0.0f, 0.0f, 0.0f};
   bool solid_ = false, solid_line_art_ = true;
   bool glaze_plain_ = false;
   bool paint_light_ = false;
@@ -903,6 +916,21 @@ class SceneRenderer {
   PixelRect layer_region(const Document &doc, const Layer &layer);
   /* (As drawn, and [1] as an Alpha Mask's masking layer, which counts hidden layers too: shown().) */
   std::unordered_map<uint64_t, PixelRect> regions_[2];
+  /* While it lives, what shows goes by the eyes alone, not by Local View's layers: a layer looked at by itself (its ghost, its
+   * tile) is still clipped to the one below it. */
+  class LocalViewAway {
+   public:
+    explicit LocalViewAway(SceneRenderer &renderer);
+    ~LocalViewAway();
+    LocalViewAway(const LocalViewAway &) = delete;
+    LocalViewAway &operator=(const LocalViewAway &) = delete;
+
+   private:
+    SceneRenderer &renderer_;
+    bool away_;
+    std::set<uint64_t> ids_;
+    std::unordered_map<uint64_t, PixelRect> regions_;
+  };
   /* Where a layer can show: its region, within its masks' layers' where a mask starts with nothing shown and only
    * adds their shapes (a gradient masked to an eye: the eye, not the camera frame the gradient fills). For what a
    * change redraws only (changed_region); the mask passes keep layer_region, which holds all the layer draws. */
@@ -1005,6 +1033,8 @@ class SceneRenderer {
   size_t steps_upload_bytes(const std::vector<PaintStep> &steps) const;
   /* Boil's step for a layer's lines this render (brush_boil_step), by the layer and the brush's Boil settings. */
   int boil_step(const Document &doc, const Layer &layer, const BrushSettings &brush);
+  /* `h` with the step of each of `drawing`'s lines that boil: they look another way at each, though nothing in it changes. */
+  uint64_t boil_hash(uint64_t h, const Document &doc, const Layer &layer, const VectorDrawing &drawing);
   std::map<std::array<uint64_t, 4>, int> boil_steps_;
   uint64_t boil_serial_ = 0;
   std::mutex boil_mutex_;
@@ -1281,8 +1311,6 @@ bool mask_images_taken(int on = -1);
 /* Small pictured layers' pictures side by side in one image in the viewports (PictureSlots); off for
  * comparing. */
 bool picture_slots(int on = -1);
-/* Whether Solid takes masking layers with masks of their own through the stencil (1 or 0 sets it): to compare. */
-bool masks_under_masks(int on = -1);
 /* Test hook: Line: Under through a depth mark (SceneRenderer::draw_under_marked) on or off (`on` 1 or 0; -1 leaves
  * it), and how many layers have been drawn that way so far. */
 uint64_t under_lines_marked(int on);

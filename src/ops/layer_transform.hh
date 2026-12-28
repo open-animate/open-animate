@@ -14,6 +14,8 @@ namespace oanim {
 /* The layers a transform of whole layers is on: the active one and those picked with it, the active one first, leaving
  * out locked ones and any inside another of them (it goes with its group). */
 std::vector<uint64_t> transform_layers(const Document &doc);
+/* Why there are none, with one picked: locked, or in a live copy that places it. */
+const char *transform_layers_refused(const Document &doc);
 
 /* A layer's transform as it was, and the space it is in (its parent's, to the document). */
 struct LayerPlace {

@@ -1,5 +1,6 @@
 """Layers' menus where a click picks (in a window, a private copy): a row right-clicked in the Draw Order View acts on what
-is lit and named there, not on layers picked before; and a linked switch's Aliases field shows the names as they are now.
+is lit and named there, not on layers picked before; and a linked switch's Aliases field shows the names as they are now. The arrow keys
+over the Asset Shelf go through its tiles and leave the playhead.
 
 Run with:  OpenAnimate --background --python tests/test_window_layer_menus.py
 """
@@ -162,6 +163,31 @@ def in_a_window():
         key("Return")
         time.sleep(0.2)
         assert aliases() == ["Ah"], aliases()
+
+        # --- The arrows over the Asset Shelf go through its tiles, and Enter keys the frame shown
+        go("ops.wm.read_homefile(confirmed='1')\nL.active.name = 'd0'\n"
+           "for k in range(1, 6):\n  ops.layer.new()\n  L.active.name = 'd%d' % k\n"
+           "for l in L.all():\n  l.selected = True\n  l.add_curve([(0, 0), (1, 0), (1, 1)], closed=True, fill=True)\n"
+           "ops.layer.wrap_in_switch()\nL.active.name = 'S'\n"
+           "for f, name in ((0, 'd0'), (10, 'd1'), (20, 'd2')):\n"
+           "  doc.frame_current = f\n  ops.layer.switch_set(layer='S', child=name)\ndoc.frame_current = 14")
+        shown(layout([{"id": 1, "type": "LAYERS"}, {"id": 2, "type": "ASSET_SHELF"}], halves))
+        go("doc.frame_current = 14")
+        for keys in (("Right", "Right"), ("Down",)):
+            mouse(400, 400)
+            mouse(853, 125)
+            for k in keys:
+                key(k)
+                time.sleep(0.1)
+            assert get("doc.frame_current") == 14, ("the playhead went along", keys, get("doc.frame_current"))
+        assert get("L.active.switch_active") == "d1", get("L.active.switch_active")
+        key("Return")
+        time.sleep(0.2)
+        assert get("doc.frame_current") == 14 and get("L.active.switch_active") != "d1", get("L.active.switch_active")
+        mouse(400, 400)
+        key("Right")
+        time.sleep(0.1)
+        assert get("doc.frame_current") == 15, "off the shelf they step the playhead"
 
         print("in a window", flush=True)
     finally:

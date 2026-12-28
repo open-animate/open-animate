@@ -1,7 +1,8 @@
 """A bone head's path whose last key is a Cycle can't be put On Path where an action moves the bone too: On Path, the
 On Path button and every edit that would put it there first are refused, nothing changing. A Cycle before the last key
 plays only as far as the next one: On Path keeps it as it shows. On Path already, the last key can't be made a Cycle.
-With no action moving the bone a looping path is edited as any.
+With no action moving the bone a looping path is edited as any. Where the last key of a path On Path is deleted or moved away, so
+that a Cycle is last, that key is made Smooth, and the status bar says so.
 
 Run with:  OpenAnimate --background --python tests/test_motion_path_on_path_loop.py
 """
@@ -152,6 +153,21 @@ assert interp(8, "CYCLE") == FIN
 now = ears()
 assert max(math.dist(now[f], now[f - 8]) for f in range(9, 16)) < 1e-4
 assert max(math.dist(now[f], was[f]) for f in range(20, 25)) < 1e-4
+
+# Its last key deleted, that Cycle is last: Smooth now, the path's places as they were, going on without a jump, and told so. One undo step.
+had = keys()
+ops.anim.keys_select_all(action="DESELECT")
+assert ops.anim.keys_select(layers=str(rig.id), frame_start="20", frame_end="20") == FIN
+assert ops.anim.keys_delete() == FIN
+assert [k[:2] for k in keys()][-1] == (8, "SMOOTH") and on_path() is True, keys()
+said = oanim.wm.banner_report()[3]
+assert "Ear" in said and "Smooth now" in said, said
+last = ears()
+assert max(math.dist(last[i], now[i]) for i in (0, 4)) < 1e-4 and math.dist(last[8], (.4, 0)) < 1e-4, last
+assert max(math.dist(p, q) for p, q in zip(last[8:], last[9:])) < 0.3, last
+assert oanim.wm.undo_history()[0][-2:] == ["Delete Keys", "Deselect All Bones"], "(the second by on_path)"
+assert ops.ed.undo() == FIN and ops.ed.undo() == FIN
+assert keys() == had and off(ears(), now) < 1e-4
 
 # With no action a looping path is edited as before.
 build(8, action=False)

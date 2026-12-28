@@ -87,6 +87,13 @@ float raster_warp_layer_pixels(const Document &doc, const Layer &layer, float2 a
 /* A move of the document's pixels (y down) in a layer's space, and back. */
 float2 raster_pixels_to_layer(const Document &doc, uint64_t layer, float2 pixels);
 float2 raster_layer_to_pixels(const Document &doc, uint64_t layer, float2 v);
+/* -1 where a layer is shown mirrored, so a turn in its own space goes the other way on the canvas; otherwise 1. */
+float layer_turn_sign(const Document &doc, uint64_t layer);
+/* How far the canvas's own across (or up, with `vertical`) is turned in the layer's space, within a quarter turn either way. */
+float layer_canvas_axis(const Document &doc, uint64_t layer, bool vertical);
+/* A flip across the canvas's axes in the space of a layer whose own (or whose groups') uneven sizes, turned, or shear make
+ * it lean there: `r_map` about 0, no plain flip in any direction. False where one along layer_canvas_axis is it. */
+bool layer_canvas_flip_leans(const Document &doc, uint64_t layer, bool vertical, Transform2D &r_map);
 /* Whether Transform Pixels' box is being dragged (editors/viewport.cc). */
 bool viewport_pixel_gizmo_busy();
 /* Convert To: Raster, and Vector by tracing (layer_convert_ops.cc). */
@@ -244,6 +251,8 @@ std::vector<Layer *> timeline_shown_layers(Context &C);
 /* What the timeline edits keys of: those, plus the layers of pinned channels (listed under
  * Pinned whatever is picked). */
 std::vector<Layer *> timeline_layers(Context &C);
+/* Keys picked in rows a search or filter leaves out of the timeline are let go of: Delete and G would take what doesn't show. */
+void timeline_hidden_keys_let_go(Context &C);
 /* The interpolation settings an operator's arguments name (interp=, ease=, hold=... as anim.keys_interpolation_set
  * takes them), over `s`: only those given change. False (and a report) for an unknown mode or strength. */
 bool interp_args_apply(Context &C, struct KeySettings &s, std::string *r_what);
@@ -260,8 +269,9 @@ int shapes_set_brush(Context &C, const BrushSettings &brush);
 bool shown_shape_brush(Context &C, BrushSettings *r_brush);
 Shape *shown_shape(Context &C);
 /* What changed from `before` to `after` (one field, typically), given to every selected shape;
- * their other settings stay. Returns how many changed. */
-int shapes_change_brush(Context &C, const BrushSettings &before, const BrushSettings &after);
+ * their other settings stay. With `whole_colors` a Layer Color picked is given whole, not by the parts of it that changed.
+ * Returns how many changed. */
+int shapes_change_brush(Context &C, const BrushSettings &before, const BrushSettings &after, bool whole_colors = false);
 
 /* The active layer's drawing if it can be edited: a vector layer that is not locked (a reference's
  * looks, and its points with Edit Points on). Null otherwise. */
@@ -347,6 +357,8 @@ std::shared_ptr<const std::set<uint64_t>> editable_layer_ids(Document &doc);
 /* The channels the timeline's Summary shows and acts on: with its filters on, those of the rows they keep; null while
  * they keep every row (all of them). Defined with the timeline (editors/timeline.cc). */
 std::shared_ptr<const std::set<const void *>> timeline_summary_channels(Context &C);
+/* Whether the timeline lists `bone`'s keys with Only Selected: it is picked, or picked on its path. */
+bool timeline_bone_listed(const Layer &layer, const Bone &bone);
 
 /* For an operator flagged OPTYPE_MIRROR while X mirror editing is on: the selected points' mirror
  * images are selected too, in the same layer (across its axis) or in a sided layer's partner (Ear_R

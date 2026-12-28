@@ -14,6 +14,7 @@
 
 #include "anim/animation.hh"
 #include "anim/edit_pose.hh"
+#include "core/app_files.hh"
 #include "core/log.hh"
 #include "data/camera.hh"
 #include "data/document.hh"
@@ -142,6 +143,11 @@ static OpStatus ask_for_media(Context &C, const char *idname)
 
 static bool readable(const std::string &path, bool sequence, MediaInfo *r_info)
 {
+  if (!text_is_utf8(path)) {
+    /* (A name from an old disk or archive: a project can't hold it, so the picture would be gone once it is opened again.) */
+    report(ReportType::Error, "Can't add a file whose name or folder has letters this computer can't read: rename it first");
+    return false;
+  }
   *r_info = media_probe(path, sequence);
   if (!r_info->ok()) {
     report(ReportType::Error, "Can't add " + path + ": " + r_info->error);
@@ -356,6 +362,7 @@ void media_operators_register()
   add_operator(
       "media.reload", "Reload Media", "Read the layer's files again (after changing them in another program)",
       media_poll, [](Context &C) {
+        media_packed_look_again();
         for (const MediaClip &c : media_target_layer(C)->media.clips) {
           media_reload(media_clip_file(c));
         }

@@ -153,6 +153,41 @@ assert pick(0.0, 0.0) == {'FINISHED'} and layers.active.name == "back"
 oanim.wm.set_overlay("guides", True)
 front.render_visible = True
 
+# Where an Alpha Mask hides a layer it isn't picked either, nor what is clipped to one so masked: by a drawing, by what is
+# painted on a raster layer, and under the masking layer's own masks. By a gradient, whose colours aren't looked at, it is.
+card = square("card", -0.1, -0.1, 0.1, 0.1)
+card.visible = False
+inner = square("inner", -0.03, -0.03, 0.03, 0.03)
+inner.visible = False
+layers.active = front
+assert oanim.ops.mask.add(sources="card", kind="ALPHA", mode="ADD") == {'FINISHED'}
+assert top_at(0.05, 0.05) == "front" and top_at(0.15, 0.15) == "back", "an Alpha Mask shows it on the card alone"
+layers.active = card
+assert oanim.ops.mask.add(sources="inner", mode="SUBTRACT") == {'FINISHED'}
+assert top_at(0.0, 0.0) == "back" and top_at(0.07, 0.07) == "front", "the card is cut away in its middle"
+card.opacity = 0.0
+assert top_at(0.07, 0.07) == "back", "a card quite clear masks all of it"
+card.opacity = 1.0
+layers.active = front
+assert oanim.ops.mask.set(index="0", mode="SUBTRACT", start="EVERYTHING") == {'FINISHED'}, oanim.wm.banner_report()
+assert top_at(0.07, 0.07) == "back" and top_at(0.15, 0.15) == "front", "taken from all of it"
+layers.active = front
+oanim.ops.mask.remove()
+for l in (card, inner):
+    layers.active = l
+    oanim.ops.layer.delete()
+layers.active = back
+assert oanim.ops.layer.new_gradient() == {'FINISHED'}
+fade = layers.active
+fade.visible = False
+layers.active = front
+assert oanim.ops.mask.add(sources=str(fade.id), kind="ALPHA", mode="ADD") == {'FINISHED'}
+assert top_at(0.0, 0.0) == "front"
+layers.active = front
+oanim.ops.mask.remove()
+layers.active = fade
+oanim.ops.layer.delete()
+
 # Local View: only its layers.
 layers.active = back
 for l in layers.all():

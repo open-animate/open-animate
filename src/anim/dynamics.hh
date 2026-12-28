@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -42,8 +43,34 @@ void bones_settle(Document &doc);
  * shape, each Follow Point's place, each outer parent's pose (to a millionth: rounding may never settle). */
 uint64_t bones_placed_from(const Document &doc);
 /* Whether any bone of `doc` has dynamics: working its frames out keeps simulations for the whole app (by bone layer),
- * so copies of it are worked out one at a time. */
+ * so copies of it are worked out one at a time, or each with a DynamicsApart. */
 bool dynamics_in(const Document &doc);
+/* Simulations of its own for a copy of the document: while a Use of it lasts, the frames this thread works out go by them and
+ * leave the app's alone, so several threads can each work out frames of a copy. (Each simulates from the start as far as the
+ * frames it is given: give it a run of them.) */
+class DynamicsApart {
+ public:
+  DynamicsApart();
+  ~DynamicsApart();
+  DynamicsApart(const DynamicsApart &) = delete;
+  DynamicsApart &operator=(const DynamicsApart &) = delete;
+
+  class Use {
+   public:
+    explicit Use(DynamicsApart &apart);
+    ~Use();
+    Use(const Use &) = delete;
+    Use &operator=(const Use &) = delete;
+
+   private:
+    void *simulations_ = nullptr;
+    void *runs_ = nullptr;
+  };
+
+ private:
+  struct Kept;
+  std::unique_ptr<Kept> kept_;
+};
 /* Forgets every simulated frame (they are worked out again when shown). */
 void dynamics_clear_cache();
 /* While something is being dragged (bones, a value), the frames before the shown one are kept as
@@ -67,14 +94,21 @@ bool dynamics_live_running();
 struct DynamicsBakeNotes {
   /* The bones another constraint keeps from moving just as the springs had them. */
   std::vector<std::string> differ;
-  /* The bones a driver sets where they were baked: it goes over the keys, so their swing is gone. */
-  std::vector<std::string> driven;
+  /* The bones a driver sets where they would be baked, going over the keys: they keep their springs. And the rest of the strands
+   * they are in, which keep theirs too (simulated as one). */
+  std::vector<std::string> driven, strand;
+  /* And those in a chain IK holds that those hang from, which keep theirs for that. */
+  std::vector<std::string> around;
+  /* Of all those that keep their springs, the ones that move differently for what was baked around them all the same. */
+  std::vector<std::string> kept_differ;
   /* The timelines not baked in which the springs moved those bones too ("" the mainline, else an action's name): the
    * constraints are off in all of them. */
   std::vector<std::string> stopped;
+  /* The bones keyed too, without springs of their own: the rest of a chain IK turned around one with. */
+  std::vector<std::string> chained;
 };
 /* Bakes the simulation of `armature` (or every bone layer, when null) into keys of the timeline being edited, from the
- * start frame to the end of the frame range, and turns its Dynamics constraints off. Returns how many keys it set. */
+ * start frame to the end of the frame range, and turns its Dynamics constraints off (but for the bones a driver sets there). Returns how many keys it set. */
 int dynamics_bake(Document &doc, Layer *armature, DynamicsBakeNotes *r_notes = nullptr);
 
 }  // namespace oanim

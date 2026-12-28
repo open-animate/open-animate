@@ -194,6 +194,139 @@ def in_a_window():
                     key("Z", ctrl=True)
                     assert len(runs(field)) == 1, runs(field)
 
+        # --- Letters of two looks, one of their values dragged for them all: each its own back with Esc or a right click, no step made,
+        # and with only Alpha changed each keeps its colour
+        looks = lambda: get("[[r['text'], round(r['size'], 4), [round(v, 4) for v in r['fill']], round(r['line_width'], 5)] "
+                            "for r in L.active.text_runs]")
+
+        def held(a, by, end):
+            for more in ("", "", ", 0, True"):
+                mouse(*a, more)
+            for t in range(1, 6):
+                mouse(a[0] + by * t / 5, a[1], ", None, True")
+            during = looks()
+            if end == "Escape":
+                key("Escape")
+            elif end == "right":
+                mouse(a[0] + by, a[1], ", 1, True")
+                mouse(a[0] + by, a[1], ", 1, False")
+            mouse(a[0] + by, a[1], ", 0, False")
+            time.sleep(0.15)
+            return during
+
+        def two_looks():
+            new(one)
+            pick(*text_at)
+            for at, text in (((1460, 263), "0.8"), ((1460, 389), "#336699")):
+                click(*at)
+                if text == "0.8":
+                    click(*at)
+                key("A", ctrl=True)
+                type_in(text)
+                key("Return")
+            key("Escape")
+            go("ops.wm.tool_edit_text()\nwm.properties_tab('TEXT')", 0.25)
+            was = looks()
+            assert [r[0] for r in was] == ["He", "ll", "o world"] and was[1][1] == 0.8 and was[1][2] == [.2, .4, .6, 1], was
+            return was, steps()
+
+        for end in ("Escape", "right", ""):
+            was, n = two_looks()
+            during = held((1460, 263), 40, end)
+            assert len(during) == 1 or len({r[1] for r in during}) == 1, during
+            assert during[0][1] > was[0][1] + .01, (was, during)
+            assert (looks(), steps()) == ((was, n) if end else (during, n + ["Text Size"])), (end, was, looks(), steps())
+        for end in ("Escape", "outside"):
+            was, n = two_looks()
+            click(1354, 389)
+            box = get("_oanim.color_picker()")["places"]["track:Alpha"]
+            during = held((box[0] + (box[2] - box[0]) * .9, (box[1] + box[3]) / 2), -(box[2] - box[0]) * .5, "")
+            assert [r[2][:3] for r in during] == [r[2][:3] for r in was] and len({r[2][3] for r in during}) == 1, (was, during)
+            assert during[0][2][3] < .7, during
+            key("Escape") if end == "Escape" else click(*off)
+            time.sleep(0.1)
+            assert (looks(), steps()) == ((was, n) if end == "Escape" else (during, n + ["Text Fill Color"])), (end, was, looks(), steps())
+
+        # --- The colour the first letters have already, given to them all: every letter takes it, in a step; its Alpha dragged
+        # away and back is no colour given, and the letters keep theirs
+        was, n = two_looks()
+        click(1460, 389)
+        click(1460, 389)
+        key("A", ctrl=True)
+        for letter in "#%02X%02X%02X%02X" % tuple(round(v * 255) for v in was[0][2]):
+            type_in(letter)
+        key("Return")
+        time.sleep(0.1)
+        now = looks()
+        assert all(r[2] == was[0][2] for r in now) and [r[1] for r in now] == [.5, .8, .5], (was, now)
+        assert steps() == n + ["Text Fill Color"], steps()
+        was, n = two_looks()
+        click(1354, 389)
+        box = get("_oanim.color_picker()")["places"]["track:Alpha"]
+        x, y = box[2] - 1, (box[1] + box[3]) / 2
+        mouse(x, y)
+        mouse(x, y, ", 0, True")
+        for at in (x - 40, x - 60, x - 30, x + 20):
+            mouse(at, y, ", None, True")
+        mouse(x + 20, y, ", 0, False")
+        time.sleep(0.1)
+        assert looks() == was, (was, looks())
+        key("Escape")
+
+        # --- A value typed, Tab, and the next one typed: both stay
+        new(one)
+        n = len(steps())
+        click(1460, 263)
+        click(1460, 263)
+        for text, last in (("0.8", "Tab"), ("#22AA33", "Tab"), ("#FF0000", "Return")):
+            key("A", ctrl=True)
+            type_in(text)
+            key(last)
+            time.sleep(0.1)
+        got = get("[[r['text'], round(r['size'], 3), [round(v * 255) for v in r['fill']], [round(v * 255) for v in r['line']]] "
+                  "for r in L.active.text_runs]")
+        assert got == [["Hello world", 0.8, [34, 170, 51, 255], [255, 0, 0, 255]]], got
+        assert steps()[n:] == ["Text Size", "Text Fill Color", "Text Line Color"], steps()[n:]
+
+        # --- The alpha alone typed after a colour that isn't whole 255ths: each look keeps its colour
+        new(one)
+        go("r = L.active.text_runs[0]\nL.active.text_runs = [dict(r, text='Hello', fill=(.21, .4, .9, 1)), dict(r, text=' world')]", .3)
+        click(1460, 389)
+        key("A", ctrl=True)
+        type_in("#3666E680")
+        key("Return")
+        got = looks()
+        assert [[t, c[:3], round(c[3] * 255)] for t, _, c, _ in got] == [["Hello", [.21, .4, .9], 128], [" world", [0, 0, 0], 128]], got
+
+        # --- A shared material's colour dragged there: Esc and the colour it opened with give the material its own back
+        for end in ("Escape", "original"):
+            new(one)
+            go("t = L.active.id\nops.layer.new()\nL.active.add_curve([(2, 2), (3, 2), (3, 3)], closed=True, fill=True)\n"
+               "ops.mesh.select_all()\nL.active.set_shape_style(0, fill=(.9, .9, .1, 1))\nops.material.new(name='Skin')\n"
+               "L.active = next(l for l in L.all() if l.id == t)\nfor l in L.all(): l.selected = l.id == t\n"
+               "L.active.text_runs = [dict(r, material='Skin') for r in L.active.text_runs]\n"
+               "ops.wm.tool_edit_text()\nwm.properties_tab('TEXT')", .3)
+            shared = lambda: get("[[round(v, 4) for r in L.active.text_runs for v in r['fill']], "
+                                 "[round(v, 4) for l in L.all() if l.type == 'VECTOR' and l.shape_count "
+                                 "for v in l.shape_style(0)['fill']]]")
+            was = shared()
+            assert was == [[.9, .9, .1, 1]] * 2, was
+            click(1354, 389)
+            places = get("_oanim.color_picker()")["places"]
+            if "track:Red" not in places:
+                click(*middle(places["page:HSVRGB"]))
+                places = get("_oanim.color_picker()")["places"]
+            x0, y0, x1, y1 = places["track:Red"]
+            drag((x0 + (x1 - x0) * .9, (y0 + y1) / 2), (x0 + (x1 - x0) * .2, (y0 + y1) / 2))
+            assert shared()[1][0] < .3, shared()
+            if end == "Escape":
+                key("Escape")
+            else:
+                click(*middle(places["original"]))
+                click(*off)
+            time.sleep(0.1)
+            assert shared() == was, (end, was, shared())
+
         # --- With two Text tabs open, either one's style goes to the letters picked and either one's words are one step
         two = laid(2)
         new(two)

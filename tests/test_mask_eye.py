@@ -118,6 +118,14 @@ for verb in ("REMOVE", "INTERSECT"):
     layers.active = art
     assert ops.mask.set(index="0", step="0", muted="0") == {'FINISHED'}
     assert picks(-0.5 if verb == "REMOVE" else 0.5, 0.5 if verb == "INTERSECT" else -0.5) == "art", verb
+    # The same with the area above it of a layer that is hidden, and only masks while it is shown.
+    layers.active = art
+    assert ops.mask.add(card="0", sources="head", verb="ADD") == {'FINISHED'}
+    assert ops.mask.set(index="0", step="0", muted="1") == {'FINISHED'}
+    assert picks(-0.5, -0.5) == "art", verb
+    layers.active = art
+    assert ops.mask.set(index="0", step="2", hidden_masks="0") == {'FINISHED'}
+    assert [picks(x, x) for x in (-2.0, -0.5, 0.5, 1.5, 2.5)] == [None] * 5, (verb, "its layer hidden")
 
 # --- A group "+ head, Keep Only patch", patch's layer hidden and its area only while it is shown: the group is head alone,
 # whatever lies under it
@@ -136,6 +144,12 @@ for shut in ("eye", "layer"):
     else:
         assert ops.mask.set(index="0", step="1", child="1", hidden_masks="0") == {'FINISHED'}
     assert [picks(x, x) for x in (-2.0, -0.5, 0.5, 1.5)] == [None, "art", "art", None], shut
+    if shut == "layer":
+        # Head's area the same, its layer shown (behind art): two areas set alike are worked out as one.
+        find("head").visible = True
+        layers.active = art
+        assert ops.mask.set(index="0", step="1", child="0", hidden_masks="0") == {'FINISHED'}
+        assert [picks(x, x) for x in (-2.0, -0.5, 0.5, 1.5)] == [None, "art", "art", None], "set alike"
 
 # --- In a group: an area shut leaves the others as they were (+ patch, - dent off the base)
 art = scene()

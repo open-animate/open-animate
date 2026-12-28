@@ -221,4 +221,38 @@ else:
     assert ops.ed.undo() == {"FINISHED"}
     assert bare.point_count > 0
     compare("its points back", expect_partial=False)
+    # A group laid on as one (faded, or blended): a layer deleted from it goes from the image, though it lies away from
+    # what is left of the group; and so does one of a group inside it, and one moved out behind something.
+    for look, opacity, inner in (("SCREEN", 1.0, False), ("NORMAL", 0.5, False), ("NORMAL", 0.5, True)):
+        ops.wm.read_homefile(confirmed="1")
+        oanim.data.document.frame_current = 0
+        for name, x in (("Stays", -0.9), ("Goes", 0.6), ("Goes too", 0.2)):
+            assert ops.layer.new() == {"FINISHED"}
+            one = layers.active
+            one.name = name
+            one.add_primitive("CIRCLE", [(x, 0.0), (x + 0.3, 0.3)], fill=True)
+            one.set_shape_style(0, fill=(0.8, 0.3, 0.2, 1.0))
+        if inner:
+            layers.active = next(l for l in layers.all() if l.name == "Goes")
+            for l in layers.all():
+                l.selected = l.name in ("Goes", "Goes too")
+            assert ops.layer.group() == {"FINISHED"}
+        for l in layers.all():
+            l.selected = l.parent is None
+        layers.active = next(l for l in layers.all() if l.parent is None)
+        assert ops.layer.group() == {"FINISHED"}
+        layers.active.blend_mode = look
+        layers.active.opacity = opacity
+        group_seen = lambda **k: _oanim.render_kept(W, H, 270.0, 0.0, 0.0, **k)
+        group_seen(renderer=90, touch=True)
+        group_seen(renderer=90, touch=True)
+        for name in ("Goes", "Goes too"):
+            gone = next(l for l in layers.all() if l.name == name)
+            for l in layers.all():
+                l.selected = l.id == gone.id
+            layers.active = gone
+            assert ops.layer.delete() == {"FINISHED"}
+            kept_now, part = group_seen(renderer=90, touch=True)
+            assert part is not None, (look, inner, name, "drawn in part")
+            assert kept_now == group_seen(fresh=True)[0], (look, inner, name, "deleted from a group, still in the image")
     print("test_partial_render: OK")

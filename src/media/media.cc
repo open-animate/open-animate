@@ -560,6 +560,10 @@ struct Source {
   MediaInfo info;
   /* No file there when it was looked for. */
   bool was_missing = false;
+  /* Still being written when it was looked at, or it couldn't be read: its size and time then, to see it go on. */
+  bool unsettled = false;
+  uintmax_t size = 0;
+  fs::file_time_type written;
   std::vector<std::string> files;
   /* A still image, decoded on first use. */
   bool image_read = false;
@@ -644,6 +648,28 @@ static MediaInfo probe_file(const std::string &path, bool sequence, std::vector<
   return info;
 }
 
+/* Whether a file looked at while it was still being written (a big one copied back slowly, a render) has grown since. One that
+ * can't be read is taken for such; any other is done with once nothing has been written to it for some seconds. */
+static bool file_went_on(Source &source)
+{
+  if (!source.unsettled) {
+    return false;
+  }
+  std::error_code ec;
+  const fs::path file = path_from_utf8(source.path);
+  const auto size = fs::file_size(file, ec);
+  const auto written = ec ? source.written : fs::last_write_time(file, ec);
+  if (ec) {
+    return false;
+  }
+  if (size != source.size || written != source.written) {
+    return true;
+  }
+  const bool read = source.info.error.empty() && (source.info.kind != MediaKind::Image || !source.image_read || source.image);
+  source.unsettled = !read || fs::file_time_type::clock::now() - written < std::chrono::seconds(3);
+  return false;
+}
+
 static std::shared_ptr<Source> source_get(const std::string &path, bool sequence)
 {
   std::shared_ptr<Source> gone;
@@ -651,10 +677,10 @@ static std::shared_ptr<Source> source_get(const std::string &path, bool sequence
     std::lock_guard lock(g_sources_mutex);
     if (auto it = sources().find(source_key(path, sequence)); it != sources().end()) {
       std::error_code ec;
-      if (!it->second->was_missing || !fs::is_regular_file(path_from_utf8(path), ec)) {
+      if (!(it->second->was_missing ? fs::is_regular_file(path_from_utf8(path), ec) : file_went_on(*it->second))) {
         return it->second;
       }
-      /* Put back since it was looked for. */
+      /* Put back since it was looked for, or looked at while it was still being written. */
       gone = std::move(it->second);
       sources().erase(it);
       g_generation++;
@@ -665,6 +691,9 @@ static std::shared_ptr<Source> source_get(const std::string &path, bool sequence
   s->sequence = sequence;
   std::error_code ec;
   s->was_missing = !fs::is_regular_file(path_from_utf8(path), ec);
+  s->size = fs::file_size(path_from_utf8(path), ec);
+  s->written = fs::last_write_time(path_from_utf8(path), ec);
+  s->unsettled = !s->was_missing;
   s->info = probe_file(path, sequence, &s->files);
   std::lock_guard lock(g_sources_mutex);
   auto [it, added] = sources().emplace(source_key(path, sequence), s);

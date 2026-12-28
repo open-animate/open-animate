@@ -22,6 +22,7 @@
 #include "anim/controller.hh"
 #include "assets/asset_library.hh"
 #include "anim/deform.hh"
+#include "anim/draw_order.hh"
 #include "anim/dynamics.hh"
 #include "anim/sculpt.hh"
 #include "data/bones.hh"
@@ -1394,8 +1395,13 @@ bool motion_path_own_motion(const Document &doc, const MotionPathTarget &target)
 {
   /* Checked, every path the tool shows is its own motion, picked or not (one that turned real as something on it was
    * picked, or let go, confused). A drawing's path is its layer's origin, which its own (shape) keys never move;
-   * outside the tool paths are only looked at, the real ones. */
-  return doc.path_own_motion && !target.drawing && !target.ik && target.channel.empty() && g_path_tool;
+   * outside the tool paths are only looked at, the real ones. A frame-by-frame drawing's point has no keys either: it goes
+   * where each frame's drawing has it. */
+  if (!doc.path_own_motion || target.drawing || target.ik || !target.channel.empty() || !g_path_tool) {
+    return false;
+  }
+  const Layer *layer = target.point ? layer_find(doc, target.layer) : nullptr;
+  return !layer || !layer->frame_by_frame;
 }
 
 static void path_shape_fill(const Document &doc, MotionPath &p);
@@ -4373,7 +4379,7 @@ static bool ik_path_is_mainlines(const Document &doc, const Layer &rig)
   return !ik_paths_editable(doc, rig.id);
 }
 
-int motion_path_key_delete(Document &doc, const MotionPathTarget &target, int frame)
+static int path_key_delete(Document &doc, const MotionPathTarget &target, int frame)
 {
   if (frame == 0) {
     return 0;
@@ -5627,9 +5633,148 @@ static float length_of(float2 v)
   return length(v);
 }
 
+/* `ch`'s keys from `from` (a copy's, keyed on `frame`), what it showed on the path's other keys (`poses`) held: a bone not
+ * keyed there would go on from this one. */
+template<typename T>
+static void ik_keys_take(Channel<T> &ch, const T &value, const Channel<T> &from, const std::vector<int> &poses, int frame)
+{
+  std::vector<std::pair<int, T>> was;
+  for (const int k : poses) {
+    was.emplace_back(k, ch.animated() ? ch.evaluate(k) : value - ch.from_action_bones);
+  }
+  ch.keys = from.keys;
+  for (const auto &[k, held] : was) {
+    if (ch.animated() && k != frame && !ch.key_at(k) && length_of(ch.evaluate(k) - held) > 1e-6f) {
+      ch.set_key(k, held);
+    }
+  }
+}
+
+IKWays ik_ways(const Document &doc, uint64_t armature, size_t i, int frame)
+{
+  IKWays out;
+  const Layer *rig = layer_find(doc, armature);
+  if (!rig || i >= rig->bones.size() || !bone_ik_end(rig->bones[i])) {
+    return out;
+  }
+  out.frame = frame;
+  out.poses = armature_ik_frames(*rig, i);
+  /* (Two keys either way: a Smooth one leans on the next.) */
+  int from = 0, to = std::numeric_limits<int>::max();
+  const auto next = std::upper_bound(out.poses.begin(), out.poses.end(), frame);
+  const auto before = std::lower_bound(out.poses.begin(), out.poses.end(), frame);
+  if (before - out.poses.begin() >= 2) {
+    from = *(before - 2);
+  }
+  if (out.poses.end() - next >= 2) {
+    to = *(next + 1);
+  }
+  std::set<int> frames;
+  for (const auto &[layer, j] : armature_ik_kept_bones(doc, *rig, i)) {
+    /* (Outside the bone layer whose action is open it is held at its setup, and not keyed.) */
+    if (!doc.action.empty() && !layer_inside(doc, layer, doc.action_layer)) {
+      continue;
+    }
+    IKWays::Bone b{layer, j, {{frame, 0.0f}}};
+    for (const Key<float> &k : layer_find(doc, layer)->bones[j].angle_keys.keys) {
+      if (k.frame > from && k.frame < to && k.frame != frame) {
+        b.ways.emplace_back(k.frame, 0.0f);
+      }
+    }
+    for (const auto &[f, way] : b.ways) {
+      frames.insert(f);
+    }
+    out.bones.push_back(std::move(b));
+  }
+  if (out.bones.empty()) {
+    return out;
+  }
+  Document copy = doc;
+  g_doc_copies++;
+  for (const int f : frames) {
+    copy.frame_current = f;
+    animation_evaluate(copy, f);
+    for (IKWays::Bone &b : out.bones) {
+      for (auto &[at, way] : b.ways) {
+        way = at == f ? bone_own_way(*layer_find(copy, b.layer), b.bone) : way;
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<IKWays> ik_ways_before_keys(const Document &doc, const std::vector<Layer *> &layers)
+{
+  std::vector<IKWays> out;
+  const int frame = doc.frame_current;
+  for (const Layer *layer : layers) {
+    for (size_t i = 0; frame > 0 && i < layer->bones.size(); i++) {
+      const BoneConstraint *end = bone_ik_end(layer->bones[i]);
+      if (!end || end->pin == IK_PIN_NONE) {
+        continue;
+      }
+      const std::vector<int> poses = armature_ik_frames(*layer, i);
+      if (!std::binary_search(poses.begin(), poses.end(), frame)) {
+        out.push_back(ik_ways(doc, layer->id, i, frame));
+      }
+    }
+  }
+  return out;
+}
+
+void ik_ways_hold(Document &doc, const IKWays &was, KeyType type)
+{
+  if (was.bones.empty()) {
+    return;
+  }
+  Document copy = doc;
+  g_doc_copies++;
+  std::vector<std::vector<std::pair<int, float>>> turns(was.bones.size());
+  std::set<int> frames;
+  for (const IKWays::Bone &b : was.bones) {
+    for (const auto &[f, way] : b.ways) {
+      frames.insert(f);
+    }
+  }
+  for (const int f : frames) {
+    copy.frame_current = f;
+    animation_evaluate(copy, f);
+    for (size_t n = 0; n < was.bones.size(); n++) {
+      const IKWays::Bone &b = was.bones[n];
+      for (const auto &[at, way] : b.ways) {
+        const float turn = at == f ? bone_own_turn(*layer_find(copy, b.layer), b.bone, way) : 0.0f;
+        if (std::fabs(turn) > 1e-6f) {
+          turns[n].emplace_back(f, turn);
+        }
+      }
+    }
+  }
+  for (size_t n = 0; n < was.bones.size(); n++) {
+    if (turns[n].empty()) {
+      continue;
+    }
+    Bone &b = layer_find(doc, was.bones[n].layer)->bones[was.bones[n].bone];
+    Channel<float> keys = b.angle_keys;
+    const float still = b.turn - keys.from_action_bones;
+    for (auto &[f, turn] : turns[n]) {
+      turn += keys.animated() ? keys.evaluate(f) : still;
+    }
+    for (const auto &[f, value] : turns[n]) {
+      const bool made = !keys.key_at(f);
+      keys.set_key(f, value);
+      if (made) {
+        keys.key_at(f)->type = type;
+      }
+    }
+    ik_keys_take(b.angle_keys, b.turn, keys, was.poses, was.frame);
+  }
+}
+
 /* A key on an IK End's point's path: its chain's bones keyed on `frame` as they show there (bent to where its path has
- * the point, pinned), its path's stretch split where its dot is, its way and timing kept. */
-static bool ik_path_key_add(Document &doc, const MotionPathTarget &target, int frame, KeyType type, int *r_frame)
+ * the point, pinned; `place`: to there, on the document), its path's stretch split where its dot is, its way and timing
+ * kept. */
+static bool ik_path_key_add(Document &doc, const MotionPathTarget &target, int frame, KeyType type, int *r_frame,
+                            const float2 *place = nullptr)
 {
   Layer *rig = layer_find(doc, target.layer);
   const int i = rig ? ik_target_index(*rig, target) : -1;
@@ -5655,6 +5800,7 @@ static bool ik_path_key_add(Document &doc, const MotionPathTarget &target, int f
   if (!crig || !target_position(copy, target, at)) {
     return false;
   }
+  at = place ? *place : at;
   copy.auto_key = true;
   IKReach how;
   armature_ik_reach(*crig, size_t(i), BoneConstraintType::IKEnd, layer_world_transform(copy, crig->id).inverted().apply(at),
@@ -5662,21 +5808,10 @@ static bool ik_path_key_add(Document &doc, const MotionPathTarget &target, int f
   animation_record(copy);
   crig = layer_find(copy, target.layer);
   layer_insert_filtered_keys(*crig, motion_path_key_filter(copy, target), frame);
+  const IKWays kept = ik_ways(doc, rig->id, size_t(i), frame);
   const std::vector<size_t> chain = armature_ik_chain(*rig, size_t(i), BoneConstraintType::IKEnd);
   const std::vector<int> poses = armature_ik_frames(*rig, size_t(i));
-  const auto take = [&](auto &ch, const auto &value, const auto &from) {
-    /* What it showed at the path's other keys: a bone of the chain not keyed there would go on from this one. */
-    std::vector<std::pair<int, std::decay_t<decltype(value)>>> was;
-    for (const int k : poses) {
-      was.emplace_back(k, ch.animated() ? ch.evaluate(k) : value - ch.from_action_bones);
-    }
-    ch.keys = from.keys;
-    for (const auto &[k, held] : was) {
-      if (ch.animated() && k != frame && !ch.key_at(k) && length_of(ch.evaluate(k) - held) > 1e-6f) {
-        ch.set_key(k, held);
-      }
-    }
-  };
+  const auto take = [&](auto &ch, const auto &value, const auto &from) { ik_keys_take(ch, value, from, poses, frame); };
   for (const size_t j : chain) {
     Bone &b = rig->bones[j];
     const Bone &from = crig->bones[j];
@@ -5684,14 +5819,7 @@ static bool ik_path_key_add(Document &doc, const MotionPathTarget &target, int f
     take(b.position_keys, b.transform, from.position_keys);
     take(b.scale_keys, b.scale, from.scale_keys);
   }
-  /* Keep Angle turns what hangs from the chain's end between keys: on the new one its own turn holds it so. */
-  for (size_t j = 0; j < rig->bones.size() && !chain.empty(); j++) {
-    Bone &b = rig->bones[j];
-    if (b.parent == rig->bones[chain.front()].id && !b.angle_keys.key_at(frame) && crig->bones[j].angle_keys.key_at(frame)) {
-      take(b.angle_keys, b.turn, crig->bones[j].angle_keys);
-      b.angle_keys.key_at(frame)->type = type;
-    }
-  }
+  ik_ways_hold(doc, kept, type);
   ik_target_key_channels(*rig, target, [&](auto &ch) {
     if (auto *k = ch.key_at(frame)) {
       k->type = type;
@@ -5922,13 +6050,117 @@ int motion_path_key_type_set(Document &doc, const MotionPathTarget &target_in, i
   return count;
 }
 
+/* How many channels of bone `i`'s IK End's chain are keyed on `frame`. */
+static int ik_chain_keyed(const Layer &rig, size_t i, int frame)
+{
+  int n = 0;
+  for (const size_t j : armature_ik_chain(rig, i, BoneConstraintType::IKEnd)) {
+    const Bone &b = rig.bones[j];
+    n += (b.angle_keys.key_at(frame) ? 1 : 0) + (b.position_keys.key_at(frame) ? 1 : 0) + (b.scale_keys.key_at(frame) ? 1 : 0);
+  }
+  return n;
+}
+
+IKKeysBefore ik_keys_before_delete(const Document &doc, const std::vector<Layer *> &layers)
+{
+  IKKeysBefore out;
+  for (const Layer *layer : layers) {
+    for (size_t i = 0; i < layer->bones.size(); i++) {
+      if (!bone_ik_end(layer->bones[i])) {
+        continue;
+      }
+      if (std::vector<int> poses = armature_ik_frames(*layer, i); !poses.empty()) {
+        std::map<int, int> on;
+        for (const int f : poses) {
+          on[f] = ik_chain_keyed(*layer, i, f);
+        }
+        out.ends.push_back({layer->id, i, std::move(poses), std::move(on)});
+      }
+    }
+  }
+  if (!out.ends.empty()) {
+    out.doc = std::make_unique<Document>(doc);
+    g_doc_copies++;
+  }
+  return out;
+}
+
+void ik_keys_deleted(Document &doc, const IKKeysBefore &before)
+{
+  for (const IKKeysBefore::End &end : before.ends) {
+    const Layer *rig = layer_find(doc, end.layer);
+    if (!rig) {
+      continue;
+    }
+    const std::vector<int> poses = armature_ik_frames(*rig, end.bone);
+    /* (Last first: past the path's last key they go one after another.) */
+    for (auto it = end.poses.rbegin(); it != end.poses.rend(); ++it) {
+      const int f = *it;
+      const bool gone = !std::binary_search(poses.begin(), poses.end(), f);
+      if (f == 0 || (!gone && ik_chain_keyed(*rig, end.bone, f) >= end.keyed.at(f))) {
+        continue;
+      }
+      /* Only the keys the bones it holds level have between the poses left either side of it need putting right. */
+      const auto next = std::upper_bound(poses.begin(), poses.end(), f);
+      const auto left = std::lower_bound(poses.begin(), poses.end(), f);
+      const int from = left != poses.begin() ? *(left - 1) : 0;
+      const int to = next != poses.end() ? *next : std::numeric_limits<int>::max();
+      bool any = false;
+      for (const auto &[layer, j] : armature_ik_kept_bones(doc, *rig, end.bone)) {
+        for (const Key<float> &k : layer_find(doc, layer)->bones[j].angle_keys.keys) {
+          any = any || (k.frame > from && k.frame < to);
+        }
+      }
+      if (!any) {
+        continue;
+      }
+      IKWays ways = ik_ways(*before.doc, end.layer, end.bone, f);
+      ways.poses = poses;
+      const IKWays there = gone && next == poses.end() ? ik_ways(*before.doc, end.layer, end.bone, from) : IKWays();
+      for (size_t n = 0; n < ways.bones.size(); n++) {
+        IKWays::Bone &b = ways.bones[n];
+        Channel<float> &keys = layer_find(doc, b.layer)->bones[b.bone].angle_keys;
+        /* Past the path's last key, a last key that points as that one does is only the drag's: it goes with the chain's, or
+         * the bone would ease on past where the chain stops. */
+        if (n < there.bones.size() && keys.animated() && keys.keys.back().frame == f && keys.key_at(from) &&
+            std::fabs(std::remainder(b.ways.front().second - there.bones[n].ways.front().second, 2.0f * PI)) < 1e-3f)
+        {
+          keys.remove_key(f);
+        }
+        /* (On their own keys only, so none gets a key there it hadn't.) */
+        std::erase_if(b.ways, [&](const auto &way) { return !keys.key_at(way.first); });
+      }
+      ik_ways_hold(doc, ways);
+    }
+  }
+}
+
+int motion_path_key_delete(Document &doc, const MotionPathTarget &target, int frame)
+{
+  Layer *rig = target.ik && frame != 0 ? layer_find(doc, target.layer) : nullptr;
+  const IKKeysBefore before = rig ? ik_keys_before_delete(doc, {rig}) : IKKeysBefore();
+  const int count = path_key_delete(doc, target, frame);
+  if (count > 0) {
+    ik_keys_deleted(doc, before);
+  }
+  return count;
+}
+
 int motion_path_keys_delete(Document &doc, const std::vector<MotionPathTarget> &targets)
 {
   int deleted = 0;
+  std::vector<Layer *> rigs;
+  for (const MotionPathTarget &t : targets) {
+    if (Layer *rig = t.ik ? layer_find(doc, t.layer) : nullptr; rig && std::find(rigs.begin(), rigs.end(), rig) == rigs.end()) {
+      rigs.push_back(rig);
+    }
+  }
+  const IKKeysBefore before = ik_keys_before_delete(doc, rigs);
   for (const auto &[t, frame] : motion_path_selected_keys(doc, targets)) {
     /* The diamond goes: every key of the target's own on its frame. */
     with_own_key_channels(doc, t, [&, f = frame](auto &ch) { deleted += path_key_remove(ch, f) ? 1 : 0; });
   }
+  ik_keys_deleted(doc, before);
   animation_evaluate(doc, doc.frame_current);
   return deleted;
 }
@@ -6324,12 +6556,26 @@ bool motion_path_key_to_control_allowed(const Document &doc, const MotionPathTar
   return true;
 }
 
+/* An IK End's path as worked out in `path`, its chain keyed on the frames of its keys. */
+static void ik_path_keys_put(Document &doc, const MotionPathTarget &target, const Channel<float2> &path)
+{
+  if (Channel<float2> *ch = handle_channel(doc, target)) {
+    ch->keys = path.keys;
+    armature_ik_paths_sync(*layer_find(doc, target.layer));
+  }
+}
+
 bool motion_path_key_to_control(Document &doc, const MotionPathTarget &target, int frame)
 {
   if (!motion_path_key_to_control_allowed(doc, target, frame, nullptr)) {
     return false;
   }
-  Channel<float2> &ch = *handle_channel(doc, target);
+  /* (An IK End's on a copy: its chain's own keys go first, which its path's follow.) */
+  Channel<float2> path;
+  if (target.ik) {
+    path = *handle_channel(doc, target);
+  }
+  Channel<float2> &ch = target.ik ? path : *handle_channel(doc, target);
   const size_t i = size_t(ch.key_at(frame) - ch.keys.data());
   const int from = ch.keys[i - 1].frame;
   const std::vector<float2> was = channel_values(ch, from, ch.keys[i + 1].frame);
@@ -6353,6 +6599,13 @@ bool motion_path_key_to_control(Document &doc, const MotionPathTarget &target, i
     ch.keys[i - 1].interval = 1;
   }
   stretch_timing_keep(ch, i, was, from, along, 0.0f);
+  if (target.ik) {
+    const Layer &rig = *layer_find(doc, target.layer);
+    const IKWays kept = ik_ways(doc, rig.id, size_t(ik_target_index(rig, target)), frame);
+    path_key_delete(doc, target, frame);
+    ik_path_keys_put(doc, target, path);
+    ik_ways_hold(doc, kept, KeyType::Key);
+  }
   channel_keys_changed();
   animation_evaluate(doc, doc.frame_current);
   return true;
@@ -6361,6 +6614,11 @@ bool motion_path_key_to_control(Document &doc, const MotionPathTarget &target, i
 bool motion_path_control_to_key(Document &doc, const MotionPathTarget &target, int end, int index, int *r_frame)
 {
   Channel<float2> *ch = handle_channel(doc, target);
+  Channel<float2> path;
+  if (ch && target.ik) {
+    path = *ch;
+    ch = &path;
+  }
   Key<float2> *b = ch ? ch->key_at(end) : nullptr;
   if (!b || b == ch->keys.data() || index < 0 || index >= int(b->path_controls.size())) {
     return false;
@@ -6408,6 +6666,16 @@ bool motion_path_control_to_key(Document &doc, const MotionPathTarget &target, i
   }
   stretch_timing_keep(*ch, k, was, from, along, 0.0f);
   stretch_timing_keep(*ch, k + 1, was, from, along, upto);
+  if (target.ik) {
+    /* Its chain bent there on that frame, which keys its path. */
+    const Layer &rig = *layer_find(doc, target.layer);
+    const float2 at = (layer_world_transform(doc, rig.id) *
+                       armature_ik_path_space(rig, size_t(ik_target_index(rig, target)), from)).apply(v);
+    if (!ik_path_key_add(doc, target, frame, KeyType::Key, nullptr, &at)) {
+      return false;
+    }
+    ik_path_keys_put(doc, target, path);
+  }
   channel_keys_changed();
   if (r_frame) {
     *r_frame = frame;

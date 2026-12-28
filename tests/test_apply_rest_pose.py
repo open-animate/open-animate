@@ -150,4 +150,44 @@ assert ops.armature.apply_pose_as_rest() == {'CANCELLED'}
 # Ctrl A opens the Apply menu over the viewport.
 assert oanim.wm.event_simulate("A", ctrl=True, area="Viewport"), "Ctrl A: the Apply menu"
 
+# --- With no limit in the way: the dial still plays its action by the same turn, and a bone an action keys keeps its poses there though
+# --- its parent has no keys in it (it is held at its old rest).
+ops.wm.read_homefile(confirmed="1")
+doc.frame_current = 0
+doc.auto_key = True
+assert ops.layer.new_bone() == {'FINISHED'}
+rig = layers.active
+for name, head, tail, parent in (("a", (0, 0), (1, 0), ""), ("b", (1, 0), (2, 0), "a"), ("dial", (0, 2), (1, 2), "a")):
+    ops.armature.bone_add(name=name, head_x=str(head[0]), head_y=str(head[1]), tail_x=str(tail[0]), tail_y=str(tail[1]),
+                          parent=parent)
+rig.select_bone("dial")
+assert ops.anim.action_new(name="dial", action_bone="1") == {'FINISHED'}
+pose(10, dial=dict(angle=1.0), b=dict(angle=0.4))
+doc.frame_current = 0
+assert ops.anim.action_set(name="") == {'FINISHED'}
+pose(10, a=dict(angle=0.5, position=(0.2, 0.3)), b=dict(angle=0.3), dial=dict(angle=0.3))
+pose(20, a=dict(angle=-0.3), b=dict(angle=0.8), dial=dict(angle=1.0))
+assert ops.anim.action_new(name="wave") == {'FINISHED'}
+pose(10, b=dict(angle=-0.6))
+pose(20, b=dict(angle=0.2))
+doc.frame_current = 0
+
+
+def places(action, frame):
+    if doc.action != action:
+        assert ops.anim.action_set(name=action) == {'FINISHED'}
+    doc.frame_current = frame
+    return {b["name"]: (b["head"], b["tail"]) for b in rig.bones}
+
+
+looks = [("", 10), ("", 20), ("wave", 10), ("wave", 20)]
+before = {f: places(*f) for f in looks}
+places("", 10)
+layers.active = rig
+assert ops.armature.apply_pose_as_rest() == {'FINISHED'}
+for f in looks:
+    now = places(*f)
+    off = max(math.dist(p, q) for n in now for p, q in zip(now[n], before[f][n]))
+    assert off < 1e-4, ("kept with no limit", f, off)
+
 print("apply rest pose: ok")

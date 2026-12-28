@@ -218,6 +218,10 @@ class SceneWalker {
     d.points = drawing.points;
     d.curves = drawing.curves;
     d.shapes = drawing.shapes;
+    for (Shape &shape : d.shapes) {
+      shape.fill_color_keys.clear();
+      shape.line_color_keys.clear();
+    }
     for (MeshPoint &p : d.points) {
       p.selected = false;
       p.pos_keys = Channel<float2>::traced_place();

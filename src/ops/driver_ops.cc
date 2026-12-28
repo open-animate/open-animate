@@ -371,7 +371,7 @@ void driver_operators_register()
                         }
                         doc.active_layer = layer->id;
                         if (other.path.rfind("bones[\"", 0) == 0) {
-                          const size_t end = other.path.find("\"].");
+                          const size_t end = bone_path_name_end(other.path, "\"].");
                           if (const Bone *b = end != std::string::npos ? bone_find_by_name(*layer, other.path.substr(7, end - 7)) : nullptr) {
                             armature_deselect_all(*layer);
                             bone_select(*const_cast<Bone *>(b), true);

@@ -700,6 +700,13 @@ void ui_popover_place(float x, float y, float pivot_x, bool below, ImGuiCond con
   ImGui::SetNextWindowBgAlpha(1.0f);
 }
 
+void ui_window_first_place(ImVec2 size)
+{
+  const ImGuiViewport *main = ImGui::GetMainViewport();
+  ImGui::SetNextWindowSize(ImMin(size, main->WorkSize), ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowPos(main->GetWorkCenter(), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+}
+
 void ui_popover_escape()
 {
   const ImGuiContext &g = *GImGui;
@@ -1366,6 +1373,21 @@ void ui_pinned_row()
   ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(left, lo.y - 1.0f), ImVec2(right, hi.y + 1.0f), tint);
 }
 
+bool ui_begin_keyed_combo(const char *id, const char *preview, int flags)
+{
+  ImDrawList *dl = ImGui::GetWindowDrawList();
+  const ImU32 words = ImGui::GetColorU32(ImGuiCol_Text), on = ui_contrast_text(ImGui::GetColorU32(ImGuiCol_FrameBg), words);
+  const ImVec2 at = ImGui::GetCursorScreenPos() + ImGui::GetStyle().FramePadding;
+  const float ends = ImGui::GetCursorScreenPos().x + ImGui::CalcItemWidth() - ImGui::GetFrameHeight();
+  const bool open = ImGui::BeginCombo(id, on == words ? preview : "", ImGuiComboFlags(flags));
+  if (on != words) {
+    dl->PushClipRect(at, ImVec2(ends, at.y + ImGui::GetFrameHeight()), true);
+    dl->AddText(at, on, preview);
+    dl->PopClipRect();
+  }
+  return open;
+}
+
 int ui_key_tint_push(int state)
 {
   /* Only the timeline's own keys: what action bones, knobs and fixes add shows in Affected By (the field's
@@ -1677,11 +1699,32 @@ bool ui_search_field(const char *id, std::string *text, float width)
   return changed;
 }
 
+/* The text of a button drawn with the style's colours as they are now: one switched on (ImGuiCol_Button is the pressed one's)
+ * takes the colour made for words on that fill. */
+static ImU32 button_text_color()
+{
+  const ImGuiStyle &st = ImGui::GetStyle();
+  const ImU32 text = ImGui::GetColorU32(ImGuiCol_Text);
+  const bool on = ImGui::ColorConvertFloat4ToU32(st.Colors[ImGuiCol_Button]) ==
+                  ImGui::ColorConvertFloat4ToU32(st.Colors[ImGuiCol_ButtonActive]);
+  if (!on || GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) {
+    return text;
+  }
+  return ui_col(UiColor::AccentButtonsOn);
+}
+
 bool ui_button(const char *label, float width, float height)
 {
   const int corners = ui_join_take();
+  const ImU32 text = button_text_color();
   if (corners == ImDrawFlags_RoundCornersAll) {
-    return ImGui::Button(label, ImVec2(width, height));
+    if (text == ImGui::GetColorU32(ImGuiCol_Text)) {
+      return ImGui::Button(label, ImVec2(width, height));
+    }
+    ImGui::PushStyleColor(ImGuiCol_Text, text);
+    const bool clicked = ImGui::Button(label, ImVec2(width, height));
+    ImGui::PopStyleColor();
+    return clicked;
   }
   /* ImGui rounds every corner of a button: its background drawn here first, with the outer corners only
    * (hover and press as of the last frame, as ImGui's own are), and the button over it with none. */
@@ -1703,8 +1746,12 @@ bool ui_button(const char *label, float width, float height)
   ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(0, 0, 0, 0));
   ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(0, 0, 0, 0));
   ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(0, 0, 0, 0));
+  const bool other_text = text != ImGui::GetColorU32(ImGuiCol_Text);
+  if (other_text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, text);
+  }
   const bool clicked = ImGui::Button(label, size);
-  ImGui::PopStyleColor(3);
+  ImGui::PopStyleColor(other_text ? 4 : 3);
   return clicked;
 }
 
@@ -1722,10 +1769,10 @@ bool ui_icon_button(const char *id, const char *icon, float width, float height,
   if (width == 0.0f) {
     width = text ? st.FramePadding.x * 2.0f + icon_size + gap + text_w : ImGui::GetFrameHeight();
   }
+  const ImU32 col = button_text_color();
   const bool clicked = ui_button((std::string("##") + id).c_str(), width, height);
   const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
   ImDrawList *dl = ImGui::GetWindowDrawList();
-  const ImU32 col = ImGui::GetColorU32(ImGuiCol_Text);
   const float mid_y = (lo.y + hi.y) * 0.5f;
   if (!text) {
     ui_icon_centered(dl, icon, ImVec2((lo.x + hi.x) * 0.5f, mid_y), icon_size, col);
@@ -1932,7 +1979,7 @@ static void prop_field(Context &C, const rna::PointerRNA &ptr, const rna::Proper
     case rna::PropType::Enum: {
       int &index = std::get<int>(value);
       const char *preview = (index >= 0 && index < int(prop->items.size())) ? prop->items[index].name.c_str() : "";
-      if (ImGui::BeginCombo("##value", preview)) {
+      if (ui_begin_keyed_combo("##value", preview)) {
         for (int i = 0; i < int(prop->items.size()); i++) {
           if (ImGui::Selectable(prop->items[i].name.c_str(), i == index)) {
             index = i;
@@ -2586,6 +2633,8 @@ struct Eyedropper {
 Eyedropper g_eyedropper;
 /* The last ui_color_edit's change came from the eyedropper. */
 bool g_color_edit_eyedropped = false;
+/* Whether an edit began there, and whether its change gave back the colour that began with. */
+bool g_color_edit_began = false, g_color_edit_given_back = false, g_color_edit_alpha_only = false;
 
 void eyedropper_start(ImGuiID owner)
 {
@@ -2623,6 +2672,45 @@ void eyedropper_icon(ImDrawList *dl, ImVec2 c, float s, ImU32 col)
 }
 
 }  // namespace
+
+/* Popups said to be menus (by window). */
+static std::set<ImGuiID> g_plain_menus;
+
+void ui_popup_is_menu()
+{
+  g_plain_menus.insert(ImGui::GetCurrentWindow()->ID);
+}
+
+bool ui_menu_open()
+{
+  if (!GImGui) {
+    return false;
+  }
+  for (const ImGuiPopupData &popup : GImGui->OpenPopupStack) {
+    const ImGuiWindow *w = popup.Window;
+    /* (A popup with rows of a menu has widths for their columns.) */
+    if (w && w->WasActive && (w->DC.MenuColumns.TotalWidth > 0 || std::strncmp(w->Name, "##Combo_", 8) == 0 ||
+                              g_plain_menus.contains(w->ID)))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* The frame a field of the panel was last typed in. */
+static int g_action_panel_typed = -1;
+static std::vector<ImVec4> g_action_panel_fields;
+
+std::vector<ImVec4> ui_action_panel_fields()
+{
+  return g_action_panel_fields;
+}
+
+bool ui_action_panel_typing()
+{
+  return GImGui && GImGui->ActiveId != 0 && GImGui->IO.WantTextInput && g_action_panel_typed >= ImGui::GetFrameCount() - 1;
+}
 
 /* The ViewportActionPanel, Adjust Last Operation: the last operator run in an editor `area`,
  * while it can be adjusted, floats in the bottom-left corner, folded to its name at first; open,
@@ -2735,7 +2823,9 @@ void ui_action_panel_draw(Context &C, const char *area, const char *fold_key, Im
   float y = min.y + header_h + pad - 2.0f;
   OpArgs args = last->args;
   bool changed = false;
+  g_action_panel_fields.clear();
   for (const OpProperty *shown_prop : shown_props) {
+    g_action_panel_fields.push_back(ImVec4(value_x, y, value_x + value_w, y + unit));
     const OpProperty &prop = *shown_prop;
     ImGui::PushID(prop.name.c_str());
     const bool enabled = (!prop.enabled || prop.enabled(C)) && (!prop.active || prop.active(args));
@@ -2871,6 +2961,9 @@ void ui_action_panel_draw(Context &C, const char *area, const char *fold_key, Im
         changed = true;
       }
     }
+    if (ImGui::IsItemActive() && ImGui::GetIO().WantTextInput) {
+      g_action_panel_typed = ImGui::GetFrameCount();
+    }
     ImGui::EndDisabled();
     if (!prop.description.empty() &&
         ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled))
@@ -2899,7 +2992,7 @@ bool ui_color_edit(const char *id, float rgba[4], bool hex, bool *r_finished, fl
   ImGui::PushID(id);
   const ImGuiID owner = ImGui::GetID("##eyedropper");
   bool changed = false, finished = false;
-  g_color_edit_eyedropped = false;
+  g_color_edit_eyedropped = g_color_edit_began = g_color_edit_given_back = g_color_edit_alpha_only = false;
   /* A colour the eyedropper picked for this widget: a pixel's RGB, keeping the alpha; a shape's colour
    * (Alt) as it is stored, alpha too. */
   if (g_eyedropper.has_result && g_eyedropper.owner == owner) {
@@ -2929,6 +3022,7 @@ bool ui_color_edit(const char *id, float rgba[4], bool hex, bool *r_finished, fl
     const ImVec2 size(swatch_width > 0.0f ? swatch_width : h * 1.6f, h);
     if (ImGui::InvisibleButton("##swatch", size)) {
       color_picker_open("##picker", rgba, alpha);
+      g_color_edit_began = true;
     }
     color_picker_place_add(std::string("swatch:") + id, at, at + size);
     const int corners = hex ? ui_corners_and(join, ImDrawFlags_RoundCornersLeft) : join;
@@ -2952,13 +3046,37 @@ bool ui_color_edit(const char *id, float rgba[4], bool hex, bool *r_finished, fl
     ImGui::SameLine(0.0f, ui_space(UI_JOIN_GAP));
     ImGui::SetNextItemWidth(right_space > 0.0f ? -right_space : -FLT_MIN);
     ui_join_next(ui_corners_and(join, ImDrawFlags_RoundCornersRight));
-    changed |= ui_field_dark("##hex", [&] {
+    /* The colour as the typing began: a code holds it only to a 255th, so Esc puts back what it was. */
+    static struct {
+      ImGuiID id = 0;
+      float rgba[4];
+      bool edited = false;
+    } typing;
+    const float before[4] = {rgba[0], rgba[1], rgba[2], rgba[3]};
+    const bool typed = ui_field_dark("##hex", [&] {
       return ImGui::ColorEdit4("##hex", rgba,
                                ImGuiColorEditFlags_DisplayHex | ImGuiColorEditFlags_NoSmallPreview |
                                    ImGuiColorEditFlags_NoPicker | ImGuiColorEditFlags_NoOptions |
                                    ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_AlphaBar);
     });
-    finished |= ImGui::IsItemDeactivatedAfterEdit();
+    changed |= typed;
+    if (ImGui::IsItemActivated()) {
+      typing.edited = false;
+      typing.id = owner;
+      g_color_edit_began = true;
+      std::copy(before, before + 4, typing.rgba);
+    }
+    typing.edited |= typed && typing.id == owner;
+    if (ImGui::IsItemDeactivated() && typing.id == owner && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+      /* (The field may have put its own code back already, which is all of some colours, or the code typed be the one it
+       * had: what else an edit sets is still to be put back.) */
+      changed |= typing.edited || !std::equal(typing.rgba, typing.rgba + 4, rgba);
+      g_color_edit_given_back = true;
+      std::copy(typing.rgba, typing.rgba + 4, rgba);
+    }
+    else {
+      finished |= ImGui::IsItemDeactivatedAfterEdit();
+    }
   }
 
   const ColorPickerResult picked = color_picker_draw("##picker", rgba, alpha);
@@ -2969,8 +3087,12 @@ bool ui_color_edit(const char *id, float rgba[4], bool hex, bool *r_finished, fl
   if (finished) {
     color_picker_recent_add(rgba, alpha);
   }
+  const bool changed_here = changed;
   changed |= picked.changed;
   finished |= picked.finished;
+  g_color_edit_given_back |= picked.given_back;
+  g_color_edit_alpha_only = picked.changed && picked.alpha_only && !changed_here;
+  g_color_edit_began |= picked.began_again;
   ImGui::PopID();
   if (r_finished) {
     *r_finished = finished;
@@ -3912,6 +4034,21 @@ bool ui_color_edit_eyedropped()
   return g_color_edit_eyedropped;
 }
 
+bool ui_color_edit_began()
+{
+  return g_color_edit_began;
+}
+
+bool ui_color_edit_given_back()
+{
+  return g_color_edit_given_back;
+}
+
+bool ui_color_edit_alpha_only()
+{
+  return g_color_edit_alpha_only;
+}
+
 bool ui_color_eyedropper_alt(ImVec2 *r_pos)
 {
   if (!g_eyedropper.active || !g_eyedropper.alt || !g_eyedropper.in_window) {
@@ -4293,6 +4430,7 @@ void area_editor_type_menu(Area &area)
                                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove);
   ImGui::PopStyleVar();
   if (menu) {
+    ui_popup_is_menu();
     ui_popover_fit();
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.0f, 0.5f));

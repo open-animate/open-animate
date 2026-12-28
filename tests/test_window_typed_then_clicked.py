@@ -176,6 +176,16 @@ def in_a_window():
         key("Return")
         assert layers()["Two"][0] == .42, layers()
 
+        # --- A number typed, then dragged, and the drag given up with a right click over another field: it is as it was typed
+        for end in ("right", "Escape", ""):
+            scene("LAYER")
+            typed((1450, 520), ".4")
+            key("Return")
+            n = steps()
+            drag((1450, 520), (30, -176), end)
+            now = layers()["Two"][0]
+            assert (now == .4 and steps() == n) if end else now != .4, (end, now, steps())
+
         # --- A bone's Length, then another layer's row or the timeline's ruler clicked: it isn't lost
         for elsewhere in (OTHER, RULER):
             scene("BONE", True)

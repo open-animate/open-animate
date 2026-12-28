@@ -64,6 +64,11 @@ try:
     # Hue kept: a red made readable on white stays red.
     red = rgb("readable(#FF8080, on #FFFFFF, 3)")
     assert ((red >> 16) & 255) > ((red >> 8) & 255) + 40 and _oanim.color_contrast(red, 0xFFFFFF) >= 3, hex(red)
+    # A strong hue that isn't white or black even at its lightest and darkest gives up some of itself, no more than needed.
+    for hue, back in ((0xE05050, 0x3366CC), (0xE8C030, 0x3366CC), (0x3050F0, 0x808080), (0x20C040, 0x7A7A7A)):
+        faded = rgb("readable(#%06X, on #%06X, 4.5)" % (hue, back))
+        assert 4.495 <= _oanim.color_contrast(faded, back), (hex(hue), hex(back), hex(faded))
+    assert rgb("readable(#E8C030, on #3366CC, 4.5)") != 0xFFFFFF
     # Out of reach (21 on a middle grey): the end that reads best.
     assert rgb("readable(#808080, on #767676, 21)") in (0x000000, 0xFFFFFF)
     print("readable: OK")

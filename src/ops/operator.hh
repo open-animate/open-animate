@@ -26,6 +26,9 @@ enum OperatorFlag : unsigned {
   /* It changes keys' timing (interpolation, key type, speeds): with Time Together on, the linked channels take the
    * new timing too (time_together_timing_follow), unless told together=0. */
   OPTYPE_TIMING = 1 << 3,
+  /* It draws with the Draw tool's brush, colours and settings: adjusted after, it is run again with those it was run with,
+   * not with what was picked since. */
+  OPTYPE_DRAWS = 1 << 4,
 };
 
 /* An option an operator shows in the ViewportActionPanel after it runs (its Adjust Last

@@ -54,6 +54,8 @@ MediaClip *media_clip_at(Layer &layer, int frame);
 /* The file a clip decodes from: its own, or, packed, the packed copy's. */
 std::string media_clip_file(const MediaClip &clip);
 MediaInfo media_clip_info(const MediaClip &clip);
+/* A video's own frames per second, or, missing, what they were when it was last there (0: not known, or no video). */
+double media_clip_own_rate(const MediaClip &clip);
 /* The file is gone (and not packed). */
 bool media_clip_missing(const MediaClip &clip);
 /* How long a clip's file runs, in document frames as the clip plays it (0: a still image, which
@@ -108,8 +110,10 @@ const std::string *media_packed_bytes(const std::string &id);
 /* The same bytes, kept alive for whoever holds them (a save on another thread). */
 std::shared_ptr<const std::string> media_packed_shared(const std::string &id);
 std::string media_packed_name(const std::string &id);
-/* A file holding the packed copy (written once, in the temp folder), for the decoders. */
+/* A file holding the packed copy (in the temp folder, written again should the system clean that), for the decoders. */
 std::string media_packed_path(const std::string &id);
+/* Those files are looked for again the next time each is asked for, not only once a second. */
+void media_packed_look_again();
 /* Every packed id the document's clips use. */
 std::vector<std::string> media_packed_used(const Document &doc);
 

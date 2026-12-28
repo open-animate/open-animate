@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "anim/draw_order.hh"
+#include "anim/reference.hh"
 
 namespace oanim {
 
@@ -11,7 +12,7 @@ std::vector<uint64_t> transform_layers(const Document &doc)
 {
   std::vector<uint64_t> ids;
   for (const Layer *l : document_layers_flat(doc)) {
-    if ((l->id == doc.active_layer || l->selected) && !l->locked) {
+    if ((l->id == doc.active_layer || l->selected) && !l->locked && !reference_place_unseen(doc, *l)) {
       ids.push_back(l->id);
     }
   }
@@ -24,6 +25,15 @@ std::vector<uint64_t> transform_layers(const Document &doc)
     }
   }
   return out;
+}
+
+const char *transform_layers_refused(const Document &doc)
+{
+  const std::vector<const Layer *> layers = document_layers_flat(doc);
+  const bool placed = std::any_of(layers.begin(), layers.end(), [&](const Layer *l) {
+    return (l->id == doc.active_layer || l->selected) && !l->locked && reference_place_unseen(doc, *l);
+  });
+  return placed ? REFERENCE_PLACE_UNSEEN : "The layer is locked: unlock it in the Layers editor";
 }
 
 LayerPlace layer_place(const Document &doc, const Layer &layer)
@@ -97,7 +107,15 @@ static void layer_place_apply(Layer &layer, const LayerPlace &place, const Trans
     return;
   }
   const Transform2D moved = parent.inverted() * delta * parent;
+  /* (What is off from where it was by rounding alone is as it was: set to that, it would be keyed.) */
+  const auto same = [](float2 now, float2 was, float size) { return length(now - was) <= 1e-6f * std::max(1.0f, size); };
   layer.position = moved.apply(place.position);
+  if (const float2 at = parent.apply(place.position);
+      same(delta.apply(at), at,
+           std::max({length(at), length(float2(parent.tx, parent.ty)), length(float2(delta.tx, delta.ty))})))
+  {
+    layer.position = place.position;
+  }
   if (delta.a == 1.0f && delta.b == 0.0f && delta.c == 0.0f && delta.d == 1.0f) {
     return;
   }
@@ -123,6 +141,13 @@ static void layer_place_apply(Layer &layer, const LayerPlace &place, const Trans
   if (!set_scale_and_shear(layer, whole)) {
     layer.set_local_transform(whole, place.scale.x < 0.0f);
     layer.position = moved.apply(place.position);
+    return;
+  }
+  if (same(layer.scale, place.scale, length(place.scale))) {
+    layer.scale = place.scale;
+  }
+  if (same(layer.shear, place.shear, 90.0f)) {
+    layer.shear = place.shear;
   }
 }
 

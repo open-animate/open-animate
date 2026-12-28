@@ -36,6 +36,10 @@ void render_animation_cancel();
 /* Renders for a little while, from the main loop (minimized too). True while there is more to do. */
 bool render_animation_step();
 void render_animation_window_draw(Context &C);
+/* Another project opened or begun: the window's question about the last one's frames goes. */
+void render_animation_question_drop();
+/* How many frames it asks about (0: it doesn't), `folder` (if any) picked first as its folder dialog's (tests). */
+int render_animation_question(Context &C, const std::string &folder);
 /* Stops and frees the renderer, on its OpenGL context. */
 void render_animation_free();
 

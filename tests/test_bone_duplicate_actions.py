@@ -2,8 +2,9 @@
 Controller's sides are copied and made the copy's sides, named after the copy where they were after the original
 ("Jaw Right" for Jaw.001 is "Jaw.001 Right", else numbered); a bone's turn actions take the copy's name; a fix following
 copied bones is copied, following the copies in place of the bones copied (the others it follows kept). The keys a copied
-bone has in them go on its copy, everything else's stay where they were, so the copies move the same drawings; the
-originals' actions are left as they were. Pasted into another file, keys go only on what that file has, and a fix
+bone has in them go on its copy, everything else's stay where they were, so the copies move the same drawings; but where
+an action moves bones copied with it (a knob with its arm), each moves only its own. The originals' actions are left as
+they were. Pasted into another file, keys go only on what that file has, and a fix
 following a bone it hasn't is left out.
 
 Run with:  OpenAnimate --background --python tests/test_bone_duplicate_actions.py
@@ -265,5 +266,49 @@ assert sides("Jaw")[0] == "Jaw Right", sides("Jaw")
 assert "Jaw Right" in action_names() and "look_up" in action_names(), action_names()
 assert keys_in("Jaw Right", face_id, "points[0].pos") == [], "that face has other points"
 assert [f[1] for f in fixes()] == [["Jaw"]], ("the fix following Other is left out", fixes())
+
+# --- A knob copied with the arm its sides turn: each knob turns its own arm, and that only once, with Keyframes or without -----------
+def turned(name):
+    b = bones()[name]
+    return b["angle"] - b["setup_angle"]
+
+
+for how in ("duplicate", "paste"):
+    for keyframes in ("0", "1"):
+        assert ops.wm.read_homefile() == {'FINISHED'}
+        doc().auto_key = True
+        assert ops.layer.new_bone() == {'FINISHED'}
+        rig_id = oanim.data.layers.active.id
+        for name, x in (("Knob", -3.0), ("Arm", 3.0), ("Tail", 6.0)):
+            assert ops.armature.bone_add(name=name, head_x=str(x), head_y="0", tail_x=str(x + 0.5), tail_y="0") == {'FINISHED'}
+        assert ops.anim.action_new(name="Reach") == {'FINISHED'}
+        doc().frame_current = 24
+        layer(rig_id).bone_set("Arm", angle=0.6)
+        layer(rig_id).bone_set("Tail", angle=0.4)
+        settle()
+        mainline()
+        layer(rig_id).select_bone("Knob")
+        assert ops.armature.bone_convert(type="CONTROLLER_2D") == {'FINISHED'}
+        assert ops.armature.controller_side(side="RIGHT", action="Reach") == {'FINISHED'}
+        pick("Knob", "Arm")
+        if how == "duplicate":
+            assert ops.armature.duplicate_move(keyframes=keyframes, actions="1", move_x="0", move_y="2") == {'FINISHED'}
+        else:
+            assert ops.armature.copy() == {'FINISHED'}
+            assert ops.armature.paste(keyframes=keyframes, actions="1") == {'FINISHED'}
+        what = how, keyframes
+        assert sides("Knob.001")[0] == "Reach.001", (what, sides("Knob.001"))
+        assert keys_in("Reach.001", rig_id, bone_path("Arm", "angle")) == [], (what, "the first arm is the first knob's")
+        assert keys_in("Reach.001", rig_id, bone_path("Tail", "angle")) == [], (what, "nor what wasn't copied")
+        assert keys_in("Reach", rig_id, bone_path("Arm.001", "angle")) == [], (what, "the copy is the second knob's")
+        doc().frame_current = 12
+        layer(rig_id).bone_set("Knob", knob=(24.0, 0.0))
+        settle()
+        assert abs(turned("Arm") - 0.6) < 1e-3 and abs(turned("Arm.001")) < 1e-3, (what, turned("Arm"), turned("Arm.001"))
+        assert abs(turned("Tail") - 0.4) < 1e-3, (what, turned("Tail"))
+        layer(rig_id).bone_set("Knob.001", knob=(24.0, 0.0))
+        settle()
+        assert abs(turned("Arm") - 0.6) < 1e-3 and abs(turned("Arm.001") - 0.6) < 1e-3, (what, turned("Arm"), turned("Arm.001"))
+        assert abs(turned("Tail") - 0.4) < 1e-3, (what, "moved once", turned("Tail"))
 
 print("test_bone_duplicate_actions: OK")

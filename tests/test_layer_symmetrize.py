@@ -7,6 +7,8 @@ for neither are symmetrized in place.
 Run with:  OpenAnimate --background --python tests/test_layer_symmetrize.py
 """
 
+import os
+
 import _oanim
 import oanim
 
@@ -184,6 +186,44 @@ assert close((copy.location_x, copy.rotation), (-0.4, -20.0)), (copy.location_x,
 for (x, y), pixel in kept.items():
     assert at(copy, -1 - x, y) == pixel, (x, y, pixel, at(copy, -1 - x, y))
     assert at(hand, x, y) == pixel, "the original stays"
+
+
+# A media layer's picture is turned over too, on every frame, moved, turned, tilted and sized as its mirror image: each corner of it lies
+# across from where it is. Symmetrized back from there it is as it was, and with no keys the setup is mirrored.
+still = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "media", "still.png")
+corner = [(-1, -1), (1, -1), (1, 1), (-1, 1)]
+for nested in (False, True):
+    for animation in ("MIRROR", "NONE"):
+        oanim.ops.wm.read_homefile(confirmed="1")
+        doc.frame_current = 0
+        assert oanim.ops.media.add(filepath=still) == {'FINISHED'}
+        photo = layers.active
+        photo.name = "Photo_L"
+        photo.scale_x, photo.scale_y, photo.location_x, photo.rotation, photo.shear_x = 0.3, 0.4, -0.9, 25.0, 10.0
+        if nested:
+            assert oanim.ops.layer.group() == {'FINISHED'}
+            layers.active.name = "Frame_L"
+        doc.auto_key = True
+        doc.frame_current = 10
+        photo = find("Photo_L")
+        photo.scale_x, photo.location_x, photo.rotation = 0.6, -0.5, -15.0
+        photo.selected = True
+        assert oanim.ops.anim.keyframe_insert() == {'FINISHED'}
+        doc.frame_current = 0
+        layers.active = find("Frame_L" if nested else "Photo_L")
+        assert oanim.ops.layer.symmetrize(animation=animation) == {'FINISHED'}
+        copy, frames = find("Photo_R"), (0, 5, 10) if animation == "MIRROR" else (0,)
+        for frame in frames:
+            doc.frame_current = frame
+            for c in corner:
+                x, y = find("Photo_L").to_document(c)
+                assert close(copy.to_document(c), (-x, y)), (nested, animation, frame, c)
+        doc.frame_current = 0
+        assert copy.scale_x < 0 < find("Photo_L").scale_x
+        was = [find("Photo_L").to_document(c) for c in corner]
+        layers.active = find("Frame_R" if nested else "Photo_R")
+        assert oanim.ops.layer.symmetrize(animation=animation) == {'FINISHED'}
+        assert find("Photo_L").scale_x > 0 and all(close(find("Photo_L").to_document(c), w) for c, w in zip(corner, was))
 
 
 # A text's letters stay the right way round; they lie where their mirror image would, on every frame, boxed or not.

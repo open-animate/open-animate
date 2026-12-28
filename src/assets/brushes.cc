@@ -27,6 +27,7 @@
 
 #include "assets/asset_library.hh"
 #include "assets/brush_presets.hh"
+#include "core/app_files.hh"
 #include "core/log.hh"
 #include "core/parallel.hh"
 #include "io/oanim_file.hh"
@@ -154,11 +155,11 @@ void brushes_scan(const std::string &folder, std::vector<Brush> &r_brushes)
   for (const fs::path &p : entries) {
     Brush brush;
     if (fs::is_regular_file(p, ec) && is_png(p)) {
-      brush.name = path_to_utf8(p.stem());
+      brush.name = text_readable(path_to_utf8(p.stem()));
       brush.files.push_back(path_to_utf8(p));
     }
     else if (fs::is_directory(p, ec)) {
-      brush.name = path_to_utf8(p.filename());
+      brush.name = text_readable(path_to_utf8(p.filename()));
       brush.files = folder_pngs(p);
     }
     if (brush.files.empty()) {
@@ -828,7 +829,7 @@ void grains_reload()
         continue;
       }
       Grain g;
-      g.name = path_to_utf8(e.path().stem());
+      g.name = text_readable(path_to_utf8(e.path().stem()));
       g.file = path_to_utf8(e.path());
       if (std::none_of(found.begin(), found.end(), [&](const Grain &f) { return f.name == g.name; })) {
         found.push_back(std::move(g));

@@ -31,6 +31,7 @@
 #include "anim/drivers.hh"
 #include "anim/dynamics.hh"
 #include "anim/keep_poses.hh"
+#include "anim/motion_path.hh"
 #include "anim/layer_pick.hh"
 #include "anim/merge.hh"
 #include "core/id_text.hh"
@@ -40,6 +41,7 @@
 #include "io/oanim_file.hh"
 #include "ops/edit_ops.hh"
 #include "ops/operator.hh"
+#include "ops/pose_library.hh"
 #include "wm/context.hh"
 
 #include <nlohmann/json.hpp>
@@ -60,15 +62,27 @@ static void family_deselect_hidden(Document &doc, Layer &armature)
   }
 }
 
-/* How a Parent Bone moving a layer's points (Deform: Points) moves them now: the same for each point
- * (each is weighted all to it), identity when it doesn't. */
+/* Whether `skins` move points unlike each other. */
+static bool skins_uneven(const std::vector<Transform2D> &skins)
+{
+  return !skins.empty() && std::any_of(skins.begin(), skins.end(), [&a = skins.front()](const Transform2D &b) {
+    return std::fabs(a.a - b.a) > 1e-5f || std::fabs(a.b - b.b) > 1e-5f || std::fabs(a.c - b.c) > 1e-5f ||
+           std::fabs(a.d - b.d) > 1e-5f || std::fabs(a.tx - b.tx) > 1e-5f || std::fabs(a.ty - b.ty) > 1e-5f;
+  });
+}
+
+/* How bones moving a layer's points move them now, the same for each: a Parent Bone with Deform: Points (each is weighted all to
+ * it), or weights where every bone they name moves alike. Identity where they don't, or move them unlike each other. */
 static Transform2D points_bone_move(const Document &doc, const Layer &layer)
 {
-  if (!layer.points_follow_bone()) {
+  if (!layer.points_follow_bone() && !layer_weighted(layer)) {
     return Transform2D();
   }
   const std::vector<Transform2D> skins = layer_point_skins(doc, layer);
-  return skins.empty() ? Transform2D() : skins.front();
+  if (skins.empty() || (!layer.points_follow_bone() && skins_uneven(skins))) {
+    return Transform2D();
+  }
+  return skins.front();
 }
 
 Layer *active_armature(Context &C)
@@ -187,6 +201,40 @@ template<typename F> static void constraint_pin_map(BoneConstraint &c, F &&map)
       one(k.value);
     }
   }
+}
+
+/* What bone `from` hangs from in a bone layer around its own, for `to` too. */
+static void bone_outer_copy(Bone &to, const Bone &from)
+{
+  to.outer_layer = from.outer_layer;
+  to.outer_bone = from.outer_bone;
+  to.outer_setup = from.outer_setup;
+  to.outer_pose = from.outer_pose;
+  to.outer_carry = from.outer_carry;
+  to.outer_flip = from.outer_flip;
+  to.outer_stretch = from.outer_stretch;
+  to.outer_length = from.outer_length;
+  to.outer_still = from.outer_still;
+}
+
+/* `copy`, the other side of a bone of `armature` hung from a bone in a bone layer around it, hangs from that one's other
+ * side there (or the same one, without a side). */
+static void bone_outer_mirror(const Document &doc, const Layer &armature, Bone &copy)
+{
+  if (copy.outer_bone == 0) {
+    return;
+  }
+  const Layer *outer = layer_find(doc, copy.outer_layer);
+  const uint64_t other = outer ? bone_mirror_id(*outer, copy.outer_bone) : 0;
+  const std::vector<BonePose> poses = outer ? armature_pose(*outer) : std::vector<BonePose>();
+  const BonePose *up = bone_pose_find(poses, other);
+  Bone at;
+  if (up) {
+    at.outer_layer = outer->id;
+    at.outer_bone = other;
+    at.outer_setup = at.outer_pose = at.outer_carry = layer_setup_relative_transform(doc, armature.id, outer->id) * up->setup;
+  }
+  bone_outer_copy(copy, at);
 }
 
 static void bone_symmetrize_settings(Document &doc, Layer &armature, const Bone &src, Bone &dst)
@@ -696,8 +744,12 @@ static void register_ik_operators()
     how.stretch = !flip_only && op_arg_bool(C, "stretch");
     how.flip = flip_only || op_arg_bool(C, "flip");
     how.soft = !flip_only;
+    HungChildrenKeep hung(*C.document, {armature.id});
+    hung.held_already(armature.id);
     armature_ik_reach(armature, i, type, goal, how);
+    const IKUnkeyedScope unkeyed(!C.document->auto_key || C.document->auto_key_mode == AutoKeyMode::Replace);
     armature_ik_hold(armature, was, i, type);
+    hung.put_back(*C.document, false, how.stretch, C.document->auto_key);
     return armature.bones == was ? OpStatus::Cancelled : OpStatus::Finished;
   };
   rig_operator("armature.ik_drag", "Move IK Point",
@@ -1099,13 +1151,8 @@ static bool bent_unevenly(const DrawingsShownAll &shown, uint64_t layer)
   for (const DrawingsShownAll::Action &a : shown.actions) {
     for (const std::vector<DrawingsShown::Layer> &per : a.shown.shown) {
       for (const DrawingsShown::Layer &l : per) {
-        for (size_t i = 1; l.id == layer && i < l.skins.size(); i++) {
-          const Transform2D &a0 = l.skins[0], &b = l.skins[i];
-          if (std::fabs(a0.a - b.a) > 1e-5f || std::fabs(a0.b - b.b) > 1e-5f || std::fabs(a0.c - b.c) > 1e-5f ||
-              std::fabs(a0.d - b.d) > 1e-5f || std::fabs(a0.tx - b.tx) > 1e-5f || std::fabs(a0.ty - b.ty) > 1e-5f)
-          {
-            return true;
-          }
+        if (l.id == layer && skins_uneven(l.skins)) {
+          return true;
         }
       }
     }
@@ -1345,9 +1392,7 @@ static std::vector<int> parent_change_frames(Document &doc, const Layer &layer, 
     }
   }
   for (const Bone &b : armature.bones) {
-    add(b.position_keys);
-    add(b.angle_keys);
-    add(b.scale_keys);
+    bone_posed_frames(doc, armature, b.id, frames);
   }
   if (!frames.empty()) {
     /* It moves, so the poses of what it holds are frames to show where they did too, those only its own points are keyed on. */
@@ -1455,8 +1500,7 @@ static void bone_clipboard_register()
         document_set_action(mainline, 0, "");
       }
       animation_strip_action_bones(mainline);
-      const Layer &armature = *layer_find(mainline, rig);
-      const std::vector<BonePose> poses = armature_pose(armature);
+      Layer &armature = *layer_find(mainline, rig);
       json names = json::object(), parents = json::object();
       std::set<uint64_t> picked;
       for (const Bone &b : armature.bones) {
@@ -1464,6 +1508,23 @@ static void bone_clipboard_register()
         if (b.selected) {
           picked.insert(b.id);
         }
+      }
+      /* Those whose parent is left behind (or is in a bone layer around this one): roots where they rest, with what hangs from
+       * them, and the name of a parent here to hang from again if there is one. */
+      for (Bone &b : armature.bones) {
+        if (!b.selected || (b.outer_bone == 0 && (!b.parent || picked.count(b.parent)))) {
+          continue;
+        }
+        if (b.parent) {
+          parents[b.name] = names[std::to_string(b.parent)];
+        }
+        const BonesRestKeep kept(armature, b.id);
+        b.parent = 0;
+        b.connected = false;
+        b.outer_layer = b.outer_bone = 0;
+        b.outer_carried = false;
+        b.outer_setup = b.outer_pose = b.outer_carry = Transform2D();
+        kept.finish(armature, true);
       }
       Document mini;
       Layer holder = armature;
@@ -1474,25 +1535,10 @@ static void bone_clipboard_register()
           continue;
         }
         Bone copy = b;
+        bone_action_timing_drop(armature, copy);
         copy.outer_layer = copy.outer_bone = 0;
         copy.outer_carried = false;
         copy.swap_layer = copy.swap_bone = 0;
-        /* Its parent left behind: a root where it rests, and the parent's name to hang from again if there is one. */
-        if (copy.parent && !picked.count(copy.parent)) {
-          parents[copy.name] = names[std::to_string(copy.parent)];
-          if (const BonePose *self = bone_pose_find(poses, b.id)) {
-            const float length = copy.length;
-            const float2 scale = copy.scale;
-            bone_place(copy, Transform2D(), self->setup_head, self->setup_tail);
-            bone_placed_flip(copy, copy.setup_scale);
-            copy.length = length;
-            copy.scale = scale;
-            copy.setup_position = copy.position;
-            copy.setup_angle = copy.angle;
-          }
-          copy.parent = 0;
-          copy.connected = false;
-        }
         holder.bones.push_back(std::move(copy));
       }
       mini.layers.push_back(std::move(holder));
@@ -1566,8 +1612,6 @@ static void bone_clipboard_register()
       const Layer &from = mini.layers.front();
       Layer &armature = *active_armature(C);
       const bool keyframes = op_arg_bool(C, "keyframes");
-      const std::vector<BonePose> from_poses = armature_pose(from);
-      const std::vector<BonePose> poses = armature_pose(armature);
       std::map<uint64_t, uint64_t> ids;
       for (const Bone &b : from.bones) {
         ids[b.id] = armature.next_bone_id++;
@@ -1607,6 +1651,7 @@ static void bone_clipboard_register()
         bone_select(b, false);
       }
       uint64_t first = 0;
+      std::map<uint64_t, uint64_t> hang;
       for (const Bone &b : from.bones) {
         Bone copy = b;
         copy.id = ids[b.id];
@@ -1615,19 +1660,8 @@ static void bone_clipboard_register()
           copy.parent = here(copy.parent);
         }
         else if (const std::string name = parents.value(b.name, std::string()); !name.empty()) {
-          const Bone *parent = bone_find_by_name(armature, name);
-          const BonePose *self = bone_pose_find(from_poses, b.id);
-          const BonePose *pp = parent ? bone_pose_find(poses, parent->id) : nullptr;
-          if (self && pp) {
-            const float length = copy.length;
-            const float2 scale = copy.scale;
-            bone_place(copy, pp->setup, self->setup_head, self->setup_tail);
-            bone_placed_flip(copy, copy.setup_scale);
-            copy.length = length;
-            copy.scale = scale;
-            copy.setup_position = copy.position;
-            copy.setup_angle = copy.angle;
-            copy.parent = parent->id;
+          if (const Bone *parent = bone_find_by_name(armature, name)) {
+            hang[copy.id] = parent->id;
           }
         }
         for (BoneConstraint &c : copy.constraints) {
@@ -1667,6 +1701,12 @@ static void bone_clipboard_register()
         bone_select(copy, true);
         first = first ? first : copy.id;
         armature.bones.push_back(std::move(copy));
+      }
+      /* From their old parents again, staying where they rest with all that hangs from them. */
+      for (const auto &[id, parent] : hang) {
+        const BonesRestKeep kept(armature, id);
+        bone_find(armature, id)->parent = parent;
+        kept.finish(armature, true);
       }
       armature.active_bone = first;
       if (op_arg_bool(C, "actions") && root.contains("actions_document")) {
@@ -1948,14 +1988,14 @@ static OpStatus move_to_group(Context &C)
   /* Where each bone placed rests (target space), and how big its frame is there (its length and keys are in its
    * parent's frame, which carries the scale of the bone layers around it). */
   std::map<uint64_t, std::pair<float2, float2>> rest_at;
-  std::map<uint64_t, float> size_at;
+  std::map<uint64_t, Transform2D> hung_at;
   if (target) {
     const std::vector<BonePose> target_poses = armature_pose(*target);
     for (const Bone &b : target->bones) {
       if (b.outer_layer == source_id && moved.count(b.outer_bone)) {
         const BonePose *p = bone_pose_find(target_poses, b.id);
         rest_at[b.id] = {p->setup_head, p->setup_tail};
-        size_at[b.id] = frame_hung_size(b, p->setup);
+        hung_at[b.id] = frame_hung(b, p->setup);
       }
     }
   }
@@ -1994,6 +2034,7 @@ static OpStatus move_to_group(Context &C)
     }
   }
   std::set<std::string> dropped;
+  std::vector<std::string> let_go;
   uint64_t first = 0;
   for (const Bone &b : source->bones) {
     if (!moved.count(b.id)) {
@@ -2026,6 +2067,9 @@ static OpStatus move_to_group(Context &C)
       else if (!b.parent && b.outer_layer && layer_inside(doc, target_id, b.outer_layer)) {
         copy.outer_layer = b.outer_layer;
         copy.outer_bone = b.outer_bone;
+      }
+      if ((b.parent || b.outer_bone) && !copy.parent && !copy.outer_bone) {
+        let_go.push_back(copy.name);
       }
     }
     for (BoneConstraint &c : copy.constraints) {
@@ -2062,7 +2106,7 @@ static OpStatus move_to_group(Context &C)
     copy = std::move(holder.bones.front());
     const BonePose *p = bone_pose_find(source_poses, b.id);
     rest_at[copy.id] = {to_target.apply(p->setup_head), to_target.apply(p->setup_tail)};
-    size_at[copy.id] = frame_hung_size(b, p->setup) * size;
+    hung_at[copy.id] = to_target * frame_hung(b, p->setup);
     bone_select(copy, true);
     if (!first || b.id == source->active_bone) {
       first = copy.id;
@@ -2088,7 +2132,7 @@ static OpStatus move_to_group(Context &C)
         frame = bone_setup_in(doc, target_id, b.outer_layer, b.outer_bone);
         b.outer_setup = b.outer_pose = frame;
       }
-      bone_place_kept(b, frame, it->second.first, it->second.second, size_at[b.id]);
+      bone_place_kept(b, frame, it->second.first, it->second.second, hung_at[b.id]);
       b.setup_position = b.position;
       b.setup_angle = b.angle;
       rest_at.erase(it);
@@ -2112,16 +2156,21 @@ static OpStatus move_to_group(Context &C)
     Transform2D frame;
     b.outer_layer = b.outer_bone = 0;
     b.outer_setup = b.outer_pose = Transform2D();
-    if (const BonePose *pp = parent ? bone_pose_find(source_poses, parent) : nullptr) {
+    const BonePose *pp = parent ? bone_pose_find(source_poses, parent) : nullptr;
+    if (pp) {
       frame = pp->setup;
     }
-    else if (top && top->outer_bone) {
+    if (top) {
+      /* (Onto a controller as that one hung from it.) */
+      b.follow_knob = top->follow_knob;
+    }
+    if (!pp && top && top->outer_bone) {
       b.outer_layer = top->outer_layer;
       b.outer_bone = top->outer_bone;
       frame = b.outer_setup = b.outer_pose = bone_setup_in(doc, source_id, b.outer_layer, b.outer_bone);
     }
     const BonePose *self = bone_pose_find(source_poses, b.id);
-    bone_place_kept(b, frame, self->setup_head, self->setup_tail, frame_hung_size(b, self->setup));
+    bone_place_kept(b, frame, self->setup_head, self->setup_tail, frame_hung(b, self->setup));
     b.setup_position = b.position;
     b.setup_angle = b.angle;
     b.parent = parent;
@@ -2144,7 +2193,7 @@ static OpStatus move_to_group(Context &C)
         b.swap_bone = ids[b.swap_bone];
       }
       if (l->id != target_id && b.outer_layer == source_id && ids.count(b.outer_bone)) {
-        bone_outer_parent_set(doc, *l, b, *layer_find(doc, target_id), ids[b.outer_bone]);
+        bone_outer_parent_set(doc, *l, b, *layer_find(doc, target_id), ids[b.outer_bone], b.follow_knob);
       }
     }
   }
@@ -2186,10 +2235,14 @@ static OpStatus move_to_group(Context &C)
     Layer *l = layer_find(doc, id);
     const Transform2D by = to_target * carried_place[id] * layer_setup_relative_transform(doc, target_id, id).inverted();
     const float det = by.a * by.d - by.b * by.c, s = std::sqrt(std::fabs(det));
-    if (det <= 1e-12f || std::fabs(by.a - by.d) > 1e-5f * s || std::fabs(by.b + by.c) > 1e-5f * s) {
+    /* Turned over (one of the two flipped), it turns and skews the other way; what is in it is turned over below, or where
+     * that isn't points its own size is. */
+    const float over = det < 0.0f ? -1.0f : 1.0f;
+    if (s <= 1e-6f || std::fabs(by.a * over - by.d) > 1e-5f * s || std::fabs(by.b * over + by.c) > 1e-5f * s) {
       continue;
     }
-    const float degrees = std::atan2(by.b, by.a) * 180.0f / float(std::numbers::pi);
+    const float degrees = std::atan2(by.b * over, by.a * over) * 180.0f / float(std::numbers::pi);
+    const float2 sizes(over < 0.0f && !carried_rest.count(id) ? -s : s, s);
     const auto each = [](auto &ch, auto &value, auto &&f) {
       value = f(value);
       for (auto &k : ch.keys) {
@@ -2205,8 +2258,16 @@ static OpStatus move_to_group(Context &C)
       }
     };
     each(l->position_keys, l->position, [&](float2 p) { return by.apply(p); });
-    each(l->rotation_keys, l->rotation, [&](float r) { return r + degrees; });
-    each(l->scale_keys, l->scale, [&](float2 v) { return v * s; });
+    const auto path_turn = [&](Key<float2> &k) { key_path_shape_map(k, [&](float2 &v) { v = by.apply_vector(v); }); };
+    std::for_each(l->position_keys.keys.begin(), l->position_keys.keys.end(), path_turn);
+    for (auto &[name, keys] : l->position_keys.actions.writable()) {
+      std::for_each(keys.begin(), keys.end(), path_turn);
+    }
+    each(l->rotation_keys, l->rotation, [&](float r) { return r * over + degrees; });
+    each(l->scale_keys, l->scale, [&](float2 v) { return float2(v.x * sizes.x, v.y * sizes.y); });
+    if (over < 0.0f) {
+      each(l->shear_keys, l->shear, [](float2 v) { return float2(-v.x, -v.y); });
+    }
   }
   for (const auto &[id, was] : carried_rest) {
     const Transform2D carry = layer_setup_relative_transform(doc, target_id, id).inverted() * to_target * was;
@@ -2233,6 +2294,10 @@ static OpStatus move_to_group(Context &C)
   animation_evaluate(doc, doc.frame_current);
   const size_t count = moved.size();
   std::string text = "Moved " + std::to_string(count) + (count == 1 ? " bone" : " bones") + " into " + t->name;
+  if (!let_go.empty()) {
+    text += "; " + names_joined(let_go) + (let_go.size() == 1 ? " has no parent there (it" : " have no parent there (they") +
+            " can only hang from a bone of " + t->name + " or of a bone group around it)";
+  }
   if (!dropped.empty()) {
     text += "; their keys in " + names_joined(std::vector<std::string>(dropped.begin(), dropped.end())) +
             " were left out (" + t->name + " has no part in " + (dropped.size() == 1 ? "it)" : "them)");
@@ -2266,6 +2331,251 @@ static bool layer_moves(const Layer &layer)
   const auto after_start = [](const auto &ch) { return !ch.keys.empty() && ch.keys.back().frame != 0; };
   return after_start(layer.position_keys) || after_start(layer.rotation_keys) || after_start(layer.scale_keys) ||
          after_start(layer.shear_keys);
+}
+
+/* What an applied Boolean took in: a target, its fills and lines; and what was said of applying it. */
+struct BooleanTaken {
+  MergeTarget target;
+  bool fill, line;
+  std::vector<std::string> said = {};
+};
+
+/* Its own part: the targets as they are. (`own`: the one asked for, not a target's of it.) */
+static OpStatus boolean_apply_one(Context &C, Layer &layer, int index, bool own, std::vector<BooleanTaken> &r_taken)
+{
+  Document &doc = *C.document;
+  const Modifier m = layer.modifiers[size_t(index)];
+  for (const MergeTarget &t : m.merge_targets) {
+    if (const Layer *target = layer_find(doc, t.layer); target && target->frame_by_frame && target->id != layer.id) {
+      report(ReportType::Warning, target->name + " is Frame by Frame: a Boolean that changes with its drawings "
+                                                 "can't be applied");
+      return OpStatus::Cancelled;
+    }
+  }
+  /* The setup drawings, where the layers are. */
+  std::vector<VectorDrawing> drawings;
+  const std::vector<MergeSource> sources = merge_sources(doc, layer, m, false, true, drawings);
+  /* What the others give, as merge_mark_taken has it: a layer of fills takes the fills, one of lines the lines. */
+  const auto takes = [&](const VectorDrawing &drawing) {
+    const auto look = std::find_if(drawing.shapes.begin(), drawing.shapes.end(), [&](const Shape &s) {
+      return !s.hidden && merge_takes_shape(drawing, s, m.merge_shapes);
+    });
+    return look != drawing.shapes.end() ? std::pair{look->has_fill, look->has_outline} : std::pair{false, false};
+  };
+  bool takes_fill = false, takes_line = false;
+  frame_drawings_each_shown(layer, [&] {
+    const auto [fill, line] = takes(layer.drawing);
+    takes_fill = takes_fill || fill;
+    takes_line = takes_line || line;
+  });
+  /* Taken in by some of its drawings alone, a target's fill or line would be gone from the frames of the others. */
+  if (const Layer *owner = layer.frame_by_frame ? frames_owner(std::as_const(doc), layer.id) : nullptr;
+      owner && (takes_fill || takes_line))
+  {
+    const std::vector<FrameBlock> blocks = frame_blocks(*owner);
+    /* (Frames showing none of them too; not frame 0, which is seldom drawn on and never played.) */
+    int next = 1;
+    const bool gaps = std::any_of(blocks.begin(), blocks.end(), [&](const FrameBlock &block) {
+      return block.start > std::exchange(next, block.end);
+    });
+    if (gaps || next != INT_MAX || std::any_of(blocks.begin(), blocks.end(), [&](const FrameBlock &block) {
+          const VectorDrawing *art = frame_artwork(layer, block.drawing);
+          return takes(art ? *art : VectorDrawing()) != std::pair{takes_fill, takes_line};
+        }))
+    {
+      report(ReportType::Warning, "The Boolean can't be applied: on some of " + layer.name + "'s frames there is no "
+                                  "closed shape with a " + (takes_fill && takes_line ? "fill and a line" :
+                                                            takes_fill ? "fill" : "line") +
+                                      ", and what it adds would be gone from them");
+      return OpStatus::Cancelled;
+    }
+  }
+  bool merged = false;
+  const Layer before = layer;
+  frame_drawings_each_shown(layer, [&] {
+    merged = drawing_merge_apply(layer.drawing, m.merge_shapes, sources) || merged;
+  });
+  if (!merged) {
+    /* (The targets' copies may be in it already.) */
+    layer = before;
+    const bool any = std::any_of(sources.begin(), sources.end(), [](const MergeSource &source) {
+      const std::vector<Shape> &shapes = source.drawing->shapes;
+      return std::any_of(shapes.begin(), shapes.end(), [&](const Shape &s) {
+        return !s.hidden && s.shown && merge_takes_shape(*source.drawing, s, source.shapes);
+      });
+    });
+    report(ReportType::Warning,
+           !takes_fill && !takes_line ? "The layer has no shape going all the way round to merge into" :
+           !any ? "None of the Boolean's targets has a shape showing to merge" :
+                  "The Boolean leaves nothing of the shape: delete the shape or hide the layer instead");
+    return OpStatus::Cancelled;
+  }
+  /* Targets that drew lines of their own (Use Parent Line off): baked in, their edges take the layer's, as an
+   * applied sub shape's do. (A layer without a line leaves the target its own.) */
+  std::string own_lines;
+  int own_count = 0;
+  for (const MergeTarget &t : m.merge_targets) {
+    const Layer *target = t.use_parent_line ? nullptr : layer_find(doc, t.layer);
+    if (!target || target->type != LayerType::Vector || !merge_target_acts(doc, t)) {
+      continue;
+    }
+    const std::vector<Shape> &shapes = target->drawing.shapes;
+    if (std::any_of(shapes.begin(), shapes.end(), [&](const Shape &s) {
+          return s.has_outline && merge_takes_shape(target->drawing, s, t.shapes);
+        }))
+    {
+      own_lines += (own_count++ > 0 ? ", " : "") + target->name;
+    }
+  }
+  /* The shapes it took in leave their layers once all is applied (boolean_taken_leave). A hidden target's own Boolean took
+   * nothing off the picture: what it uses goes on showing where it is. */
+  const size_t taken_before = r_taken.size();
+  for (const MergeTarget &t : m.merge_targets) {
+    const Layer *target = layer_find(doc, t.layer);
+    if (target && target->id != layer.id && target->type == LayerType::Vector && merge_target_acts(doc, t) &&
+        (own || layer_shown_in_document(doc, layer.id)))
+    {
+      r_taken.push_back({t, takes_fill, takes_line});
+    }
+  }
+  layer.modifiers.erase(layer.modifiers.begin() + index);
+  bool moves = layer_points_keyed(layer);
+  for (const MergeTarget &t : m.merge_targets) {
+    const Layer *target = layer_find(doc, t.layer);
+    moves = moves || (target && (layer_points_keyed(*target) || layer_moves(*target)));
+  }
+  std::vector<std::string> said;
+  if (moves) {
+    said.push_back("Applied as on frame 0: the frames where the layers move may look different now");
+  }
+  if (own_count > 0) {
+    const std::string lines = "Applied: " + own_lines + (own_count == 1 ? "'s own line" : "'s own lines");
+    said.push_back(takes_line ? lines + " went, the edges take the parent's line" :
+                                lines + (own_count == 1 ? " stays in its layer" : " stay in their layers") +
+                                    ": where that is below, the fill covers part of it");
+  }
+  for (const std::string &text : said) {
+    report(ReportType::Warning, text);
+  }
+  if (r_taken.size() > taken_before) {
+    r_taken.back().said = std::move(said);
+  }
+  C.undo_name = "Apply Boolean";
+  return OpStatus::Finished;
+}
+
+/* The shapes applied Booleans took in leave their layers (their points and curves stay), but for the fill or line a Boolean
+ * didn't take, which goes on showing there. Last of all: one shape can be used by several of the Booleans applied. One that
+ * another Boolean still uses stays for it, with the fill and line that one draws in its place (hidden there by it). */
+static void boolean_taken_leave(Document &doc, const std::vector<BooleanTaken> &taken)
+{
+  std::map<std::string, std::string> stays;
+  for (const BooleanTaken &t : taken) {
+    VectorDrawing &d = layer_find(doc, t.target.layer)->drawing;
+    std::set<uint64_t> gone;
+    for (Shape &s : d.shapes) {
+      if (!merge_takes_shape(d, s, t.target.shapes)) {
+        continue;
+      }
+      const Layer &from = *layer_find(doc, t.target.layer);
+      const MergeUse use = merge_shape_use(doc, from, s);
+      if (use.used) {
+        stays[from.name] = use.by;
+      }
+      s.has_fill = s.has_fill && (!t.fill || use.fill);
+      s.has_outline = s.has_outline && (!t.line || use.line);
+      if (!s.has_fill && !s.has_outline && !use.used) {
+        /* (Its sub shapes with it.) */
+        for (const int member : shape_tree_members(d, int(&s - d.shapes.data()))) {
+          gone.insert(d.shapes[size_t(member)].id);
+        }
+      }
+    }
+    std::erase_if(d.shapes, [&](const Shape &s) { return gone.count(s.id) > 0; });
+  }
+  if (stays.empty()) {
+    return;
+  }
+  /* (With the warnings of applying them, which this would take the place of in the status bar.) */
+  std::vector<std::string> said;
+  for (const BooleanTaken &t : taken) {
+    for (const std::string &text : t.said) {
+      if (std::find(said.begin(), said.end(), text) == said.end()) {
+        said.push_back(text);
+      }
+    }
+  }
+  const bool warned = !said.empty();
+  if (!warned) {
+    said.push_back("Applied");
+  }
+  for (const auto &[name, by] : stays) {
+    said.push_back("\"" + name + "\" stays: the Boolean on \"" + by + "\" uses it too");
+  }
+  std::string text = said.front();
+  for (size_t i = 1; i < said.size(); i++) {
+    text += ". " + said[i];
+  }
+  report_banner(warned ? ReportType::Warning : ReportType::Info, text);
+}
+
+/* Apply on a layer's Boolean (`index` in its stack): what it takes in becomes the layer's own shapes, as they show. A target's own
+ * Booleans are applied to it first (`within`: the layers that is for), or it went in without what they give it. Refused, nothing
+ * is changed. */
+static OpStatus boolean_apply(Context &C, uint64_t layer_id, int index, const std::vector<uint64_t> &within = {},
+                              std::vector<BooleanTaken> *r_taken = nullptr)
+{
+  Document &doc = *C.document;
+  std::vector<BooleanTaken> own_taken;
+  std::vector<BooleanTaken> &taken = r_taken ? *r_taken : own_taken;
+  const Modifier m = layer_find(doc, layer_id)->modifiers[size_t(index)];
+  std::vector<uint64_t> inside = within;
+  inside.push_back(layer_id);
+  /* (One with nothing to work on, or nothing to take in, changes nothing: it is no reason to refuse.) */
+  const auto works = [&](const Layer &layer, const Modifier &boolean) {
+    const auto gives = [](const VectorDrawing &d, const std::vector<uint64_t> &ids) {
+      return std::any_of(d.shapes.begin(), d.shapes.end(), [&](const Shape &s) {
+        return !s.hidden && s.shown && merge_takes_shape(d, s, ids);
+      });
+    };
+    return boolean.type == ModifierType::Boolean && boolean.show && gives(layer.drawing, boolean.merge_shapes) &&
+           std::any_of(boolean.merge_targets.begin(), boolean.merge_targets.end(), [&](const MergeTarget &t) {
+             const Layer *from = t.layer != layer.id && merge_target_acts(doc, t) ? layer_find(doc, t.layer) : nullptr;
+             return from && from->type == LayerType::Vector && gives(from->drawing, t.shapes);
+           });
+  };
+  const auto next_boolean = [&](uint64_t id) {
+    const Layer *target = std::find(inside.begin(), inside.end(), id) == inside.end() ? layer_find(doc, id) : nullptr;
+    if (!target || target->type != LayerType::Vector) {
+      return -1;
+    }
+    for (size_t i = 0; i < target->modifiers.size(); i++) {
+      if (works(*target, target->modifiers[i])) {
+        return int(i);
+      }
+    }
+    return -1;
+  };
+  std::unique_ptr<Document> was;
+  for (const MergeTarget &t : m.merge_targets) {
+    for (int i = next_boolean(t.layer); merge_target_acts(doc, t) && i >= 0; i = next_boolean(t.layer)) {
+      if (!was) {
+        was = std::make_unique<Document>(doc);
+      }
+      if (boolean_apply(C, t.layer, i, inside, &taken) != OpStatus::Finished) {
+        doc = std::move(*was);
+        return OpStatus::Cancelled;
+      }
+    }
+  }
+  const OpStatus done = boolean_apply_one(C, *layer_find(doc, layer_id), index, !r_taken, taken);
+  if (done != OpStatus::Finished && was) {
+    doc = std::move(*was);
+  }
+  else if (done == OpStatus::Finished && !r_taken) {
+    boolean_taken_leave(doc, taken);
+  }
+  return done;
 }
 
 void rig_operators_register()
@@ -2625,15 +2935,27 @@ void rig_operators_register()
                  /* Posed, the setup pose is where the bones rest, not as they are now. */
                  const std::vector<BonePose> poses = armature_pose(armature, C.document->frame_current == 0);
                  const auto gone = [&](uint64_t id) { return std::find(doomed.begin(), doomed.end(), id) != doomed.end(); };
+                 /* The nearest bone left above `id` (0 none), and the last one gone on the way there. */
+                 const auto left_above = [&](uint64_t id) {
+                   const Bone *last = nullptr;
+                   while (id != 0 && gone(id)) {
+                     last = bone_find(armature, id);
+                     id = last ? last->parent : 0;
+                   }
+                   return std::pair(id, last);
+                 };
                  for (Bone &b : armature.bones) {
                    if (gone(b.id) || !gone(b.parent)) {
                      continue;
                    }
                    /* Keep the child where it is, under the nearest surviving ancestor. */
-                   uint64_t parent = b.parent;
-                   while (parent != 0 && gone(parent)) {
-                     const Bone *p = bone_find(armature, parent);
-                     parent = p ? p->parent : 0;
+                   const auto [parent, last] = left_above(b.parent);
+                   Layer *outer = parent == 0 && last && last->outer_bone ? layer_find(*C.document, last->outer_layer) : nullptr;
+                   if (outer && C.document->frame_current == 0 &&
+                       bone_outer_parent_set(*C.document, armature, b, *outer, last->outer_bone, last->follow_knob))
+                   {
+                     /* (The last one gone hung from a bone of a bone layer around this one: so does the child.) */
+                     continue;
                    }
                    if (C.document->frame_current == 0) {
                      const BonesRestKeep kept(armature, b.id);
@@ -2664,6 +2986,29 @@ void rig_operators_register()
                    }
                    b.parent = parent;
                    b.connected = false;
+                   if (last) {
+                     /* (Onto a controller as the one gone hung from it: from its knob, or from its box.) */
+                     b.follow_knob = last->follow_knob;
+                   }
+                 }
+                 /* So do the bones of the bone layers inside that hung from one of them: from the nearest left above it. */
+                 const auto hand_on = [&](auto &&self, Layer &layer) -> void {
+                   for (Bone &b : layer.bones) {
+                     if (!b.outer_bone || b.outer_layer != armature.id || !gone(b.outer_bone) || C.document->frame_current != 0) {
+                       continue;
+                     }
+                     const auto [parent, last] = left_above(b.outer_bone);
+                     Layer *outer = parent ? &armature : last && last->outer_bone ? layer_find(*C.document, last->outer_layer) : nullptr;
+                     if (outer) {
+                       bone_outer_parent_set(*C.document, layer, b, *outer, parent ? parent : last->outer_bone, last->follow_knob);
+                     }
+                   }
+                   for (Layer &child : layer.children) {
+                     self(self, child);
+                   }
+                 };
+                 for (Layer &child : armature.children) {
+                   hand_on(hand_on, child);
                  }
                  /* Their own actions go with them: a knob's sides, the actions named after a bone that turn it, and
                   * the fixes following only bones that go (one following others too follows the rest). */
@@ -2681,6 +3026,10 @@ void rig_operators_register()
                  std::vector<Layer *> below;
                  layers_below(armature, below);
                  for (Layer *layer : below) {
+                   /* (A bone's id is its bone layer's own: what is in one inside follows that one's.) */
+                   if (layer_armature(*C.document, layer->id) != &armature) {
+                     continue;
+                   }
                    const auto let_go = [&](VectorDrawing &drawing) {
                      for (MeshPoint &p : drawing.points) {
                        const bool had = !p.weights.empty();
@@ -4052,17 +4401,13 @@ void rig_operators_register()
                  return OpStatus::Finished;
                });
   rig_operator("armature.dynamics_bake", "Bake Dynamics",
-               "Bake bone dynamics into keys and switch the Dynamics constraints off",
+               "Bake bone dynamics into keys and switch the Dynamics constraints off. A bone a driver sets keeps its springs, with the strand it is in",
                [](Context &C) { return C.document != nullptr; },
                [](Context &C) {
                  Layer *active = document_active_layer(*C.document);
                  Layer *only = op_arg_bool(C, "all") || !active || !active->is_bone_layer() ? nullptr : active;
                  DynamicsBakeNotes notes;
                  const int keys = dynamics_bake(*C.document, only, &notes);
-                 if (keys == 0) {
-                   report(ReportType::Warning, "No bone has dynamics to bake");
-                   return OpStatus::Cancelled;
-                 }
                  const auto joined = [](const std::vector<std::string> &names) {
                    std::string all;
                    for (const std::string &name : names) {
@@ -4070,14 +4415,28 @@ void rig_operators_register()
                    }
                    return all;
                  };
+                 std::string springs_kept;
+                 if (!notes.driven.empty()) {
+                   springs_kept = joined(notes.driven) + (notes.driven.size() == 1 ? " keeps its" : " keep their") +
+                                  " springs, set by a driver" +
+                                  (notes.strand.empty() ? "" : ", and so does the rest of the strand (" + joined(notes.strand) + ")") +
+                                  (notes.around.empty() ? "" :
+                                                          "; " + joined(notes.around) +
+                                                              (notes.around.size() == 1 ? " keeps its" : " keep their") +
+                                                              " springs too, in the pinned chain " +
+                                                              (notes.driven.size() == 1 ? notes.driven.front() + " hangs" : "they hang") + " from") +
+                                  (notes.kept_differ.empty() ? "" : "; " + joined(notes.kept_differ) +
+                                                                        (notes.kept_differ.size() == 1 ? " swings" : " swing") +
+                                                                        " a little differently on the bones baked");
+                 }
+                 if (keys == 0) {
+                   report(ReportType::Warning, springs_kept.empty() ? "No bone has dynamics to bake" : "Nothing baked: " + springs_kept);
+                   return OpStatus::Cancelled;
+                 }
                  std::string lost;
                  if (!notes.differ.empty()) {
                    lost += ": " + joined(notes.differ) + (notes.differ.size() == 1 ? " moves" : " move") +
                            " a little differently, held by other constraints";
-                 }
-                 if (!notes.driven.empty()) {
-                   lost += (lost.empty() ? ": " : "; ") + joined(notes.driven) +
-                           (notes.driven.size() == 1 ? " loses its swing" : " lose their swing") + ", set by a driver";
                  }
                  if (!notes.stopped.empty()) {
                    for (std::string &name : notes.stopped) {
@@ -4086,7 +4445,10 @@ void rig_operators_register()
                    lost += (lost.empty() ? ": " : "; ") + std::string("the springs stop in ") + joined(notes.stopped) +
                            " too, not baked there";
                  }
-                 report(lost.empty() ? ReportType::Info : ReportType::Warning, "Baked " + std::to_string(keys) + " keys" + lost);
+                 const std::string with =
+                     notes.chained.empty() ? std::string() : " (" + joined(notes.chained) + " too, as IK turned them)";
+                 report(lost.empty() ? ReportType::Info : ReportType::Warning, "Baked " + std::to_string(keys) + " keys" + with + lost +
+                                                                                     (springs_kept.empty() ? "" : "; " + springs_kept));
                  /* Show the frame from its new keys. */
                  animation_evaluate(*C.document, C.document->frame_current);
                  return OpStatus::Finished;
@@ -4290,6 +4652,7 @@ void rig_operators_register()
                      }
                    }
                  }
+                 std::vector<std::string> handed_on;
                  for (const uint64_t id : picked) {
                    Bone &first = *bone_find(armature, id);
                    const float whole = first.length, piece = whole / float(pieces);
@@ -4367,7 +4730,40 @@ void rig_operators_register()
                        child.parent = previous;
                      }
                    }
-                   bone_select(*bone_find(armature, id), true);
+                   /* What reaches with its tip, a Stretch To or an IK End (not one at the bone's head), is the last piece's: on the
+                    * first the pieces after it would hang past the point it reaches. */
+                   Bone &from = *bone_find(armature, id), &last = *bone_find(armature, previous);
+                   for (size_t k = 0; k < from.constraints.size();) {
+                     BoneConstraint &c = from.constraints[k];
+                     if (c.type != BoneConstraintType::StretchTo && (c.type != BoneConstraintType::IKEnd || c.ik_head)) {
+                       k++;
+                       continue;
+                     }
+                     handed_on.push_back(from.name + "'s " + bone_constraint_name(c.type) + " to " + last.name);
+                     /* (With the drivers on its numbers, and those that read them.) */
+                     drivers_follow(*C.document);
+                     const std::string was = "bones[\"" + from.name + "\"].constraints[" + std::to_string(k) + "].";
+                     const std::string now = "bones[\"" + last.name + "\"].constraints[" + std::to_string(last.constraints.size()) + "].";
+                     const auto hand_on = [&](DriverRef &ref) {
+                       if (ref.layer == armature.id && ref.path.rfind(was, 0) == 0) {
+                         ref.path = now + ref.path.substr(was.size());
+                         ref.bone = last.id;
+                       }
+                     };
+                     for (Driver &d : C.document->drivers) {
+                       hand_on(d.target);
+                       for (DriverVar &v : d.vars) {
+                         hand_on(v.source);
+                       }
+                     }
+                     last.constraints.push_back(std::move(c));
+                     from.constraints.erase(from.constraints.begin() + std::ptrdiff_t(k));
+                     drivers_follow(*C.document);
+                   }
+                   bone_select(from, true);
+                 }
+                 if (!handed_on.empty()) {
+                   report(ReportType::Info, "Moved " + names_joined(handed_on) + (handed_on.size() == 1 ? ", the last piece" : ", the last pieces"));
                  }
                  return OpStatus::Finished;
                });
@@ -5277,6 +5673,14 @@ void rig_operators_register()
     report(ReportType::Warning, "Outside the knob's range: a spot has to be inside its box");
     return true;
   };
+  /* Where the knob is seen: its constraints' pull too (its keys aren't its place then), and past the box where it is let out
+   * of it, though its actions play the nearest place inside. */
+  const auto knob_seen = [](const Document &doc, const Layer &armature, const Bone &knob) {
+    if (doc.frame_current == 0 || knob.controller_knob_editing || knob.controller_contain_knob) {
+      return controller_knob_shown(doc, armature, knob);
+    }
+    return knob.controller_frames_to_keys.inverted().apply(controller_knob(knob)) + knob.controller_knob_pull_now;
+  };
   const auto spot_controller = [](Context &C) -> Bone * {
     Layer *armature = active_armature(C);
     Bone *knob = !armature                 ? nullptr
@@ -5326,12 +5730,12 @@ void rig_operators_register()
 
   rig_operator("armature.controller_spot_add", "Add Spot",
                "Save the controller knob's place as a spot (never keyed)",
-               bone_layer_active, [spot_controller, spot_outside](Context &C) {
+               bone_layer_active, [spot_controller, spot_outside, knob_seen](Context &C) {
                  Bone *knob = spot_controller(C);
                  if (!knob) {
                    return OpStatus::Cancelled;
                  }
-                 float2 at = controller_knob(*knob);
+                 float2 at = knob_seen(*C.document, *active_armature(C), *knob);
                  if (op_has_arg(C, "x") || op_has_arg(C, "y")) {
                    /* As every operator's numbers: nan, inf or past ten million is no place (Go to Spot put the knob at nan). */
                    const auto coordinate = [&](const char *axis) {
@@ -5426,15 +5830,14 @@ void rig_operators_register()
 
   rig_operator("armature.controller_spot_move", "Move Spot Here",
                "Move a controller spot to where the knob is",
-               bone_layer_active, [spot_controller, spot_named, spot_outside](Context &C) {
+               bone_layer_active, [spot_controller, spot_named, spot_outside, knob_seen](Context &C) {
                  Bone *knob = spot_controller(C);
                  ControllerSpot *spot = knob ? spot_named(*knob, C) : nullptr;
                  if (!spot) {
                    return OpStatus::Cancelled;
                  }
                  Layer &armature = *active_armature(C);
-                 /* Where the knob is seen (an independent or constrained knob's keys aren't its place). */
-                 const float2 at = controller_knob_shown(*C.document, armature, *knob);
+                 const float2 at = knob_seen(*C.document, armature, *knob);
                  if (spot_outside(*knob, at)) {
                    return OpStatus::Cancelled;
                  }
@@ -5487,7 +5890,7 @@ void rig_operators_register()
                });
 
   rig_operator("armature.duplicate_move", "Duplicate Bones",
-               "Duplicate the selected bones and move the copies (Shift D)",
+               "Duplicate the selected bones, those picked in bone groups inside too, and move the copies (Shift D)",
                bone_layer_active,
                [](Context &C) {
                  if (!on_setup_frame(C)) {
@@ -5495,83 +5898,101 @@ void rig_operators_register()
                  }
                  Layer &armature = *active_armature(C);
                  const bool keyframes = op_arg_bool(C, "keyframes");
-                 std::map<uint64_t, uint64_t> copies;
-                 for (const Bone &b : armature.bones) {
-                   if (b.selected) {
-                     copies[b.id] = 0;
+                 /* Those picked in the bone layers inside too, by bone layer. */
+                 std::map<uint64_t, std::map<uint64_t, uint64_t>> copied;
+                 const std::vector<Layer *> layers = armature_and_inside(*C.document, armature.id);
+                 for (Layer *layer : layers) {
+                   for (const Bone &b : layer->bones) {
+                     if (b.selected && !layer->is_reference()) {
+                       copied[layer->id][b.id] = 0;
+                     }
                    }
                  }
-                 if (copies.empty()) {
+                 if (copied.empty()) {
                    report(ReportType::Warning, "Select bones to duplicate");
                    return OpStatus::Cancelled;
                  }
-                 for (auto &[from, to] : copies) {
-                   to = armature.next_bone_id++;
+                 for (Layer *layer : layers) {
+                   if (const auto of = copied.find(layer->id); of != copied.end()) {
+                     for (auto &[from, to] : of->second) {
+                       to = layer->next_bone_id++;
+                     }
+                   }
                  }
-                 const uint64_t active = armature.active_bone;
-                 const size_t count = armature.bones.size();
-                 for (size_t i = 0; i < count; i++) {
-                   if (!armature.bones[i].selected) {
+                 std::map<uint64_t, size_t> counts;
+                 for (Layer *layer : layers) {
+                   if (!copied.contains(layer->id)) {
                      continue;
                    }
-                   Bone copy = armature.bones[i];
-                   copy.id = copies[copy.id];
-                   copy.name = armature_unique_bone_name(armature, copy.name);
-                   /* An action has one controller. Its keys in the sides' actions were their timing: the copy
-                    * isn't their controller, so in them they'd play as moves. */
-                   for (const std::string &action : copy.controller_actions) {
-                     if (!action.empty()) {
-                       copy.position_keys.actions.erase(action);
+                   const std::map<uint64_t, uint64_t> &copies = copied[layer->id];
+                   const size_t count = counts[layer->id] = layer->bones.size();
+                   for (size_t i = 0; i < count; i++) {
+                     if (!layer->bones[i].selected) {
+                       continue;
                      }
-                   }
-                   copy.controller_actions = {};
-                   copy.controller_keys = {};
-                   /* Nor its rows' (a slide's keys in them were how far it goes): kept, they'd move the copy. */
-                   for (const auto &row : copy.drive_actions) {
-                     for (const std::string &action : row) {
-                       if (!action.empty()) {
-                         copy.position_keys.actions.erase(action);
-                         copy.scale_keys.actions.erase(action);
+                     Bone copy = layer->bones[i];
+                     bone_action_timing_drop(*layer, copy);
+                     copy.id = copies.at(copy.id);
+                     copy.name = armature_unique_bone_name(*layer, copy.name);
+                     copy.controller_actions = {};
+                     copy.controller_keys = {};
+                     copy.drive_actions = {};
+                     /* Without Keyframes the copy rests in its setup pose on every timeline. */
+                     if (!keyframes) {
+                       bone_strip_keys(copy);
+                     }
+                     /* A copied child hangs from its parent's copy, in the bone layer around as well. */
+                     if (auto it = copies.find(copy.parent); it != copies.end()) {
+                       copy.parent = it->second;
+                     }
+                     else {
+                       /* One left with the original's parent isn't joined to it: moved, it would take that bone's tip along, and the
+                        * original with it. */
+                       copy.connected = false;
+                     }
+                     if (const auto outer = copied.find(copy.outer_layer); outer != copied.end() && copy.outer_bone != 0) {
+                       if (const auto it = outer->second.find(copy.outer_bone); it != outer->second.end()) {
+                         copy.outer_bone = it->second;
                        }
                      }
+                     /* What it follows, copied with it, is the copy too (as pasting bones has it). */
+                     const auto here = [&](uint64_t id) {
+                       const auto it = copies.find(id);
+                       return it != copies.end() ? it->second : id;
+                     };
+                     for (BoneConstraint &c : copy.constraints) {
+                       c.target = here(c.target);
+                       constraint_pin_map(c, here);
+                     }
+                     copy.controller_knob_parent = here(copy.controller_knob_parent);
+                     layer->bones.push_back(std::move(copy));
                    }
-                   copy.drive_actions = {};
-                   /* Without Keyframes the copy rests in its setup pose on every timeline. */
-                   if (!keyframes) {
-                     bone_strip_keys(copy);
-                   }
-                   /* A copied child hangs from its parent's copy. */
-                   if (auto it = copies.find(copy.parent); it != copies.end()) {
-                     copy.parent = it->second;
-                   }
-                   /* What it follows, copied with it, is the copy too (as pasting bones has it). */
-                   const auto here = [&](uint64_t id) {
-                     const auto it = copies.find(id);
-                     return it != copies.end() ? it->second : id;
-                   };
-                   for (BoneConstraint &c : copy.constraints) {
-                     c.target = here(c.target);
-                     constraint_pin_map(c, here);
-                   }
-                   copy.controller_knob_parent = here(copy.controller_knob_parent);
-                   armature.bones.push_back(std::move(copy));
                  }
                  picks_leave_for_new_bones(*C.document, armature);
-                 for (size_t i = count; i < armature.bones.size(); i++) {
-                   bone_select(armature.bones[i], true);
-                 }
-                 if (auto it = copies.find(active); it != copies.end()) {
-                   armature.active_bone = it->second;
+                 for (Layer *layer : layers) {
+                   const auto of = copied.find(layer->id);
+                   if (of == copied.end()) {
+                     continue;
+                   }
+                   for (size_t i = counts[layer->id]; i < layer->bones.size(); i++) {
+                     bone_select(layer->bones[i], true);
+                   }
+                   if (auto it = of->second.find(layer->active_bone); it != of->second.end()) {
+                     layer->active_bone = it->second;
+                   }
                  }
                  /* With Actions the copies get their own copies of the originals' sides, turn actions and fixes. */
                  if (op_arg_bool(C, "actions")) {
-                   std::set<uint64_t> copied;
-                   for (const auto &[from, to] : copies) {
-                     copied.insert(from);
+                   for (const auto &[id, copies] : copied) {
+                     std::set<uint64_t> from;
+                     for (const auto &[bone, copy] : copies) {
+                       from.insert(bone);
+                     }
+                     Layer &owner = *layer_find(*C.document, id);
+                     const std::vector<std::string> own = bones_own_actions(owner, from);
+                     Layer source = bones_actions_source(*C.document, owner, own);
+                     bones_actions_copy(*C.document, owner, source, copies, own, copied);
                    }
-                   const std::vector<std::string> own = bones_own_actions(armature, copied);
-                   Layer source = bones_actions_source(*C.document, armature, own);
-                   bones_actions_copy(*C.document, armature, source, copies, own);
                  }
                  /* A move given (the drag ended, or adjusted afterwards): made here, so Duplicate stays the last
                   * operation and its Keyframes can be changed. Else the drag starts. */
@@ -5644,12 +6065,12 @@ void rig_operators_register()
                    if (!b.selected || b.id == parent_id) {
                      continue;
                    }
-                   if (b.outer_bone != 0) {
-                     bone_outer_parent_clear(armature, b);
-                   }
                    if (bone_is_descendant(armature, parent_id, b.id)) {
                      report_banner(ReportType::Warning, "A bone can't hang from one of its children: " + b.name);
                      continue;
+                   }
+                   if (b.outer_bone != 0) {
+                     bone_outer_parent_clear(armature, b);
                    }
                    const BonePose *self = bone_pose_find(poses, b.id);
                    const BonesRestKeep kept(armature, b.id);
@@ -5746,7 +6167,7 @@ void rig_operators_register()
    * actions play from the same turns; other bones left out keep where they rest. */
   const OpProperty keep_rest_property = op_bool_property(
       "keep_animation", "Keep Animation",
-      "Key points back so every action's keyed frames look as they did", "1");
+      "Key points back so every action's keyed frames look as they did, and carry the saved poses along", "1");
   for (const auto &[idname, name, selected_only] :
        {std::tuple{"armature.apply_pose_as_rest", "Apply Pose as Rest Pose", false},
         std::tuple{"armature.apply_selected_as_rest", "Apply Selected as Rest Pose", true}})
@@ -5790,6 +6211,47 @@ void rig_operators_register()
               rest[b.id] = {position, angle};
             }
           }
+          /* What a driver goes on setting stays out too, or it would come on top of a rest that has it already. Not what it
+           * set only because of a turn that is in the rest now: it reads turns from the rest, so that goes from its own. */
+          std::vector<std::string> driven_bones;
+          const auto driven = [&](const Bone &b, const char *path, int component) {
+            const Driver *d = driver_find(doc, DriverRef{armature->id, "bones[\"" + b.name + "\"]." + path, component});
+            return d && d->error.empty();
+          };
+          if (doc.frame_current != 0 && !doc.drivers.empty()) {
+            Document after = doc;
+            Layer &rig = *layer_find(after, armature->id);
+            for (Bone &b : rig.bones) {
+              if (const auto it = rest.find(b.id); it != rest.end()) {
+                b.turn -= it->second.second - b.setup_angle;
+                b.transform = b.transform - rotate(it->second.first - b.setup_position, -b.setup_angle);
+                bone_values_from_changes(b);
+              }
+            }
+            drivers_evaluate(after);
+            for (const Bone &b : armature->bones) {
+              const auto it = rest.find(b.id);
+              const bool turn = driven(b, "angle", -1), x = driven(b, "position", 0), y = driven(b, "position", 1);
+              if (it == rest.end() || (!turn && !x && !y)) {
+                continue;
+              }
+              const Bone &then = *bone_find(rig, b.id);
+              const float goes_on = turn ? then.turn - b.angle_keys.from_action_bones : 0.0f;
+              const float2 moves_on{x ? then.transform.x - b.position_keys.from_action_bones.x : 0.0f,
+                                    y ? then.transform.y - b.position_keys.from_action_bones.y : 0.0f};
+              if (std::fabs(goes_on) < 1e-6f && length(moves_on) < 1e-6f) {
+                continue;
+              }
+              driven_bones.push_back(b.name);
+              it->second.second -= goes_on;
+              /* (One a driver slides keeps its whole rest: it slides along that, so turned it would go another way.) */
+              if (length(moves_on) >= 1e-6f ||
+                  (length(it->second.first - b.setup_position) <= 1e-6f && std::fabs(it->second.second - b.setup_angle) <= 1e-6f))
+              {
+                rest.erase(it);
+              }
+            }
+          }
           /* A bone Copy Angle or Copy Position (Follow Move) moves rests as it shows: what they add as their targets'
            * rests move comes into its own rest (bone_copy_shift), its keys staying as they are. */
           {
@@ -5817,9 +6279,33 @@ void rig_operators_register()
               rest[id] = r;
             }
           }
+          /* What the status bar says of it, at the end. */
+          std::vector<std::string> said;
+          /* The fixes with a line to play along now: one whose pose is the rest after has none. */
+          const auto fixes_playing = [&doc](const Layer &rig) {
+            std::vector<std::string> names;
+            for (const BoneFix &fix : rig.bone_fixes) {
+              if (bone_fix_has_line(rig, fix, doc.action == fix.name && doc.action_layer == rig.id)) {
+                names.push_back(fix.name);
+              }
+            }
+            return names;
+          };
+          const std::vector<std::string> fixes_before = fixes_playing(*armature);
           if (left_action_bones > 0) {
-            report(ReportType::Info, std::to_string(left_action_bones) + (left_action_bones == 1 ? " action bone keeps" : " action bones keep") +
-                                         " its rest, so its actions play from the same turns");
+            said.push_back(std::to_string(left_action_bones) + (left_action_bones == 1 ? " action bone keeps" : " action bones keep") +
+                           " its rest, so its actions play from the same turns");
+          }
+          if (!driven_bones.empty()) {
+            std::string names;
+            for (const std::string &name : driven_bones) {
+              names += (names.empty() ? "" : ", ") + name;
+            }
+            said.push_back("What drivers set stays out of " + names + "'s rest");
+          }
+          if (rest.empty() && !driven_bones.empty()) {
+            report(ReportType::Warning, said.back() + ", and nothing else is posed");
+            return OpStatus::Cancelled;
           }
           if (rest.empty()) {
             report(ReportType::Warning, only_selected ? "The selected bones are at rest already" : "The bones are at rest already");
@@ -5851,7 +6337,28 @@ void rig_operators_register()
           /* (A frame-by-frame layer's drawings have no keys to be kept with: each is bent with the setup below.) */
           std::vector<uint64_t> keyed = drawings;
           std::erase_if(keyed, [&](uint64_t id) { return layer_find(doc, id)->frame_by_frame; });
+          /* (Without what springs add: they swing by the new rest, and points keyed against that would bend.) */
+          doc.springs_still = keep;
           const DrawingsShownAll kept = keep ? drawings_shown_capture_all(doc, keyed) : DrawingsShownAll();
+          /* The timelines ("" the main one) with a pose on frame 0: every bone has its place in it, those without keys there too. */
+          std::set<std::string> begin_posed;
+          for (const Bone &b : armature->bones) {
+            const auto add = [&](const auto &ch) {
+              const auto begins = [](const auto &keys) { return !keys.empty() && keys.front().frame == 0 && keys.front().posed; };
+              if (begins(ch.keys)) {
+                begin_posed.insert(doc.action);
+              }
+              for (const auto &[action, keys] : ch.actions) {
+                if (action != doc.action && begins(keys)) {
+                  begin_posed.insert(action);
+                }
+              }
+            };
+            add(b.position_keys);
+            add(b.angle_keys);
+            add(b.scale_keys);
+          }
+          PosesCarried saved_poses(doc, keep ? keyed : std::vector<uint64_t>());
           SetupSnapshot before = setup_snapshot(doc, {armature_id});
           /* Rig changes are made on the setup frame of the mainline. */
           const std::string was_action = doc.action;
@@ -5880,7 +6387,7 @@ void rig_operators_register()
           {
             std::vector<std::string> timelines = {""};
             for (const std::string &action : armature->actions) {
-              if (!action_adds(*armature, action) && !bone_fix_find(*armature, action)) {
+              if (!action_adds_or_plays(doc, *armature, action) && !bone_fix_find(*armature, action)) {
                 timelines.push_back(action);
               }
             }
@@ -6158,7 +6665,10 @@ void rig_operators_register()
           }
           animation_record(doc);
           setup_snapshot_hang(doc, before);
-          keep_poses(doc, before);
+          keep_poses(doc, before, true); /* (What has no keys is held below.) */
+          if (keep) {
+            saved_poses.bones(before);
+          }
           /* A timeline without keys for a bone shows it at rest: where the rest moved, it gets one key
            * (frame 1 on) holding the old rest, so it shows as it did. */
           const std::map<uint64_t, SetupSnapshot::BoneSetup> &was_setups = before.layers.front().bones;
@@ -6171,20 +6681,34 @@ void rig_operators_register()
             const auto &[was_position, was_angle] = old_rest[b.id];
             const float turn = was_angle + was_setups.at(b.id).hung - b.setup_angle + copied.angle;
             const float2 transform = rotate(was_position + copied.position - b.setup_position, -b.setup_angle);
+            /* (The pose on frame 0 alone is one too: keep_poses has it where it was, on every frame after.) */
             const auto posed = [](const auto &keys) {
-              return std::any_of(keys.begin(), keys.end(), [](const auto &k) { return k.frame != 0; });
+              return std::any_of(keys.begin(), keys.end(), [](const auto &k) { return k.frame != 0 || k.posed; });
             };
             const auto hold = [&](auto &ch, auto value, bool needed) {
               if (!needed) {
                 return;
               }
+              const auto begin = [&](auto &keys) {
+                if (keys.empty() || keys.front().frame != 0) {
+                  keys.emplace(keys.begin());
+                }
+                if (!keys.front().posed) {
+                  keys.front().posed = true;
+                  keys.front().value = value;
+                  keys.front().rest = {};
+                }
+              };
               if (!posed(ch.keys)) {
                 ch.set_key(0, decltype(value){});
                 ch.set_key(1, value);
               }
+              if (keep && begin_posed.contains("")) {
+                begin(ch.keys);
+              }
               for (const std::string &action : armature->actions) {
                 /* (Nor a fix: it adds its keys as their change from the setup, nothing where it has none.) */
-                if (action_adds(*armature, action) || bone_fix_find(*armature, action)) {
+                if (action_adds_or_plays(doc, *armature, action) || bone_fix_find(*armature, action)) {
                   continue;
                 }
                 auto &keys = ch.actions[action];
@@ -6193,6 +6717,9 @@ void rig_operators_register()
                   keys.emplace_back();
                   keys.back().frame = 1;
                   keys.back().value = value;
+                }
+                if (keep && begin_posed.contains(action)) {
+                  begin(keys);
                 }
               }
             };
@@ -6261,6 +6788,28 @@ void rig_operators_register()
           animation_sync(doc);
           if (keep) {
             drawings_shown_keep_all(doc, kept, true);
+            animation_sync(doc);
+            if (const int carried = saved_poses.finish(); carried > 0) {
+              said.push_back(std::to_string(carried) + (carried == 1 ? " saved pose goes" : " saved poses go") +
+                             " with the new rest, to look the same");
+            }
+            doc.springs_still = false;
+            animation_sync(doc);
+          }
+          std::vector<std::string> stopped = fixes_before;
+          for (const std::string &name : fixes_playing(*layer_find(doc, armature_id))) {
+            std::erase(stopped, name);
+          }
+          if (!stopped.empty()) {
+            said.push_back((stopped.size() == 1 ? "The fix " : "The fixes ") + names_joined(stopped) +
+                           (stopped.size() == 1 ? " stops playing: its pose is the rest now" : " stop playing: their poses are the rest now"));
+          }
+          if (!said.empty()) {
+            std::string text = said.front();
+            for (size_t i = 1; i < said.size(); i++) {
+              text += ". " + said[i];
+            }
+            report(ReportType::Info, text);
           }
           return OpStatus::Finished;
         },
@@ -7453,10 +8002,11 @@ void rig_operators_register()
                      const std::string other = bone_mirror_name(src->name);
                      const uint64_t parent = src->parent ? bone_mirror_id(armature, src->parent) : 0;
                      const BonePose *pp = bone_pose_find(poses, parent);
-                     const Transform2D parent_setup = pp ? pp->setup : Transform2D();
                      Bone copy = *src;
                      copy.name = other;
                      copy.parent = parent;
+                     bone_outer_mirror(*C.document, armature, copy);
+                     const Transform2D parent_setup = pp ? pp->setup : bone_outer_frame(copy, true);
                      bone_select(copy, false);
                      copy.connected = src->connected && parent != 0;
                      copy.position_keys = Channel<float2>::traced_place();
@@ -7540,6 +8090,7 @@ void rig_operators_register()
                        /* The other side exists: move it to match, keeping its id and bindings. */
                        changed = true;
                        existing->parent = copy.parent;
+                       bone_outer_copy(*existing, copy);
                        existing->position = copy.position;
                        existing->angle = copy.angle;
                        existing->length = copy.length;
@@ -7867,90 +8418,7 @@ void rig_operators_register()
                    C.undo_name = "Apply Bevel";
                    return OpStatus::Finished;
                  }
-                 for (const MergeTarget &t : m.merge_targets) {
-                   if (const Layer *target = layer_find(doc, t.layer); target && target->frame_by_frame && target->id != layer.id) {
-                     report(ReportType::Warning, target->name + " is Frame by Frame: a Boolean that changes with its drawings "
-                                                                "can't be applied");
-                     return OpStatus::Cancelled;
-                   }
-                 }
-                 /* The setup drawings, where the layers are. */
-                 std::vector<VectorDrawing> drawings;
-                 const std::vector<MergeSource> sources = merge_sources(doc, layer, m, false, true, drawings);
-                 /* What the others give, as merge_mark_taken has it: a layer of fills takes the fills, one of lines the lines. */
-                 bool takes_fill = false, takes_line = false;
-                 frame_drawings_each_shown(layer, [&] {
-                   const auto look = std::find_if(layer.drawing.shapes.begin(), layer.drawing.shapes.end(), [&](const Shape &s) {
-                     return !s.hidden && merge_takes_shape(layer.drawing, s, m.merge_shapes);
-                   });
-                   if (look != layer.drawing.shapes.end()) {
-                     takes_fill = takes_fill || look->has_fill;
-                     takes_line = takes_line || look->has_outline;
-                   }
-                 });
-                 bool merged = false;
-                 frame_drawings_each_shown(layer, [&] {
-                   merged = drawing_merge_apply(layer.drawing, m.merge_shapes, sources) || merged;
-                 });
-                 if (!merged) {
-                   report(ReportType::Warning, "The layer has no shape going all the way round to merge into");
-                   return OpStatus::Cancelled;
-                 }
-                 /* Targets that drew lines of their own (Use Parent Line off): baked in, their edges take the layer's, as an
-                  * applied sub shape's do. (A layer without a line leaves the target its own.) */
-                 std::string own_lines;
-                 int own_count = 0;
-                 for (const MergeTarget &t : m.merge_targets) {
-                   const Layer *target = t.use_parent_line || !takes_line ? nullptr : layer_find(doc, t.layer);
-                   if (!target || target->type != LayerType::Vector || !merge_target_acts(doc, t)) {
-                     continue;
-                   }
-                   const std::vector<Shape> &shapes = target->drawing.shapes;
-                   if (std::any_of(shapes.begin(), shapes.end(), [&](const Shape &s) {
-                         return s.has_outline && merge_takes_shape(target->drawing, s, t.shapes);
-                       }))
-                   {
-                     own_lines += (own_count++ > 0 ? ", " : "") + target->name;
-                   }
-                 }
-                 /* The shapes it took in leave their layers (their points and curves stay), but for the fill or line it didn't
-                  * take, which goes on showing there. */
-                 for (size_t i = 0; i < m.merge_targets.size(); i++) {
-                   Layer *target = layer_find(doc, m.merge_targets[i].layer);
-                   if (!target || target->id == layer.id || target->type != LayerType::Vector ||
-                       !merge_target_acts(doc, m.merge_targets[i]))
-                   {
-                     continue;
-                   }
-                   VectorDrawing &d = target->drawing;
-                   std::set<uint64_t> gone;
-                   for (Shape &s : d.shapes) {
-                     if (!merge_takes_shape(d, s, m.merge_targets[i].shapes)) {
-                       continue;
-                     }
-                     s.has_fill = s.has_fill && !takes_fill;
-                     s.has_outline = s.has_outline && !takes_line;
-                     if (!s.has_fill && !s.has_outline) {
-                       gone.insert(s.id);
-                     }
-                   }
-                   std::erase_if(d.shapes, [&](const Shape &s) { return gone.count(s.id) > 0; });
-                 }
-                 layer.modifiers.erase(layer.modifiers.begin() + index);
-                 bool moves = layer_points_keyed(layer);
-                 for (const MergeTarget &t : m.merge_targets) {
-                   const Layer *target = layer_find(doc, t.layer);
-                   moves = moves || (target && (layer_points_keyed(*target) || layer_moves(*target)));
-                 }
-                 if (moves) {
-                   report(ReportType::Warning, "Applied as on frame 0: the frames where the layers move may look different now");
-                 }
-                 if (own_count > 0) {
-                   report(ReportType::Warning, "Applied: " + own_lines + (own_count == 1 ? "'s own line" : "'s own lines") +
-                                                   " went, the edges take the parent's line");
-                 }
-                 C.undo_name = "Apply Boolean";
-                 return OpStatus::Finished;
+                 return boolean_apply(C, layer.id, index);
                });
   rig_operator("object.modifier_duplicate", "Duplicate Modifier",
                "Duplicate a modifier (Shift D)",

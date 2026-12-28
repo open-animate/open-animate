@@ -15,6 +15,7 @@
 #include "core/log.hh"
 #include "core/number_text.hh"
 #include "core/profile.hh"
+#include "data/bones.hh"
 #include "data/document.hh"
 #include "ops/edit_ops.hh"
 #include "ops/stretch_sync.hh"
@@ -142,7 +143,7 @@ bool motion_path_of_channel(Context &C, const Layer &layer, const std::string &p
   t.layer = layer.id;
   bool position = false;
   if (path.rfind("bones[\"", 0) == 0) {
-    const size_t close = path.find("\"]", 7);
+    const size_t close = bone_path_name_end(path);
     if (close == std::string::npos) {
       return false;
     }

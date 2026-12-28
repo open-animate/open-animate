@@ -21,6 +21,13 @@ struct ColorPickerResult {
   bool changed = false;
   /* The edit has ended: the picker closed with the colour changed and kept. Not with Esc, which leaves nothing to undo. */
   bool finished = false;
+  /* That change put back the colour it opened with (Esc, or Original). */
+  bool given_back = false;
+  /* Only its Alpha has changed since it opened. */
+  bool alpha_only = false;
+  /* The colour was changed by something else (undo, another thing picked): the edit goes on from that one, which Esc now
+   * puts back. */
+  bool began_again = false;
   /* Its eyedropper was clicked (the picker is closed). */
   bool eyedropper = false;
 };
@@ -29,6 +36,8 @@ ColorPickerResult color_picker_draw(const char *popup, float rgba[4], bool alpha
 
 /* A colour picked some other way (the eyedropper, a hex typed beside a swatch) goes with the last ones. */
 void color_picker_recent_add(const float rgba[4], bool alpha);
+/* Whether a picker began again this frame (ColorPickerResult::began_again). */
+bool color_picker_began_again();
 /* Once a frame: a picker whose swatch is gone keeps its colour. */
 void color_picker_frame_end();
 
@@ -39,6 +48,8 @@ void color_picker_place_add(const std::string &name, ImVec2 min, ImVec2 max);
 bool color_picker_is_open();
 /* Whether the picker open has changed its colour since it opened (or since that was undone): an edit with no step yet. */
 bool color_picker_changed();
+/* Whether a picker went with its swatch since last asked, its colour changed and without an undo step yet. */
+bool color_picker_step_take();
 /* That edit has its step now. */
 void color_picker_stepped();
 std::string color_picker_page();

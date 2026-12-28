@@ -882,13 +882,13 @@ bool shown_apply(const ShownStroke &s, Document &doc, const std::set<uint64_t> *
         }
         layer = layer_find(doc, s.layers.front());
         if (layer && layer->mirror_x) {
-          layer_mirror_new_geometry(doc, layer->id, before);
+          layer_mirror_new_geometry(doc, layer->id, before, edits_go_into_setup(doc));
         }
       }
       else if (layer->mirror_x) {
         /* Its image, made as the PC makes it when the stroke is done. */
         layer->drawing = std::move(drawing);
-        layer_mirror_new_geometry(doc, layer->id, before);
+        layer_mirror_new_geometry(doc, layer->id, before, edits_go_into_setup(doc));
       }
       else {
         layer->drawing = std::move(drawing);
@@ -2111,6 +2111,7 @@ json handle(const json &m)
     }
     else {
       r.set_show_guides(m.value("guides", !background));
+      r.set_over_page(true);
       r.set_wait_for_media(true);
       r.set_solid(solid, sh.solid_line_art);
       r.set_glaze_plain(solid);

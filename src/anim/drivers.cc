@@ -402,7 +402,7 @@ Setting setting_find(Document &doc, uint64_t layer_id, const std::string &path)
     return {};
   }
   if (path.rfind("bones[\"", 0) == 0) {
-    const size_t end = path.find("\"].");
+    const size_t end = bone_path_name_end(path, "\"].");
     if (end == std::string::npos) {
       return {};
     }
@@ -457,8 +457,16 @@ bool slot_find(Document &doc, const DriverRef &ref, Slot *r_slot)
     if (ref.component < 0 || ref.component > 3) {
       return false;
     }
-    float *parts[4] = {&c->r, &c->g, &c->b, &c->a};
-    r_slot->value = parts[ref.component];
+    r_slot->value = &color_part(*c, size_t(ref.component));
+    /* With keys as well, what the driver sets is as evaluated: no edit to key. */
+    std::string what;
+    if (Shape *shape = shape_find(doc, ref.layer, ref.path, &what)) {
+      ColorKeys &keys = what == ".fill" ? shape->fill_color_keys : shape->line_color_keys;
+      if (!keys.blank()) {
+        Channel<float> &ch = keys[size_t(ref.component)];
+        *r_slot = {r_slot->value, &ch.last, &ch.has_last, &ch.from_action_bones};
+      }
+    }
     return true;
   }
   Layer *layer = layer_find(doc, ref.layer);
@@ -724,7 +732,7 @@ static int bone_pose_part(const std::string &path)
   if (path.rfind("bones[\"", 0) != 0) {
     return 0;
   }
-  const size_t end = path.find("\"].");
+  const size_t end = bone_path_name_end(path, "\"].");
   const std::string rest = end == std::string::npos ? std::string() : path.substr(end + 3);
   return rest == "position" ? 1 : rest == "angle" ? 2 : rest == "scale" ? 3 : 0;
 }
@@ -809,7 +817,7 @@ static void channel_value_applied(Document &doc, const DriverRef &target)
   if (target.path.rfind("bones[\"", 0) != 0) {
     return;
   }
-  const size_t end = target.path.find("\"].");
+  const size_t end = bone_path_name_end(target.path, "\"].");
   if (end == std::string::npos) {
     return;
   }
@@ -995,7 +1003,7 @@ static bool ref_follow(Document &doc, DriverRef &ref)
   }
   std::string &path = ref.path;
   if (path.rfind("bones[\"", 0) == 0) {
-    const size_t end = path.find("\"]");
+    const size_t end = bone_path_name_end(path);
     if (end == std::string::npos) {
       return true;
     }
@@ -1016,7 +1024,7 @@ static bool ref_follow(Document &doc, DriverRef &ref)
       }
       ref.bone = bone->id;
     }
-    const size_t at = path.find("\"].constraints[");
+    const size_t at = bone_path_name_end(path, "\"].constraints[");
     return at == std::string::npos || follow_item(bone->constraints, ref, ref.item, at + 3, "constraints[");
   }
   if (path.rfind("modifiers[", 0) == 0) {
@@ -1231,6 +1239,36 @@ static void field_key_set(Document &doc, const DriverRef &ref, int frame, float 
     }
     ch.vector->set_key(frame, v);
   }
+}
+
+/* A key brought along on a link's side driven, put into the property read as `value`: it plays as it did (its interpolation, hold
+ * and timing). A key there already of two numbers, whose other isn't linked with the same place, keeps its own. */
+static void field_key_brought(Document &doc, const DriverRef &from, const DriverRef &onto, int frame, float value)
+{
+  Layer *layer = layer_find(doc, onto.layer), *source = layer_find(doc, from.layer);
+  ChannelRef there, here;
+  const bool found = layer && source && layer_channel(*layer, onto.path, &there) && layer_channel(*source, from.path, &here);
+  bool own = false;
+  if (found && there.vector && there.vector->key_at(frame)) {
+    const Driver *other = driver_find(doc, DriverRef{from.layer, from.path, 1 - from.component});
+    own = !other || !other->two_way || other->vars.size() != 1 || other->vars.front().source.layer != onto.layer ||
+          other->vars.front().source.path != onto.path;
+  }
+  field_key_set(doc, onto, frame, value);
+  if (!found || own) {
+    return;
+  }
+  const auto plays_as = [&](auto *channel, const auto *key) {
+    if (auto *made = channel && key ? channel->key_at(frame) : nullptr) {
+      key_settings_apply(*made, key_settings(*key));
+      made->timing = key->timing;
+    }
+  };
+  const auto put = [&](const auto *key) {
+    plays_as(there.scalar, key);
+    plays_as(there.vector, key);
+  };
+  here.scalar ? put(std::as_const(*here.scalar).key_at(frame)) : put(std::as_const(*here.vector).key_at(frame));
 }
 
 /* A layer's timeline being edited: its bone group's open action, or its own (""), as for all outside that group. */
@@ -1489,7 +1527,7 @@ static std::string action_bone_action_of(Document &doc, const DriverRef &ref)
     return "";
   }
   const Layer *layer = layer_find(doc, ref.layer);
-  const size_t end = ref.path.find("\"].");
+  const size_t end = bone_path_name_end(ref.path, "\"].");
   if (!layer || end == std::string::npos) {
     return "";
   }
@@ -1802,6 +1840,33 @@ static void side_read_key_shown(Document &doc, const DriverRef &source)
   layer_toggle_keys(*layer, {source.path}, doc.frame_current, 1);
 }
 
+std::string driver_two_way_halves_start(Document &doc, uint64_t layer, const std::vector<std::string> *paths)
+{
+  std::string names;
+  if (doc.frame_current == 0) {
+    return names;
+  }
+  for (const Driver &d : doc.drivers) {
+    if (!d.two_way || d.vars.size() != 1 || d.target.layer != layer || two_way_keys_elsewhere(doc, d) ||
+        (paths && std::find(paths->begin(), paths->end(), d.target.path) == paths->end()) ||
+        !half_key(doc, d.target, doc.frame_current))
+    {
+      continue;
+    }
+    const DriverRef source = d.vars.front().source;
+    Layer *read = layer_find(doc, source.layer);
+    ChannelRef ch;
+    if (!read || !layer_channel(*read, source.path, &ch) || !layer_keys_editable(doc, source.layer) ||
+        (ch.scalar ? ch.scalar->animated() : ch.vector->animated()))
+    {
+      continue;
+    }
+    side_read_key_shown(doc, source);
+    names += (names.empty() ? "" : ", ") + driver_ref_label(doc, source);
+  }
+  return names;
+}
+
 TwoWayKeys::TwoWayKeys(const Document &doc)
 {
   Document &d = const_cast<Document &>(doc);
@@ -1847,7 +1912,7 @@ void TwoWayKeys::finish(Document &doc) const
       ChannelRef ch;
       if (value != *ts.value) {
         /* A value brought along (pasted). */
-        field_key_set(doc, source, frame, d->source_rest + (value - d->target_rest) / k);
+        field_key_brought(doc, target, source, frame, d->source_rest + (value - d->target_rest) / k);
         continue;
       }
       if (frame == doc.frame_current && layer && layer_channel(*layer, source.path, &ch)) {
@@ -1895,6 +1960,78 @@ void TwoWayKeys::finish(Document &doc) const
       side_read_key_shown(doc, source);
     }
   }
+}
+
+std::string driver_two_way_pasted(Document &doc, const std::vector<PastedChannel> &pasted)
+{
+  std::string from, onto;
+  int links = 0;
+  for (const PastedChannel &on : pasted) {
+    for (const int part : {-1, 0, 1}) {
+      const Driver *d = driver_find(doc, DriverRef{on.layer, on.path, part});
+      if ((part >= 0 && (on.by_link >> part & 1)) || !d || !d->two_way || d->vars.size() != 1) {
+        continue;
+      }
+      /* (Linked whole, its keys go there as with any edit, TwoWayKeys: here only so that one worth what shows now goes too.) */
+      const bool whole = two_way_keys_elsewhere(doc, *d);
+      const DriverRef source = d->vars.front().source;
+      Layer *layer = layer_find(doc, on.layer), *read = layer_find(doc, source.layer);
+      ChannelRef ch, there;
+      const float k = link_factor(*d);
+      /* (Timelines of their own: what is pasted in an action isn't put into the keys of a layer outside it.) */
+      if (std::fabs(k) < 1e-9f || !layer || !read || !layer_channel(*layer, on.path, &ch) || (!ch.vector && !whole) ||
+          !layer_channel(*read, source.path, &there) || timeline_open_of(doc, on.layer) != timeline_open_of(doc, source.layer))
+      {
+        continue;
+      }
+      /* The keys pasted onto the property read itself stay as pasted. */
+      const auto pasted_there = [&](int frame) {
+        if (std::none_of(pasted.begin(), pasted.end(),
+                         [&](const PastedChannel &p) { return p.layer == source.layer && p.path == source.path; }))
+        {
+          return false;
+        }
+        const auto picked = [&](const auto *channel) {
+          const auto *key = channel ? channel->key_at(frame) : nullptr;
+          return key && key->selected;
+        };
+        return picked(there.vector) || picked(there.scalar);
+      };
+      std::vector<std::pair<int, float>> brought;
+      bool older = false;
+      const auto gather = [&](const auto &keys) {
+        for (const auto &key : keys) {
+          if (key.selected && key.frame != 0) {
+            brought.push_back({key.frame, component_of(key.value, part)});
+          }
+          older = older || (!key.selected && key.frame != 0);
+        }
+      };
+      ch.scalar ? gather(ch.scalar->keys) : gather(ch.vector->keys);
+      if (whole && older) {
+        /* Keys of an older file's, from before it was linked: left as they are. */
+        continue;
+      }
+      bool went = false;
+      for (const auto &[frame, shown] : brought) {
+        if (pasted_there(frame)) {
+          continue;
+        }
+        const float value = d->source_rest + (shown - d->target_rest) / k;
+        field_key_brought(doc, DriverRef{on.layer, on.path, part}, source, frame,
+                          source.path == "opacity" ? std::clamp(value, 0.0f, 1.0f) : value);
+        went = !whole;
+      }
+      if (went) {
+        links++;
+        from = driver_ref_label(doc, d->target);
+        onto = driver_ref_label(doc, source);
+      }
+    }
+  }
+  return links == 0 ? "" :
+         links == 1 ? "What was pasted into " + from + " went to " + onto + ", which it is 2-Way Linked with" :
+                      "What was pasted into " + std::to_string(links) + " linked numbers went to what they are 2-Way Linked with";
 }
 
 /* An edit made to the driven side of a two-way link (its value no longer what the link last gave it)

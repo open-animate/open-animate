@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@
 #include "imgui_internal.h"
 #include "imgui_stdlib.h"
 
+#include "data/color_pick.hh"
 #include "data/document.hh"
 #include "data/material.hh"
 #include "data/text.hh"
@@ -127,6 +129,28 @@ static void field_range_keep(uint64_t layer, int from, int to, bool all)
   g_field.frame = g.FrameCount;
 }
 
+/* The text as it was when the drag or the colour picker in use began, and as a change through it last left it: each change is
+ * made on the first, so the letters picked keep their own values when it is given up, and their colours when only Alpha
+ * changes. */
+struct TextRest {
+  uint64_t layer = 0;
+  TextSettings was, now;
+  /* The looks of the shared materials its letters have, as they were then too. */
+  std::map<uint64_t, Style> looks;
+};
+static TextRest g_rest;
+
+static std::map<uint64_t, Style> looks_of(const Document &doc, const TextSettings &text)
+{
+  std::map<uint64_t, Style> looks;
+  for (const TextRun &run : text.runs) {
+    if (const Material *material = run.material ? material_find(doc, run.material) : nullptr) {
+      looks.emplace(material->id, material->style);
+    }
+  }
+  return looks;
+}
+
 bool text_panel_hovered()
 {
   const ImGuiWindow *hovered = ImGui::GetCurrentContext()->HoveredWindow;
@@ -200,6 +224,35 @@ void properties_text_tab(Context &C)
       C.undo->push(undo_name, doc);
     }
   };
+  const auto rest_here = [&] { g_rest = {layer_id, layer.text, layer.text, looks_of(doc, layer.text)}; };
+  if (g_rest.layer != layer_id || !(g_rest.now == layer.text) ||
+      (ImGui::GetCurrentContext()->ActiveId == 0 && ImGui::GetCurrentContext()->OpenPopupStack.empty() &&
+       (!(g_rest.was == layer.text) || g_rest.looks != looks_of(doc, layer.text))))
+  {
+    rest_here();
+  }
+  /* A value's change is over: the next one, which Tab goes to at once, is made on the text as it is now. (The colour picker's is
+   * over only as it closes.) */
+  const auto done = [&](const char *undo_name) {
+    C.undo->push(undo_name, doc);
+    if (ImGui::GetCurrentContext()->OpenPopupStack.empty()) {
+      rest_here();
+    }
+  };
+  /* The same while a value is dragged, typed or picked: `put` on each run, none where the value is `same` as the one it began with. */
+  const auto restyle_live = [&](bool same, auto &&put) {
+    layer.text = g_rest.was;
+    if (!same) {
+      for (TextRun *run : text_runs_between(layer.text, from, to)) {
+        put(*run);
+      }
+    }
+    text_tidy(layer.text);
+    document_sync_text(doc);
+    g_rest.now = layer.text;
+  };
+  const int rest_index = text_run_at(g_rest.was, from < to ? from + 1 : from);
+  const TextRun rest = g_rest.was.runs.empty() ? TextRun() : g_rest.was.runs[size_t(rest_index)];
   const bool part = from != 0 || to != text_length(layer.text);
   if (ui_panel_begin("Font", part ? "Font: the selected letters" : "Font", 0u)) {
     ui_row("Font", [&](float width) {
@@ -243,10 +296,10 @@ void properties_text_tab(Context &C)
       float size = shown.size;
       ImGui::SetNextItemWidth(width);
       if (ui_drag_float("##size", &size, 0.001f, 0.001f, 100.0f, "%.3f")) {
-        restyle("Text Size", false, [&](TextRun &r) { r.size = std::max(size, 1e-4f); });
+        restyle_live(size == rest.size, [&](TextRun &r) { r.size = std::max(size, 1e-4f); });
       }
       if (ImGui::IsItemDeactivatedAfterEdit()) {
-        C.undo->push("Text Size", doc);
+        done("Text Size");
       }
     });
     ui_panel_end();
@@ -292,28 +345,33 @@ void properties_text_tab(Context &C)
     });
     ui_group_gap();
     /* A shared look changes its material, so every shape and text using it changes too. */
-    const auto set_look = [&](const char *undo_name, bool finished, auto &&change) {
+    const auto set_look = [&](bool same, auto &&change) {
       if (Material *m = shown.material ? material_find(doc, shown.material) : nullptr) {
-        Style style = m->style;
-        change(style);
+        const auto was = g_rest.looks.find(m->id);
+        Style style = was != g_rest.looks.end() ? was->second : m->style;
+        if (!same) {
+          change(style);
+        }
         material_set_style(doc, *m, style);
-        restyle(undo_name, finished, [&](TextRun &r) {
+        restyle_live(same, [&](TextRun &r) {
           if (r.material == m->id) {
             r.style = style;
           }
         });
       }
       else {
-        restyle(undo_name, finished, [&](TextRun &r) { change(r.style); });
+        restyle_live(same, [&](TextRun &r) { change(r.style); });
       }
     };
     float fill[4] = {shown.style.fill.r, shown.style.fill.g, shown.style.fill.b, shown.style.fill.a};
     bool finished = false;
     if (ui_color(C, "Fill Color", fill, &finished)) {
-      set_look("Text Fill Color", false, [&](Style &s) { s.fill = {fill[0], fill[1], fill[2], fill[3]}; });
+      const Color now = {fill[0], fill[1], fill[2], fill[3]};
+      const bool alpha = ui_color_edit_alpha_only();
+      set_look(ui_color_edit_given_back(), [&](Style &s) { s.fill = color_taken(s.fill, rest.style.fill, now, alpha); });
     }
     if (finished) {
-      C.undo->push("Text Fill Color", doc);
+      done("Text Fill Color");
     }
     const auto eyedropper_seen = [&](const char *label) {
       ImGui::PushID(label);
@@ -324,10 +382,12 @@ void properties_text_tab(Context &C)
     float line[4] = {shown.style.line.r, shown.style.line.g, shown.style.line.b, shown.style.line.a};
     finished = false;
     if (ui_color(C, "Line Color", line, &finished)) {
-      set_look("Text Line Color", false, [&](Style &s) { s.line = {line[0], line[1], line[2], line[3]}; });
+      const Color now = {line[0], line[1], line[2], line[3]};
+      const bool alpha = ui_color_edit_alpha_only();
+      set_look(ui_color_edit_given_back(), [&](Style &s) { s.line = color_taken(s.line, rest.style.line, now, alpha); });
     }
     if (finished) {
-      C.undo->push("Text Line Color", doc);
+      done("Text Line Color");
     }
     eyedropper_seen("Line Color");
     ui_group_gap();
@@ -335,10 +395,10 @@ void properties_text_tab(Context &C)
       float w = shown.style.line_width;
       ImGui::SetNextItemWidth(width);
       if (ui_drag_float("##line_width", &w, 0.0002f, 0.0f, 1.0f, "%.4f")) {
-        set_look("Text Line Width", false, [&](Style &s) { s.line_width = std::max(w, 0.0f); });
+        set_look(w == rest.style.line_width, [&](Style &s) { s.line_width = std::max(w, 0.0f); });
       }
       if (ImGui::IsItemDeactivatedAfterEdit()) {
-        C.undo->push("Text Line Width", doc);
+        done("Text Line Width");
       }
     });
     ui_panel_end();

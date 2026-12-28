@@ -86,8 +86,11 @@ struct ShelfState {
   bool focus_rename = false;
   bool rename_here = false;
   std::string rename_text;
+  int drawn = -1; /* The UI frame it was last drawn in. */
 };
 std::map<int, ShelfState> g_shelves;
+/* The UI frame a shelf last took the arrow keys in (asset_shelf_takes_arrows). */
+int g_arrows_frame = -2;
 /* The area of the shelf being drawn. */
 int g_shelf_area = 0;
 ShelfState &shelf_state()
@@ -1272,6 +1275,7 @@ static void switches_section(Area &area, Context &C)
    * F2 renames, Esc ends a scrub or preview. */
   bool key_preview = false;
   if (hovered_window && !ImGui::GetIO().WantTextInput && !order.empty()) {
+    g_arrows_frame = ImGui::GetFrameCount();
     int at = -1;
     for (int i = 0; i < int(order.size()); i++) {
       if (order[size_t(i)] == std::pair{shelf_state().focus_switch, shelf_state().focus_child}) {
@@ -1356,10 +1360,27 @@ static void switches_section(Area &area, Context &C)
 }
 
 
+void asset_shelf_preview_check(Context &C)
+{
+  for (auto &[area, shelf] : g_shelves) {
+    if (shelf.previewing && shelf.drawn != ImGui::GetFrameCount()) {
+      shelf.previewing = shelf.dragging = false;
+      switch_preview_clear();
+      switches_resolve(*C.document, C.document->frame_current);
+    }
+  }
+}
+
+bool asset_shelf_takes_arrows()
+{
+  return ImGui::GetFrameCount() - g_arrows_frame <= 1;
+}
+
 void asset_shelf_draw(Area &area, Context &C)
 {
   OANIM_PROFILE("asset_shelf_draw");
   g_shelf_area = area.id;
+  shelf_state().drawn = ImGui::GetFrameCount();
   Document &doc = *C.document;
   area_header_begin(area);
   /* Its sections, as tabs: what the switches show, the pose library, actions. */

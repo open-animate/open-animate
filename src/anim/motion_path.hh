@@ -694,6 +694,39 @@ bool motion_path_paste_allowed(const Document &doc, const MotionPathTarget &targ
 /* Pastes the copied path onto `target` (`flipped`: mirrored left to right, so moves across
  * and turns go the other way). Returns how many keys it set. */
 int motion_path_paste(Document &doc, const MotionPathTarget &target, PathPaste how, bool flipped);
+/* What an IK End's Keep Angle turns takes its way between its chain's keys from the bones' own values: which way each of those
+ * bones (its end bone's children, in a bone layer of their own too) points by them, on `frame` and on its own keys near it.
+ * Taken before a key of the chain is made or taken away there; after it, the bones are keyed to point so again (a new key of
+ * `type`), what they show on the path's other keys held. */
+struct IKWays {
+  int frame = 0;
+  std::vector<int> poses;
+  struct Bone {
+    uint64_t layer = 0;
+    size_t bone = 0;
+    std::vector<std::pair<int, float>> ways;
+  };
+  std::vector<Bone> bones;
+};
+IKWays ik_ways(const Document &doc, uint64_t armature, size_t i, int frame);
+void ik_ways_hold(Document &doc, const IKWays &was, KeyType type = KeyType::Key);
+/* The same of every pinned IK End in `layers` whose chain has no key on the frame shown, about to get one. */
+std::vector<IKWays> ik_ways_before_keys(const Document &doc, const std::vector<Layer *> &layers);
+/* Before keys are deleted in `layers`: their IK Ends' keyed poses, and the document, to hold the bones Keep Angle turns the way
+ * they pointed once the chain's keys on a frame (all, or one bone's) are gone and theirs are left (ik_keys_deleted, after it). */
+struct IKKeysBefore {
+  struct End {
+    uint64_t layer = 0;
+    size_t bone = 0;
+    std::vector<int> poses;
+    /* How many of its chain's channels are keyed on each. */
+    std::map<int, int> keyed;
+  };
+  std::vector<End> ends;
+  std::unique_ptr<Document> doc;
+};
+IKKeysBefore ik_keys_before_delete(const Document &doc, const std::vector<Layer *> &layers);
+void ik_keys_deleted(Document &doc, const IKKeysBefore &before);
 /* Convert to Control Point: that key taken out, a control point where it was (with the handles it had), so the path
  * keeps its shape and every dot stays on its frame: the stretch joining its neighbours made Custom, timed as they
  * went (holds and steps on 2s kept in its timing). Only its position key: a turn or size keyed there stays. */

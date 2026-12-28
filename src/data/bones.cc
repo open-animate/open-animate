@@ -13,8 +13,10 @@
 #include <optional>
 #include <set>
 
+#include "anim/bone_curve.hh"
 #include "anim/controller.hh"
 #include "anim/draw_order.hh"
+#include "anim/symmetrize_keys.hh"
 #include "core/profile.hh"
 #include "data/document.hh"
 
@@ -448,6 +450,21 @@ static std::vector<Bone> bones_keyed_at(const std::vector<Bone> &bones, int k)
 {
   std::vector<Bone> at = bones;
   for (Bone &b : at) {
+    /* An edit still going on isn't on the other frames: keyed as it ends, what was never keyed stays there as it was last taken
+     * in (one that will make no key is taken in as it goes, HungChildrenKeep::show_let_go). */
+    const auto taken = [](const auto &ch, const auto &value) { return !ch.animated() && ch.has_last && !(value == ch.last); };
+    if (taken(b.angle_keys, b.angle != b.setup_angle + b.turn ? b.angle - b.setup_angle : b.turn)) {
+      b.angle = b.setup_angle + b.angle_keys.last;
+    }
+    if (taken(b.position_keys, b.position != bone_position_from_transform(b, b.transform) ?
+                                   bone_transform_from_position(b, b.position) :
+                                   b.transform))
+    {
+      b.position = bone_position_from_transform(b, b.position_keys.last);
+    }
+    if (taken(b.scale_keys, b.scale)) {
+      b.scale = b.scale_keys.last;
+    }
     b.position = bone_position_at(b, k, false);
     b.angle = bone_angle_at(b, k, false);
     if (b.scale_keys.animated()) {
@@ -1221,7 +1238,8 @@ static std::vector<BonePose> bones_pose(const std::vector<Bone> &bones, bool set
     /* On frame 0 the bones are the setup pose, even mid-drag before the edit is recorded:
      * moving one there rigs, it doesn't move the artwork. */
     p.setup = setup_frame ? p.pose : parent_setup * bone_local(setup_position, setup_angle, setup_scale);
-    p.skin = p.pose * p.setup.inverted();
+    /* (At rest nothing moves with it, squashed flat on the frame shown or not.) */
+    p.skin = setup_frame ? Transform2D() : p.pose * p.setup.inverted();
     p.box_skin = p.skin;
     p.knob = p.pose;
     p.setup_head = p.setup.apply({0, 0});
@@ -1737,6 +1755,10 @@ static bool bone_unkeyed_here(const Bone &b, int frame)
   {
     return true;
   }
+  /* (Held where its keys have it by an edit around it: ik_points_hold_unkeyed.) */
+  if (b.angle_keys.unkeyed_edit.on) {
+    return true;
+  }
   if (b.angle_keys.animated() &&
       std::abs(wrap_pi(b.angle - b.angle_keys.from_action_bones - bone_angle_at(b, frame, false))) > EPS)
   {
@@ -1754,7 +1776,37 @@ static bool bone_unkeyed_here(const Bone &b, int frame)
 
 static std::vector<BonePose> bones_full_pose(const std::vector<Bone> &bones, bool setup_frame, int frame,
                                              const std::map<uint64_t, BoneDynamicsState> *dynamics,
-                                             bool with_pins = true, IKSolvedPose *r_solved = nullptr)
+                                             bool with_pins = true, IKSolvedPose *r_solved = nullptr);
+
+void bones_hang_still(std::vector<Bone> &bones)
+{
+  for (Bone &b : bones) {
+    if (b.outer_still) {
+      b.outer_pose = b.outer_still->pose;
+      b.outer_carry = b.outer_still->carry;
+      b.outer_flip = b.outer_still->flip;
+      b.outer_stretch = b.outer_still->stretch;
+      b.outer_still.reset();
+    }
+  }
+}
+
+/* The whole pose with no springs swaying the bones, nor those of a bone layer around them. */
+static std::vector<BonePose> bones_still_pose(std::vector<Bone> bones, int frame)
+{
+  bones_hang_still(bones);
+  return bones_full_pose(bones, false, frame, nullptr);
+}
+
+static bool bones_swayed(const std::vector<Bone> &bones, const std::map<uint64_t, BoneDynamicsState> *dynamics)
+{
+  return dynamics && (!dynamics->empty() ||
+                      std::any_of(bones.begin(), bones.end(), [](const Bone &b) { return b.outer_still.has_value(); }));
+}
+
+static std::vector<BonePose> bones_full_pose(const std::vector<Bone> &bones, bool setup_frame, int frame,
+                                             const std::map<uint64_t, BoneDynamicsState> *dynamics, bool with_pins,
+                                             IKSolvedPose *r_solved)
 {
   struct {
     const std::vector<Bone> &bones;
@@ -1818,6 +1870,33 @@ static std::vector<BonePose> bones_full_pose(const std::vector<Bone> &bones, boo
     ek.frame = k;
     return keyed_poses.emplace(k, bones_pose(bones_keyed_at(armature.bones, k), false, ek)).first->second;
   };
+  /* By bone: BonePose::kept. */
+  std::map<int, Transform2D> hung;
+  const bool swayed = bones_swayed(armature.bones, dynamics);
+  std::vector<BonePose> still;
+  /* A spring may move bone `i`: its own or one's above it, or one that a constraint of any of those follows. */
+  std::vector<char> looked(n, 0);
+  const auto may_sway = [&](auto &&self, int i) -> bool {
+    for (; i >= 0 && !looked[size_t(i)];) {
+      const Bone &b = armature.bones[size_t(i)];
+      looked[size_t(i)] = 1;
+      if (dynamics->contains(b.id) || b.outer_still) {
+        return true;
+      }
+      for (const BoneConstraint &c : b.constraints) {
+        if (!c.enabled || c.target == 0) {
+          continue;
+        }
+        const auto to = index.find(c.target);
+        if (to == index.end() || self(self, to->second)) {
+          return true;
+        }
+      }
+      const auto it = index.find(b.parent);
+      i = it == index.end() || it->second == i ? -1 : it->second;
+    }
+    return false;
+  };
   for (const PinnedPoint &pp : pinned) {
     const BoneConstraint &c = *pp.c;
     const std::vector<int> chain = ik_point_chain(armature.bones, index, pp.end);
@@ -1834,15 +1913,27 @@ static std::vector<BonePose> bones_full_pose(const std::vector<Bone> &bones, boo
         k1 = k;
       }
     }
-    if (k0 < 0 || k0 == frame) {
+    if (k0 < 0) {
       continue;
     }
     /* Edited here and not keyed yet: the pose as put stands, as it will once the edit is keyed (a drag of the IK point
      * shows as it goes, not only at the drop). */
-    if (std::any_of(chain.begin(), chain.end(), [&](int j) { return bone_unkeyed_here(armature.bones[j], frame); })) {
+    const bool stands = k0 == frame || std::any_of(chain.begin(), chain.end(),
+                                                   [&](int j) { return bone_unkeyed_here(armature.bones[j], frame); });
+    if (stands && !swayed) {
       continue;
     }
     const float pin = c.pin_keys.animated() ? c.pin_keys.evaluate(k0) : c.pin;
+    if (stands) {
+      const auto on = pin > 0.0f ? index.find(uint64_t(pin)) : index.end();
+      if (pin == IK_PIN_NONE) {
+        continue;
+      }
+      std::fill(looked.begin(), looked.end(), char(0));
+      if (!may_sway(may_sway, pp.end) && (on == index.end() || !may_sway(may_sway, on->second))) {
+        continue;
+      }
+    }
     if (pin == IK_PIN_NONE &&
         !(c.type == BoneConstraintType::IKEnd && ik_fk_stretch_shaped(c.path_keys, k0, k1) &&
           !ik_chain_in_action(armature.bones, chain, c)))
@@ -1859,10 +1950,22 @@ static std::vector<BonePose> bones_full_pose(const std::vector<Bone> &bones, boo
         near.push_back(frames[f]);
       }
     }
-    const Channel<float2> path = ik_path_build(armature.bones, index, c, pp.end, chain, near, pin, keyed_pose);
-    const float2 goal = ik_pin_space(armature.bones, index, chain, pin, poses).apply(path.evaluate(frame));
-    if (r_solved) {
-      r_solved->points.push_back({size_t(pp.bone), c.type, {chain.begin(), chain.end()}, {}, frames});
+    float2 goal;
+    if (stands) {
+      /* Its own pose stands but for a spring's sway: that is no more in where its point is there than it is in the path either
+       * side, which runs from where the key has it. */
+      if (still.empty()) {
+        still = bones_still_pose(armature.bones, frame);
+      }
+      goal = ik_pin_space(armature.bones, index, chain, pin, poses)
+                 .apply(ik_pin_space(armature.bones, index, chain, pin, still).inverted().apply(still[size_t(pp.end)].tail));
+    }
+    else {
+      const Channel<float2> path = ik_path_build(armature.bones, index, c, pp.end, chain, near, pin, keyed_pose);
+      goal = ik_pin_space(armature.bones, index, chain, pin, poses).apply(path.evaluate(frame));
+    }
+    if (r_solved && !stands) {
+      r_solved->points.push_back({size_t(pp.bone), c.type, {chain.begin(), chain.end()}, {}, frames, goal});
     }
     if (distance(goal, poses[pp.end].tail) < 1e-7f) {
       continue;
@@ -1879,13 +1982,15 @@ static std::vector<BonePose> bones_full_pose(const std::vector<Bone> &bones, boo
         const auto it = index.find(armature.bones[j].parent);
         if (it != index.end() && it->second == pp.end && j != pp.end) {
           kept.emplace_back(j, transform_angle(poses[j].pose));
-          if (r_solved) {
+          if (r_solved && !stands) {
             r_solved->points.back().kept.push_back(size_t(j));
           }
         }
       }
     }
     const auto pose = [&] { poses = bones_pose(armature.bones, false, extras); };
+    const bool keeps = c.type == BoneConstraintType::IKEnd && c.keep_angle;
+    const Transform2D carried = poses[pp.end].carry;
     ik_solve(
         chain, goal, ik_axes(armature.bones, index, poses, chain.back()),
         ik_turn_ways(armature.bones, index, poses, chain),
@@ -1901,6 +2006,18 @@ static std::vector<BonePose> bones_full_pose(const std::vector<Bone> &bones, boo
       }
       pose();
     }
+    /* What hangs from it in a bone layer of its own takes the same from its axes. */
+    if (keeps) {
+      const Transform2D &now = poses[pp.end].carry;
+      const auto it = hung.emplace(pp.end, Transform2D()).first;
+      if (std::abs(linear_det(now)) > 1e-12f) {
+        const Transform2D back = now.inverted() * carried;
+        it->second = Transform2D{back.a, back.b, back.c, back.d, 0.0f, 0.0f} * it->second;
+      }
+    }
+  }
+  for (const auto &[j, kept] : hung) {
+    poses[size_t(j)].kept = kept;
   }
   if (r_solved) {
     r_solved->turns = ik_angle;
@@ -1991,6 +2108,12 @@ std::vector<BonePose> armature_pose(const Layer &armature, bool setup_frame)
 std::vector<BonePose> armature_pose_of(const Layer &armature, const std::vector<Bone> &bones, bool setup_frame)
 {
   return bones_full_pose(bones, setup_frame, armature.pose_frame, &armature.dynamics_now);
+}
+
+std::vector<BonePose> armature_still_pose(const Layer &armature)
+{
+  return bones_swayed(armature.bones, &armature.dynamics_now) ? bones_still_pose(armature.bones, armature.pose_frame) :
+                                                                 std::vector<BonePose>();
 }
 
 std::vector<BonePose> armature_keyed_pose(const Layer &armature, bool setup_frame)
@@ -2116,7 +2239,9 @@ bool armature_ik_reach(Layer &armature, size_t i, BoneConstraintType type, float
   };
   /* Keep Angle: the end bone's children keep their angle in the scene. */
   std::vector<std::pair<int, float>> kept;
-  if (type == BoneConstraintType::IKEnd && c->keep_angle) {
+  const bool keeps = type == BoneConstraintType::IKEnd && c->keep_angle;
+  const float end_was = transform_angle(poses[e].pose);
+  if (keeps) {
     for (int j = 0; j < int(armature.bones.size()); j++) {
       const auto it = index.find(armature.bones[j].parent);
       if (it != index.end() && it->second == e && j != e) {
@@ -2163,6 +2288,10 @@ bool armature_ik_reach(Layer &armature, size_t i, BoneConstraintType type, float
       pose();
     }
   }
+  if (keeps) {
+    pose();
+    armature.bones[size_t(e)].ik_turned.by += wrap_pi(transform_angle(poses[e].pose) - end_was);
+  }
   if (!kept.empty()) {
     for (const auto &[j, was] : kept) {
       armature.bones[j].angle += turn_in_axes(ik_axes(armature.bones, index, poses, j), armature.bones[j].angle,
@@ -2172,23 +2301,320 @@ bool armature_ik_reach(Layer &armature, size_t i, BoneConstraintType type, float
   return true;
 }
 
-void armature_ik_hold(Layer &armature, const std::vector<Bone> &original, size_t skip, BoneConstraintType skip_type,
-                      bool stretch)
+std::vector<std::pair<uint64_t, size_t>> armature_ik_kept_bones(const Document &doc, const Layer &armature, size_t i)
 {
-  if (armature.pose_frame == 0 || original.size() != armature.bones.size()) {
+  std::vector<std::pair<uint64_t, size_t>> out;
+  const std::vector<size_t> chain = armature_ik_chain(armature, i, BoneConstraintType::IKEnd);
+  if (chain.empty() || !bone_ik_end(armature.bones[i])->keep_angle) {
+    return out;
+  }
+  const uint64_t end = armature.bones[chain.front()].id;
+  const auto look = [&](const auto &self, const std::vector<Layer> &layers) -> void {
+    for (const Layer &layer : layers) {
+      for (size_t j = 0; j < layer.bones.size(); j++) {
+        const Bone &b = layer.bones[j];
+        if (layer.id == armature.id ? b.parent == end && j != chain.front() :
+                                      b.parent == 0 && b.outer_layer == armature.id && b.outer_bone == end)
+        {
+          out.emplace_back(layer.id, j);
+        }
+      }
+      self(self, layer.children);
+    }
+  };
+  look(look, doc.layers);
+  return out;
+}
+
+float bone_own_way(const Layer &armature, size_t j)
+{
+  return transform_angle(ik_fk_pose(armature)[j].pose);
+}
+
+float bone_own_turn(const Layer &armature, size_t j, float way)
+{
+  const std::vector<BonePose> poses = ik_fk_pose(armature);
+  return turn_in_axes(ik_axes(armature.bones, bones_index(armature.bones), poses, int(j)), armature.bones[j].angle,
+                      wrap_pi(way - transform_angle(poses[j].pose)));
+}
+
+static thread_local bool t_ik_unkeyed = false;
+
+IKUnkeyedScope::IKUnkeyedScope(bool unkeyed) : before_(t_ik_unkeyed)
+{
+  t_ik_unkeyed = unkeyed;
+}
+
+IKUnkeyedScope::~IKUnkeyedScope()
+{
+  t_ik_unkeyed = before_;
+}
+
+/* While a hold works, the bones hang from those around as with no springs: a key it makes has the point where it stands without
+ * their sway (bones_full_pose), and they are swayed anew once the edit is done. */
+class HangStill {
+ public:
+  explicit HangStill(Layer &armature) : armature_(armature)
+  {
+    if (std::any_of(armature.bones.begin(), armature.bones.end(), [](const Bone &b) { return b.outer_still.has_value(); })) {
+      swayed_ = armature.bones;
+      bones_hang_still(armature.bones);
+    }
+  }
+  ~HangStill()
+  {
+    for (size_t i = 0; i < swayed_.size() && i < armature_.bones.size(); i++) {
+      Bone &b = armature_.bones[i];
+      const Bone &from = swayed_[i];
+      b.outer_pose = from.outer_pose;
+      b.outer_carry = from.outer_carry;
+      b.outer_flip = from.outer_flip;
+      b.outer_stretch = from.outer_stretch;
+      b.outer_still = from.outer_still;
+    }
+  }
+  HangStill(const HangStill &) = delete;
+  HangStill &operator=(const HangStill &) = delete;
+
+ private:
+  Layer &armature_;
+  std::vector<Bone> swayed_;
+};
+
+/* `bones` as they are once an edit that makes no key is taken in: a value never keyed is there on every frame. */
+static std::vector<Bone> bones_taken_in(std::vector<Bone> bones)
+{
+  for (Bone &b : bones) {
+    bone_changes_from_values(b);
+    const auto take = [](auto &ch, const auto &value) {
+      if (!ch.animated()) {
+        ch.last = value;
+        ch.has_last = true;
+      }
+    };
+    take(b.angle_keys, b.turn);
+    take(b.position_keys, b.transform);
+    take(b.scale_keys, b.scale);
+  }
+  return bones;
+}
+
+/* How many bones at the base end of pinned `chain` (its end first) the move had too: 0 when none, all of them when the point isn't to
+ * be held, its chain edited itself. With an IK point moved (`point`), a chain that begins with bones the moved one bends as well, a
+ * spine two arms reach through, is held by the rest of it, the arm alone. */
+static size_t chain_shared(const std::vector<size_t> &chain, const std::vector<bool> &moved, bool point)
+{
+  const auto first = std::find_if(chain.begin(), chain.end(), [&](size_t j) { return moved[j]; });
+  return first == chain.end() ? 0 : point ? size_t(chain.end() - first) : chain.size();
+}
+
+/* ik_points_hold for an edit that makes no key (IKUnkeyedScope). A key would have the chain's own values stand; without one the
+ * hand goes on along its path, from where the chain has it on the key before, and a value never keyed is there on that key too:
+ * turned to reach the pin here, such an arm was turned on top of what IK does. So it is looked at as it will show, and where the
+ * hand is off, what the chain was never keyed on is turned on that key, till it is where it was. `around`: the bones around as
+ * they are taken in, for bones that hang from those of another bone layer. */
+static void ik_points_hold_unkeyed(Layer &armature, const std::vector<Bone> &swayed, size_t skip, BoneConstraintType skip_type,
+                                   bool stretch, const std::vector<bool> &put_back, const std::vector<Bone> &around,
+                                   const std::vector<bool> *only = nullptr)
+{
+  if (armature.pose_frame == 0 || swayed.size() != armature.bones.size()) {
     return;
   }
+  const HangStill hang_still(armature);
+  std::vector<Bone> original = swayed;
+  bones_hang_still(original);
   const size_t n = armature.bones.size();
-  /* What the user moved: bones changed from how the edit began. */
+  const int frame = armature.pose_frame;
+  const std::map<uint64_t, int> index = bones_index(armature.bones);
   std::vector<bool> moved(n, false);
   for (size_t j = 0; j < n; j++) {
     const Bone &a = armature.bones[j], &b = original[j];
-    moved[j] = a.position != b.position || a.angle != b.angle || a.scale != b.scale;
+    moved[j] = (a.position != b.position || a.angle != b.angle || a.scale != b.scale) && !(j < put_back.size() && put_back[j]);
   }
-  if (std::none_of(moved.begin(), moved.end(), [](bool m) { return m; })) {
+  const auto point_of = [](const IKSolvedPose &solved, size_t i, BoneConstraintType type) {
+    const auto it = std::find_if(solved.points.begin(), solved.points.end(),
+                                 [&](const IKSolvedPose::Point &p) { return p.bone == i && p.type == type; });
+    return it != solved.points.end() ? &*it : nullptr;
+  };
+  const auto taken_in = [&] {
+    Layer now;
+    now.type = armature.type;
+    now.pose_frame = frame;
+    now.bones = bones_taken_in(armature.bones);
+    for (size_t j = 0; j < n && around.size() == n; j++) {
+      now.bones[j].outer_keyed = around[j].outer_keyed;
+    }
+    return now;
+  };
+  IKSolvedPose played;
+  const std::vector<BonePose> was = bones_full_pose(original, false, frame, nullptr, true, &played);
+  struct Held {
+    size_t bone;
+    BoneConstraintType type;
+    int depth;
+    float2 place;
+    int on = -1;
+    /* The bones at its chain's base that the move had (chain_shared). */
+    size_t shared = 0;
+  };
+  std::vector<Held> held;
+  for (size_t i = 0; i < n; i++) {
+    for (const BoneConstraint &c : armature.bones[i].constraints) {
+      if ((c.type != BoneConstraintType::IKEnd && c.type != BoneConstraintType::IKBase) || !c.enabled || c.pin == IK_PIN_NONE ||
+          (i == skip && c.type == skip_type) || (only && !(*only)[i]) ||
+          (c.type == BoneConstraintType::IKBase && !bone_find(armature, armature.bones[i].parent)))
+      {
+        continue;
+      }
+      const std::vector<size_t> chain = armature_ik_chain(armature, i, c.type);
+      const size_t shared = chain_shared(chain, moved, skip < n);
+      if (shared == chain.size()) {
+        continue;
+      }
+      int depth = 0;
+      for (int at = int(i); at >= 0 && depth < 256; depth++) {
+        const auto it = index.find(armature.bones[at].parent);
+        at = it == index.end() || it->second == at ? -1 : it->second;
+      }
+      /* (Out of reach, where its path has it.) */
+      const IKSolvedPose::Point *path = point_of(played, i, c.type);
+      Held h{i, c.type, (c.type == BoneConstraintType::IKBase ? 0 : 1000) + depth,
+             path && shared == 0 ? path->goal : armature_ik_point(armature, was, i, c.type)};
+      h.shared = shared;
+      if (const auto it = c.pin > 0.0f ? index.find(uint64_t(c.pin)) : index.end(); it != index.end()) {
+        h.on = it->second;
+        h.place = was[size_t(h.on)].pose.inverted().apply(h.place);
+      }
+      held.push_back(h);
+    }
+  }
+  std::stable_sort(held.begin(), held.end(), [](const Held &a, const Held &b) { return a.depth < b.depth; });
+  constexpr float NEAR = 1e-5f;
+  for (const Held &h : held) {
+    /* How far what shows is from where it was, its path's place where it has one (`r_path`: the key that runs from). */
+    const auto off = [&](int *r_path) {
+      const Layer now = taken_in();
+      IKSolvedPose solved;
+      const std::vector<BonePose> poses = bones_full_pose(now.bones, false, frame, nullptr, true, &solved);
+      const float2 goal = h.on >= 0 ? poses[size_t(h.on)].pose.apply(h.place) : h.place;
+      const IKSolvedPose::Point *path = point_of(solved, h.bone, h.type);
+      if (r_path) {
+        *r_path = -1;
+        for (size_t k = 0; path && k < path->frames.size() && path->frames[k] <= frame; k++) {
+          *r_path = path->frames[k];
+        }
+      }
+      return goal - (path ? path->goal : armature_ik_point(now, poses, h.bone, h.type));
+    };
+    int from = -1;
+    float2 by = off(&from);
+    const float start = length(by);
+    if (start < NEAR) {
+      continue;
+    }
+    IKReach how;
+    how.soft = false;
+    how.stretch = stretch;
+    how.more = -int(h.shared);
+    const std::vector<Bone> kept = armature.bones;
+    std::vector<size_t> chain = armature_ik_chain(armature, h.bone, h.type);
+    chain.resize(chain.size() - h.shared);
+    /* Keep Angle: what the end bone carries goes on pointing as the move leaves it, as with a key made here, not as the chain
+     * turned below takes it. */
+    std::vector<std::pair<size_t, float>> ways;
+    float end_was = 0.0f;
+    const bool keeps = h.type == BoneConstraintType::IKEnd && bone_ik_end(armature.bones[h.bone])->keep_angle;
+    if (keeps) {
+      const std::vector<BonePose> now = ik_fk_pose(armature);
+      end_was = transform_angle(now[chain.front()].pose);
+      for (size_t j = 0; j < n; j++) {
+        if (armature.bones[j].parent == armature.bones[chain.front()].id && j != chain.front()) {
+          ways.emplace_back(j, transform_angle(now[j].pose));
+        }
+      }
+    }
+    const auto ways_kept = [&] {
+      const std::vector<BonePose> now = ik_fk_pose(armature);
+      if (keeps) {
+        armature.bones[chain.front()].ik_turned.by += wrap_pi(transform_angle(now[chain.front()].pose) - end_was);
+      }
+      for (const auto &[j, way] : ways) {
+        if (const float turn = wrap_pi(way - transform_angle(now[j].pose)); std::abs(turn) > 1e-6f) {
+          armature.bones[j].angle += turn_in_axes(ik_axes(armature.bones, index, now, int(j)), armature.bones[j].angle, turn);
+        }
+      }
+    };
+    for (int pass = 0; pass < 16 && from >= 0 && length(by) >= NEAR; pass++) {
+      Layer key = taken_in();
+      key.bones = bones_keyed_at(key.bones, from);
+      key.pose_frame = std::max(from, 1);
+      const std::vector<Bone> on_key = key.bones;
+      armature_ik_reach(key, h.bone, h.type, armature_ik_point(key, ik_fk_pose(key), h.bone, h.type) + by, how);
+      bool turned = false;
+      for (const size_t j : chain) {
+        Bone &b = armature.bones[j];
+        if (!b.angle_keys.animated() && key.bones[j].angle != on_key[j].angle) {
+          b.angle += key.bones[j].angle - on_key[j].angle;
+          turned = true;
+        }
+        if (!b.scale_keys.animated() && key.bones[j].scale != on_key[j].scale) {
+          b.scale += key.bones[j].scale - on_key[j].scale;
+          turned = true;
+        }
+      }
+      if (!turned) {
+        break;
+      }
+      by = off(&from);
+    }
+    ways_kept();
+    if (length(by) < 1e-4f) {
+      continue;
+    }
+    /* Keyed all along, or on this frame: its own values stand till the frame is left. */
+    const std::vector<Bone> tried = std::exchange(armature.bones, kept);
+    const std::vector<BonePose> now = ik_fk_pose(armature);
+    armature_ik_reach(armature, h.bone, h.type, h.on >= 0 ? now[size_t(h.on)].pose.apply(h.place) : h.place, how);
+    for (const size_t j : chain) {
+      armature.bones[j].angle_keys.unkeyed_edit.on = armature.bones[j].angle_keys.animated();
+    }
+    const float left = length(off(nullptr));
+    if (left > length(by)) {
+      armature.bones = tried;
+    }
+    if (std::min(left, length(by)) > start) {
+      armature.bones = kept;
+    }
+  }
+}
+
+/* What moved the bone layer: its own bones, or those of one around it that its bones hang from, as a drag goes on or to be keyed. */
+enum class HoldAfter { Own, AroundLive, AroundKeyed };
+
+/* After a move around it, a point between its chain's keys stays on its path by itself: only one that doesn't (on one of the
+ * keys, on the pose frame) is held, so no keys are made for nothing. `carried`: the bones that hang from one moved there. */
+static void ik_points_hold(Layer &armature, const std::vector<Bone> &swayed, size_t skip, BoneConstraintType skip_type,
+                           bool stretch, const std::vector<bool> &put_back, HoldAfter after,
+                           const std::vector<bool> *only = nullptr, const std::vector<bool> *carried = nullptr)
+{
+  if (armature.pose_frame == 0 || swayed.size() != armature.bones.size()) {
     return;
   }
-  const std::vector<BonePose> was = bones_full_pose(original, false, armature.pose_frame, nullptr);
+  const HangStill hang_still(armature);
+  std::vector<Bone> original = swayed;
+  bones_hang_still(original);
+  const size_t n = armature.bones.size();
+  /* What the user moved: bones changed from how the edit began, but for those put back where they showed. */
+  std::vector<bool> moved(n, false);
+  for (size_t j = 0; j < n; j++) {
+    const Bone &a = armature.bones[j], &b = original[j];
+    moved[j] = (a.position != b.position || a.angle != b.angle || a.scale != b.scale) && !(j < put_back.size() && put_back[j]);
+  }
+  if (after == HoldAfter::Own && put_back.empty() && std::none_of(moved.begin(), moved.end(), [](bool m) { return m; })) {
+    return;
+  }
+  IKSolvedPose played;
+  const std::vector<BonePose> was = bones_full_pose(original, false, armature.pose_frame, nullptr, true, &played);
   const std::map<uint64_t, int> index = bones_index(armature.bones);
   /* A chain that the move doesn't reach (nor what it is pinned to) is as it was: nothing to hold, and holding it would
    * key it here for nothing. */
@@ -2198,6 +2624,10 @@ void armature_ik_hold(Layer &armature, const std::vector<Bone> &original, size_t
   before.bones = original;
   const std::vector<BonePose> fk_was = ik_fk_pose(before), fk_now = ik_fk_pose(armature);
   const auto reached = [&](size_t j) {
+    /* (Stretched there and what is between put back, they are where they were on this frame alone, not on their keys.) */
+    if (carried && (*carried)[j]) {
+      return true;
+    }
     const Transform2D &a = fk_was[j].pose, &b = fk_now[j].pose;
     return a.a != b.a || a.b != b.b || a.c != b.c || a.d != b.d || a.tx != b.tx || a.ty != b.ty;
   };
@@ -2208,12 +2638,22 @@ void armature_ik_hold(Layer &armature, const std::vector<Bone> &original, size_t
     float2 place;
     int on = -1;
     float2 local;
+    /* A bone of its chain is one put back. */
+    bool put_back = false;
+    /* What it is on: a stretch between its chain's keys, held on its path. */
+    const IKSolvedPose::Point *path = nullptr;
+    /* And its chain is too short to reach it there. */
+    bool short_of = false;
+    /* It is between keys here, one of them past frame 0. */
+    bool keyed_elsewhere = false;
+    /* The bones at its chain's base that the move had (chain_shared). */
+    size_t shared = 0;
   };
   std::vector<Held> held;
   for (size_t i = 0; i < n; i++) {
     for (const BoneConstraint &c : armature.bones[i].constraints) {
       if ((c.type != BoneConstraintType::IKEnd && c.type != BoneConstraintType::IKBase) || !c.enabled ||
-          c.pin == IK_PIN_NONE || (i == skip && c.type == skip_type))
+          c.pin == IK_PIN_NONE || (i == skip && c.type == skip_type) || (only && !(*only)[i]))
       {
         continue;
       }
@@ -2221,14 +2661,30 @@ void armature_ik_hold(Layer &armature, const std::vector<Bone> &original, size_t
         continue;
       }
       const std::vector<size_t> chain = armature_ik_chain(armature, i, c.type);
-      if (chain.empty() || std::any_of(chain.begin(), chain.end(), [&](size_t j) { return moved[j]; })) {
+      const size_t shared = chain_shared(chain, moved, skip < n);
+      if (shared == chain.size()) {
         continue;
       }
       const auto pinned_to = c.pin > 0.0f ? index.find(uint64_t(c.pin)) : index.end();
-      if (std::none_of(chain.begin(), chain.end(), reached) && !reached(i) &&
+      /* (One put back where its own values had it is off its path all the same.) */
+      const bool chain_put_back = std::any_of(chain.begin(), chain.end(), [&](size_t j) { return j < put_back.size() && put_back[j]; });
+      if (!chain_put_back && std::none_of(chain.begin(), chain.end(), reached) && !reached(i) &&
           (pinned_to == index.end() || !reached(size_t(pinned_to->second))))
       {
-        continue;
+        /* (What is above it changed, and came out where it was on this frame alone: the keys made of that change it on a frame the
+         * chain is keyed on too, and so its path. Held here then.) */
+        bool above = false;
+        for (int at = int(chain.back()), depth = 0; at >= 0 && depth < 256 && !above; depth++) {
+          const Bone &a = armature.bones[size_t(at)], &b = original[size_t(at)];
+          above = a.position != b.position || a.angle != b.angle || a.scale != b.scale;
+          const auto it = index.find(a.parent);
+          at = it == index.end() || it->second == at ? -1 : it->second;
+        }
+        const auto on = std::find_if(played.points.begin(), played.points.end(),
+                                     [&](const IKSolvedPose::Point &p) { return p.bone == i && p.type == c.type; });
+        if (!above || on == played.points.end() || on->frames.back() <= 0) {
+          continue;
+        }
       }
       int depth = 0;
       for (int at = int(i); at >= 0 && depth < 256; depth++) {
@@ -2237,6 +2693,17 @@ void armature_ik_hold(Layer &armature, const std::vector<Bone> &original, size_t
       }
       Held h{i, c.type, (c.type == BoneConstraintType::IKBase ? 0 : 1000) + depth,
              armature_ik_point(armature, was, i, c.type)};
+      h.put_back = chain_put_back;
+      const auto path = std::find_if(played.points.begin(), played.points.end(),
+                                     [&](const IKSolvedPose::Point &p) { return p.bone == i && p.type == c.type; });
+      h.shared = shared;
+      /* (One whose chain the move is keyed on stands by its own values here, as near its pin as they get.) */
+      h.path = path != played.points.end() && !h.put_back && shared == 0 ? &*path : nullptr;
+      h.keyed_elsewhere = path != played.points.end() && path->frames.back() > 0;
+      if (h.path && distance(h.path->goal, h.place) > 1e-4f) {
+        h.short_of = true;
+        h.place = h.path->goal;
+      }
       if (c.pin > 0.0f) {
         if (const auto it = index.find(uint64_t(c.pin)); it != index.end()) {
           h.on = it->second;
@@ -2247,19 +2714,75 @@ void armature_ik_hold(Layer &armature, const std::vector<Bone> &original, size_t
     }
   }
   std::stable_sort(held.begin(), held.end(), [](const Held &a, const Held &b) { return a.depth < b.depth; });
+  /* Whether its path holds it where it was with the bones as they are now. */
+  const auto stays_by_itself = [&](const Held &h, float2 goal) {
+    if (!h.path) {
+      return false;
+    }
+    Layer now;
+    now.type = armature.type;
+    now.pose_frame = armature.pose_frame;
+    now.bones = armature.bones;
+    if (after == HoldAfter::AroundKeyed) {
+      if (h.path->frames.back() > 0) {
+        /* The key made around it moves the body on the chain's own keys too, and so the way between them. */
+        return false;
+      }
+      /* Keyed here, the bones around are on frame 0 as they were. */
+      for (size_t j = 0; j < n; j++) {
+        now.bones[j].outer_keyed = original[j].outer_keyed;
+      }
+    }
+    return distance(armature_ik_point(now, armature_keyed_pose(now, false), h.bone, h.type), goal) < 1e-4f;
+  };
   for (const Held &h : held) {
     float2 goal = h.place;
     if (h.on >= 0) {
       goal = ik_fk_pose(armature)[size_t(h.on)].pose.apply(h.local);
     }
+    /* There already (a chain put back whole with its hand): left as it is. */
+    if (distance(armature_ik_point(armature, ik_fk_pose(armature), h.bone, h.type), goal) < 1e-6f) {
+      /* But for a chain keyed on another frame, where the keys made of the move may have it elsewhere, and so its path here: it
+       * gets a key of its own to stand on. A channel is keyed where its value changed, so by a hair that doesn't show (and more
+       * than unmoved_values_keep takes for none). */
+      if (h.keyed_elsewhere) {
+        for (const size_t j : armature_ik_chain(armature, h.bone, h.type)) {
+          armature.bones[j].angle += 1.5e-5f;
+        }
+      }
+      continue;
+    }
+    /* Out of reach, its path goes on holding it as near as it gets: keyed there, the hand would be off its pin on this frame's
+     * key, and so on every frame up to the next. */
+    if (h.short_of && !stretch) {
+      continue;
+    }
+    if (after != HoldAfter::Own && stays_by_itself(h, goal)) {
+      continue;
+    }
     IKReach how;
     how.soft = false;
     how.stretch = stretch;
+    how.more = -int(h.shared);
+    std::vector<Bone> keyed = h.path && !stretch ? armature.bones : std::vector<Bone>();
     armature_ik_reach(armature, h.bone, h.type, goal, how);
+    if (!keyed.empty() && distance(armature_ik_point(armature, ik_fk_pose(armature), h.bone, h.type), goal) > 1e-4f) {
+      armature.bones = std::move(keyed);
+    }
   }
 }
 
-void armature_ik_clear_hold(Layer &armature, const std::vector<Bone> &original, bool scale)
+void armature_ik_hold(Layer &armature, const std::vector<Bone> &original, size_t skip, BoneConstraintType skip_type,
+                      bool stretch, const std::vector<bool> &put_back, const std::vector<bool> *only)
+{
+  if (t_ik_unkeyed) {
+    ik_points_hold_unkeyed(armature, original, skip, skip_type, stretch, put_back, {}, only);
+    return;
+  }
+  ik_points_hold(armature, original, skip, skip_type, stretch, put_back, HoldAfter::Own, only);
+}
+
+void armature_ik_clear_hold(Layer &armature, const std::vector<Bone> &original, bool scale, const std::vector<bool> &put_back)
 {
   if (armature.pose_frame == 0 || original.size() != armature.bones.size()) {
     return;
@@ -2283,7 +2806,7 @@ void armature_ik_clear_hold(Layer &armature, const std::vector<Bone> &original, 
                         how);
     }
   }
-  armature_ik_hold(armature, original, armature.bones.size(), BoneConstraintType::IKEnd);
+  armature_ik_hold(armature, original, armature.bones.size(), BoneConstraintType::IKEnd, false, put_back);
 }
 
 /* Why IK End `end` (a bone) can't be pinned to bone `to` ("" when it can): a bone its chain moves would carry its own
@@ -2670,15 +3193,34 @@ Transform2D bone_follow_skin(const Layer &armature, const std::vector<BonePose> 
   /* The end in the bone's own frame (its length along x), where it was and where it is. */
   const float2 end_local = attach == BoneAttach::Head ? float2(0.0f, 0.0f) : float2(b->length, 0.0f);
   const float2 was = bone.setup.apply(end_local), now = bone.pose.apply(end_local);
-  /* How far a pose turned a bone from its setup: its length's way, as it shows (a stretched parent's skew included). */
-  const auto turned = [](const BonePose &p, const Bone &of) {
-    const float2 a = p.setup.apply_vector({of.length > 1e-7f ? of.length : 1.0f, 0.0f});
-    const float2 c = p.pose.apply_vector({of.length > 1e-7f ? of.length : 1.0f, 0.0f});
-    return wrap_pi(direction_angle(c) - direction_angle(a));
+  /* Turned over (its own size, or that of one above it, below 0), as its Body has it: across it, or along it where its length is
+   * what is below 0, which has it point the other way without a turn. */
+  const auto flipped = [](const BonePose &p) {
+    const auto over = [](const Transform2D &t) { return t.a * t.d - t.b * t.c < 0.0f; };
+    return over(p.setup) != over(p.pose);
   };
+  const bool over = flipped(bone);
+  const bool lengthwise = over && b->scale.y * b->setup_scale.y < 0.0f;
+  /* A bone's length's way, as it shows (a stretched parent's skew included). */
+  const auto way = [](const Transform2D &t, const Bone &of) {
+    return t.apply_vector({of.length > 1e-7f ? of.length : 1.0f, 0.0f});
+  };
+  /* How far a pose turned a bone from its setup. */
+  const auto turned = [&](const BonePose &p, const Bone &of) {
+    return wrap_pi(direction_angle(way(p.pose, of)) - direction_angle(way(p.setup, of)));
+  };
+  Transform2D flip;
+  if (over) {
+    const float along = direction_angle(way(bone.setup, *b));
+    flip = Transform2D::rotate(along) * Transform2D::scaling(lengthwise ? float2(-1.0f, 1.0f) : float2(1.0f, -1.0f)) *
+           Transform2D::rotate(-along);
+  }
   float angle = 0.0f;
   if (turn != BoneAttachTurn::None) {
     angle = turned(bone, *b);
+    if (lengthwise) {
+      angle = wrap_pi(angle - PI);
+    }
     if (turn == BoneAttachTurn::Half) {
       /* The bone meeting it at that end: its parent at a connected head, its first connected child at the tail. */
       const Bone *other = nullptr;
@@ -2695,11 +3237,17 @@ Transform2D bone_follow_skin(const Layer &armature, const std::vector<BonePose> 
       }
       const BonePose *op = other && other->type == BoneType::Regular ? bone_pose_find(poses, other->id) : nullptr;
       if (op) {
-        angle += 0.5f * wrap_pi(turned(*op, *other) - angle);
+        /* (Both turned over: what the one turned past where the other's move takes it.) */
+        const float past = over && flipped(*op) ?
+                               direction_angle(way(op->pose, *other)) -
+                                   direction_angle((Transform2D::rotate(angle) * flip).apply_vector(way(op->setup, *other))) :
+                               turned(*op, *other) - angle;
+        angle += 0.5f * wrap_pi(past);
       }
     }
   }
-  return Transform2D::translate(now) * Transform2D::rotate(angle) * Transform2D::translate(-was);
+  const Transform2D skin = over ? Transform2D::rotate(angle) * flip : Transform2D::rotate(angle);
+  return Transform2D::translate(now) * skin * Transform2D::translate(-was);
 }
 
 Bone *bone_find(Layer &armature, uint64_t id)
@@ -2909,12 +3457,12 @@ void armature_set_joints(Layer &armature, const std::map<uint64_t, std::pair<flo
  * each bone end not in `moves` (head, tail) goes back where it was, and a connected bone's head
  * stays on its parent's tail. */
 static void hold_still_joints(Layer &armature, const std::vector<Bone> &original,
-                              const std::vector<std::pair<bool, bool>> &moves)
+                              const std::vector<std::pair<bool, bool>> &moves, const std::vector<BonePose> *moved_to = nullptr)
 {
   if (original.size() != armature.bones.size() || moves.size() != original.size()) {
     return;
   }
-  const std::vector<BonePose> now = armature_pose(armature, true);
+  const std::vector<BonePose> now = moved_to && moved_to->size() == original.size() ? *moved_to : armature_pose(armature, true);
   std::vector<Bone> moved = std::move(armature.bones);
   armature.bones = original;
   const std::vector<BonePose> was = armature_pose(armature, true);
@@ -2991,6 +3539,28 @@ template<typename F> static bool ancestor_is(const Layer &armature, const Bone &
     p = bone_find(armature, p->parent);
   }
   return false;
+}
+
+/* Whether bone `b` goes along with a bone above it that passes the test. With `children_stay` one between them that isn't
+ * picked stays where it is, and what hangs from it with it (but for a controller, whose box goes along). */
+template<typename F> static bool goes_along(const Layer &armature, const Bone &b, bool children_stay, F &&test)
+{
+  if (!children_stay) {
+    return ancestor_is(armature, b, test);
+  }
+  const Bone *p = bone_find(armature, b.parent);
+  for (int depth = 0; p && depth < 256 && !test(*p); depth++) {
+    p = bone_is_controller(*p) ? bone_find(armature, p->parent) : nullptr;
+  }
+  return p != nullptr;
+}
+
+bool bone_moves_along(const Layer &rig, const Bone *b, bool children_stay)
+{
+  if (!b || bone_picked(*b)) {
+    return b != nullptr;
+  }
+  return (!children_stay || bone_is_controller(*b)) && goes_along(rig, *b, children_stay, bone_picked);
 }
 
 /* A connected child sits on its parent's tip, wherever that is now. */
@@ -3198,8 +3768,21 @@ static std::vector<float> turned_angles(const Layer &armature, const std::vector
   return angles;
 }
 
+/* A posing move's end: with `children_stay` what hangs from the bones moved put back first, then the pinned ends and bases the
+ * move left alone back where they were. `placed`: the bones the move put where they go itself. */
+static void posing_move_end(Layer &armature, const std::vector<Bone> &original, bool stretch, bool children_stay,
+                            const std::vector<bool> &placed = {})
+{
+  std::vector<bool> put_back = children_stay ? armature_keep_children(armature, original, false, placed) : std::vector<bool>();
+  put_back.resize(std::max(put_back.size(), placed.size()));
+  for (size_t i = 0; i < placed.size(); i++) {
+    put_back[i] = put_back[i] || placed[i];
+  }
+  armature_ik_hold(armature, original, armature.bones.size(), BoneConstraintType::IKEnd, stretch, put_back);
+}
+
 void armature_grab_selected(Layer &armature, const std::vector<Bone> &original, float2 delta, bool setup_frame,
-                            bool stretch)
+                            bool stretch, bool children_stay, std::vector<Bone> *r_before_hold)
 {
   stretch = stretch && !setup_frame;
   const std::vector<float> was_turned = turned_angles(armature, original);
@@ -3212,7 +3795,7 @@ void armature_grab_selected(Layer &armature, const std::vector<Bone> &original, 
   for (size_t i = 0; i < armature.bones.size(); i++) {
     const Bone &b = armature.bones[i];
     /* Children come along with a parent that moves or turns. */
-    if (moves(b) && !ancestor_is(armature, b, moves)) {
+    if (moves(b) && !goes_along(armature, b, children_stay, moves)) {
       todo.push_back({i, grabs_whole(b, setup_frame)});
     }
   }
@@ -3282,17 +3865,19 @@ void armature_grab_selected(Layer &armature, const std::vector<Bone> &original, 
   }
   if (setup_frame) {
     seat_connected_children(armature);
+    if (r_before_hold) {
+      *r_before_hold = armature.bones;
+    }
     hold_still_joints(armature, original, picked_joints(armature));
   }
   else {
-    /* Pinned ends and bases the move left alone stay where they were. */
-    armature_ik_hold(armature, original, armature.bones.size(), BoneConstraintType::IKEnd, stretch);
+    posing_move_end(armature, original, stretch, children_stay);
     unmoved_values_keep(armature, original);
   }
 }
 
 void armature_bone_drag(Layer &armature, const std::vector<Bone> &original, size_t index, BoneDragPart part,
-                        float2 press, float2 mouse, bool stretch)
+                        float2 press, float2 mouse, bool stretch, bool children_stay)
 {
   const std::vector<float> was_turned = turned_angles(armature, original);
   armature.bones = original;
@@ -3302,14 +3887,18 @@ void armature_bone_drag(Layer &armature, const std::vector<Bone> &original, size
   }
   const std::vector<BonePose> was = armature_keyed_pose(armature, false);
   const float2 move = mouse - press;
+  /* What the drag carries is put by its own values, without what IK turns: keyed here, those are what stand, and with a pinned
+   * arm still held it would look there already. */
+  bool own = false;
+  const auto pose_now = [&] { return own ? ik_fk_pose(armature) : armature_keyed_pose(armature, false); };
   /* The poses now and the way from the scene into what bone k's position is in. */
   const auto parent_space = [&](size_t k, std::vector<BonePose> &r_now) {
-    r_now = armature_keyed_pose(armature, false);
+    r_now = pose_now();
     return r_now[k].seat.inverted();
   };
   /* And into the axes its angle and stretch are in (its parent's without the parent's stretch). */
   const auto axes_space = [&](size_t k, std::vector<BonePose> &r_now) {
-    r_now = armature_keyed_pose(armature, false);
+    r_now = pose_now();
     return bone_axes_inverse(armature, armature.bones[k], bone_pose_find(r_now, armature.bones[k].parent), false);
   };
   /* Bone k turned to point at `goal` (and with `grow`, stretched to reach it), its base where it is. Worked out in its
@@ -3317,7 +3906,7 @@ void armature_bone_drag(Layer &armature, const std::vector<Bone> &original, size
    * is what is kept, so a bone turning under a stretched parent doesn't change length with the skew. */
   const auto aim = [&](size_t k, float2 goal, bool grow) {
     Bone &b = armature.bones[k];
-    std::vector<BonePose> now = armature_keyed_pose(armature, false);
+    std::vector<BonePose> now = pose_now();
     if (!grow) {
       const float2 way = goal - now[k].head;
       const float len = distance(now[k].tail, now[k].head);
@@ -3473,9 +4062,12 @@ void armature_bone_drag(Layer &armature, const std::vector<Bone> &original, size
       break;
   }
   /* What the stretch carries, put where the mockup has it, parents first. */
+  own = true;
+  std::vector<bool> placed(n);
   for (const int k : bones_parents_first(armature)) {
     if (spot[size_t(k)] && !bone_is_controller(armature.bones[size_t(k)])) {
       place(size_t(k), spot[size_t(k)]->first, spot[size_t(k)]->second);
+      placed[size_t(k)] = true;
     }
   }
   /* The same whole turns as before the drag. */
@@ -3483,11 +4075,27 @@ void armature_bone_drag(Layer &armature, const std::vector<Bone> &original, size
     float &angle = armature.bones[i].angle;
     angle += 2.0f * PI * std::round((was_turned[i] - angle) / (2.0f * PI));
   }
-  armature_ik_hold(armature, original, n, BoneConstraintType::IKEnd, stretch);
+  posing_move_end(armature, original, stretch, children_stay, placed);
   unmoved_values_keep(armature, original);
 }
 
-void armature_rotate_selected(Layer &armature, const std::vector<Bone> &original, float angle, bool setup_frame)
+uint64_t armature_bone_drag_stays(const Layer &armature, size_t index, BoneDragPart part)
+{
+  const Bone &b = armature.bones[index];
+  switch (part) {
+    case BoneDragPart::Tip:
+      return b.id;
+    case BoneDragPart::Head:
+      return b.connected ? 0 : b.id;
+    case BoneDragPart::Body:
+      break;
+  }
+  const Bone *parent = b.connected && b.parent != b.id ? bone_find(armature, b.parent) : nullptr;
+  return parent && !parent->outer_carried && !bone_is_controller(*parent) ? parent->id : 0;
+}
+
+void armature_rotate_selected(Layer &armature, const std::vector<Bone> &original, float angle, bool setup_frame,
+                              bool children_stay, std::vector<Bone> *r_before_hold)
 {
   armature.bones = original;
   /* A picked group turns as one: a child already turns with a picked parent, so it isn't turned
@@ -3496,7 +4104,7 @@ void armature_rotate_selected(Layer &armature, const std::vector<Bone> &original
   for (size_t i = 0; i < armature.bones.size(); i++) {
     const Bone &b = armature.bones[i];
     /* A controller turns its knob (keyed, as a pin's angle); on the setup frame, the whole box with it. */
-    turns[i] = bone_moves(b) && !ancestor_is(armature, b, bone_moves);
+    turns[i] = bone_moves(b) && !goes_along(armature, b, children_stay, bone_moves);
   }
   /* Each by its turn as it shows, in the axes its own angle is in: under a flipped parent the other way. */
   const std::vector<BonePose> poses = armature_keyed_pose(armature, setup_frame);
@@ -3517,15 +4125,18 @@ void armature_rotate_selected(Layer &armature, const std::vector<Bone> &original
     }
   }
   if (setup_frame) {
+    if (r_before_hold) {
+      *r_before_hold = armature.bones;
+    }
     hold_still_joints(armature, original, picked_joints(armature));
   }
   else {
-    armature_ik_hold(armature, original, armature.bones.size(), BoneConstraintType::IKEnd);
+    posing_move_end(armature, original, false, children_stay);
   }
 }
 
 void armature_scale_selected(Layer &armature, const std::vector<Bone> &original, float factor, bool setup_frame,
-                             int axis, bool squash)
+                             int axis, bool squash, bool children_stay, const float2 *about)
 {
   armature.bones = original;
   if (setup_frame) {
@@ -3536,7 +4147,7 @@ void armature_scale_selected(Layer &armature, const std::vector<Bone> &original,
     for (const float2 &h : heads) {
       sum += h;
     }
-    const float2 pivot = sum / float(std::max<size_t>(heads.size(), 1));
+    const float2 pivot = about ? *about : sum / float(std::max<size_t>(heads.size(), 1));
     const Transform2D map = Transform2D::translate(pivot) * Transform2D::scaling({factor, factor}) *
                             Transform2D::translate(-pivot);
     armature_map_selected(armature, original, map, true);
@@ -3552,14 +4163,14 @@ void armature_scale_selected(Layer &armature, const std::vector<Bone> &original,
   std::vector<bool> scales(armature.bones.size());
   for (size_t i = 0; i < armature.bones.size(); i++) {
     const Bone &b = armature.bones[i];
-    scales[i] = bone_moves(b) && !ancestor_is(armature, b, bone_moves) && !bone_is_controller(b);
+    scales[i] = bone_moves(b) && !goes_along(armature, b, children_stay, bone_moves) && !bone_is_controller(b);
   }
   for (size_t i = 0; i < armature.bones.size(); i++) {
     if (scales[i]) {
       armature.bones[i].scale = {armature.bones[i].scale.x * f.x, armature.bones[i].scale.y * f.y};
     }
   }
-  armature_ik_hold(armature, original, armature.bones.size(), BoneConstraintType::IKEnd);
+  posing_move_end(armature, original, false, children_stay);
 }
 
 bool armature_picked_bounds(const Layer &armature, bool setup_frame, float2 &lo, float2 &hi)
@@ -3605,18 +4216,32 @@ void armature_map_selected(Layer &armature, const std::vector<Bone> &original, c
       [&](float2, float2 v) { return map.apply_vector(v); }, setup_frame);
 }
 
+/* How much of its parent's turn bone `b` is to be turned back by to go on pointing as it did: with an Independent Angle, which takes
+ * the turn out of it already, all of it or its share, only the rest. */
+static float turn_back_share(const Bone &b)
+{
+  float share = 1.0f;
+  for (const BoneConstraint &c : b.constraints) {
+    if (c.type == BoneConstraintType::IndependentAngle && c.enabled) {
+      share *= 1.0f - std::clamp(c.influence, 0.0f, 1.0f);
+    }
+  }
+  return share;
+}
+
 /* Bone `i`, whose parent `up` was moved and which wasn't, put back where it shows in `was` (the pose from `original`): its
  * base, direction, length and width, measured from its parent as that shows now, before its own constraints (which act on
  * it afresh). A connected bone's base stays on its parent's tip. The setup pose takes a new length, a pose a scale. */
 static void child_put_back(Layer &armature, const std::vector<Bone> &original, const std::vector<BonePose> &was, size_t i,
-                           size_t up, bool setup_frame)
+                           int up, bool setup_frame)
 {
   Bone &b = armature.bones[i];
   const Bone &o = original[i];
   const std::vector<BonePose> now = armature_keyed_pose(armature, setup_frame);
   /* The way from the axes its values were in into those they are in now. */
   const Transform2D across_axes =
-      bone_axes_inverse(armature, b, &now[up], setup_frame) * bone_axes_inverse(armature, o, &was[up], setup_frame).inverted();
+      bone_axes_inverse(armature, b, up >= 0 ? &now[size_t(up)] : nullptr, setup_frame) *
+      bone_axes_inverse(armature, o, up >= 0 ? &was[size_t(up)] : nullptr, setup_frame).inverted();
   const Transform2D local = bone_local({}, o.angle, o.scale);
   const float reach = b.length > 1e-4f ? b.length : 1.0f;
   const float2 along = across_axes.apply_vector(local.apply_vector({reach, 0.0f}));
@@ -3624,8 +4249,8 @@ static void child_put_back(Layer &armature, const std::vector<Bone> &original, c
     b.position = now[i].seat.inverted().apply(was[i].seat.apply(o.position));
   }
   if (const float dist = length(along); dist > 1e-9f) {
-    const float angle = angle_along(b, along);
-    b.angle = angle + 2.0f * PI * std::round((o.angle - angle) / (2.0f * PI));
+    const float share = setup_frame ? 1.0f : turn_back_share(o);
+    b.angle = o.angle + wrap_pi(angle_along(b, along) - o.angle) * share;
     if (!setup_frame) {
       b.scale.y = std::copysign(dist / reach, b.scale.y);
       b.scale.x = dot(rotate({0.0f, 1.0f}, b.angle), across_axes.apply_vector(local.apply_vector({0.0f, 1.0f})));
@@ -3651,6 +4276,74 @@ void armature_map_selected(Layer &armature, const std::vector<Bone> &original,
       setup_frame);
 }
 
+/* Posing: bone `i`'s own values so that, with what its constraints then do to them, it shows with its base and tip at `head`
+ * and `tip` (`reach` along it), as near as they let it: put straight there it was turned or moved by them a second time. */
+static void bone_shown_at(Layer &armature, size_t i, float2 head, float2 tip, float reach)
+{
+  Bone &b = armature.bones[i];
+  std::vector<BonePose> now = armature_keyed_pose(armature, false);
+  const auto way_off = [&]() {
+    const float2 along = now[i].pose.apply_vector({reach, 0.0f});
+    return wrap_pi(direction_angle(tip - head) - direction_angle(along));
+  };
+  if (distance(tip, head) > 1e-9f) {
+    /* How much of a turn of its own shows (a Copy Rotation half on: half of it). */
+    float share = 1.0f;
+    float off = way_off();
+    for (int pass = 0; pass < 6 && std::abs(off) > 1e-6f; pass++) {
+      const float was = b.angle;
+      const Transform2D axes = bone_axes_inverse(armature, b, bone_pose_find(now, b.parent), false).inverted();
+      const float turn = off / share;
+      b.angle += turn_in_axes(axes, b.angle, turn);
+      now = armature_keyed_pose(armature, false);
+      const float left = way_off();
+      if (std::abs(left) >= std::abs(off)) {
+        b.angle = was;
+        now = armature_keyed_pose(armature, false);
+        break;
+      }
+      share = std::clamp((off - left) / turn, 0.01f, 1.0f);
+      off = left;
+    }
+    const float have = length(now[i].pose.apply_vector({reach, 0.0f})), want = distance(tip, head);
+    if (have > 1e-9f && std::abs(want / have - 1.0f) > 1e-5f) {
+      const float was = b.scale.y;
+      b.scale.y *= want / have;
+      now = armature_keyed_pose(armature, false);
+      if (std::abs(length(now[i].pose.apply_vector({reach, 0.0f})) - want) >= std::abs(have - want)) {
+        b.scale.y = was;
+        now = armature_keyed_pose(armature, false);
+      }
+    }
+  }
+  if (b.connected && bone_find(armature, b.parent)) {
+    return;
+  }
+  for (int pass = 0; pass < 3; pass++) {
+    const float2 at = now[i].pose.apply({0, 0}), off = head - at, was = b.position;
+    if (length(off) < 1e-6f) {
+      return;
+    }
+    /* Where a step across and one up take it. */
+    const float step = std::max(length(off), 1e-3f);
+    b.position = was + float2(step, 0.0f);
+    const float2 x = (armature_keyed_pose(armature, false)[i].pose.apply({0, 0}) - at) / step;
+    b.position = was + float2(0.0f, step);
+    const float2 y = (armature_keyed_pose(armature, false)[i].pose.apply({0, 0}) - at) / step;
+    b.position = was;
+    const Transform2D moves{x.x, x.y, y.x, y.y, 0.0f, 0.0f};
+    if (std::abs(linear_det(moves)) < 1e-4f) {
+      return;
+    }
+    b.position = was + moves.inverted().apply_vector(off);
+    now = armature_keyed_pose(armature, false);
+    if (distance(now[i].pose.apply({0, 0}), head) >= length(off)) {
+      b.position = was;
+      return;
+    }
+  }
+}
+
 static void armature_map_selected_by(Layer &armature, const std::vector<Bone> &original,
                                      const std::function<float2(float2)> &map,
                                      const std::function<float2(float2, float2)> &stretch_along, bool setup_frame)
@@ -3670,6 +4363,15 @@ static void armature_map_selected_by(Layer &armature, const std::vector<Bone> &o
   /* Each bone's frame now and as it rests: a bone that doesn't take all of its parent's change hangs its
    * axes from the parent's rest (Relations). */
   std::vector<Transform2D> frame(n), rest(n), flip(n);
+  std::vector<bool> put_back(n);
+  /* The bones that show elsewhere than their own values put them: with constraints, and (below) what hangs from those. (IK is
+   * what holds a chain between its keys, not where one that is keyed goes.) */
+  std::vector<bool> led(n);
+  for (size_t i = 0; i < n && !setup_frame; i++) {
+    led[i] = std::any_of(original[i].constraints.begin(), original[i].constraints.end(), [](const BoneConstraint &c) {
+      return c.enabled && c.influence > 0.0f && c.type != BoneConstraintType::IKEnd && c.type != BoneConstraintType::IKBase;
+    });
+  }
   for (const int i : bones_parents_first(armature)) {
     Bone &b = armature.bones[i];
     const auto parent = index.find(b.parent);
@@ -3681,6 +4383,7 @@ static void armature_map_selected_by(Layer &armature, const std::vector<Bone> &o
     rest[i] = parent_rest * bone_local(b.setup_position, b.setup_angle, b.setup_scale);
     const Transform2D keep_end = has_parent ? bone_keep_end_values(b, armature.bones[size_t(parent->second)], setup_frame) :
                                               bone_outer_keep_end(b, setup_frame);
+    led[size_t(i)] = led[size_t(i)] || (has_parent && led[size_t(parent->second)]);
     const bool picked = bone_moves(original[i]);
     const bool child_of_picked = has_parent && bone_moves(original[parent->second]);
     /* A controller's position holds its knob while posing, and the box rides on its parent: a picked knob goes
@@ -3690,7 +4393,8 @@ static void armature_map_selected_by(Layer &armature, const std::vector<Bone> &o
       controller_knob_move(b, poses[i], map(at) - at);
     }
     if (child_of_picked && !picked && !setup_frame && !bone_is_controller(b)) {
-      child_put_back(armature, original, poses, size_t(i), size_t(parent->second), false);
+      child_put_back(armature, original, poses, size_t(i), parent->second, false);
+      put_back[size_t(i)] = true;
     }
     else if ((picked || child_of_picked) && (setup_frame || !bone_is_controller(b))) {
       /* Where the base and a point along the bone go: through the map when picked; an unpicked
@@ -3731,6 +4435,10 @@ static void armature_map_selected_by(Layer &armature, const std::vector<Bone> &o
       else if (!setup_frame) {
         b.scale = picked ? original[i].scale * stretch(was_head) : original[i].scale;
       }
+      if (picked && led[size_t(i)]) {
+        bone_shown_at(armature, size_t(i), head, tip, reach);
+        b.angle += 2.0f * PI * std::round((was_turned[i] - b.angle) / (2.0f * PI));
+      }
       if (!setup_frame) {
         unmoved_values_keep(b, original[i]);
       }
@@ -3743,31 +4451,442 @@ static void armature_map_selected_by(Layer &armature, const std::vector<Bone> &o
     seat_connected_children(armature);
     hold_still_joints(armature, original, picked_joints(armature));
   }
+  else {
+    /* (As G, R and S do: a pinned hand below what the box moves stays on its pin, one the box is around goes along.) */
+    armature_ik_hold(armature, original, n, BoneConstraintType::IKEnd, false, put_back);
+  }
 }
 
-void armature_keep_children(Layer &armature, const std::vector<Bone> &original, bool setup_frame)
+std::vector<bool> armature_keep_children(Layer &armature, const std::vector<Bone> &original, bool setup_frame,
+                                         const std::vector<bool> &placed)
 {
   const size_t n = armature.bones.size();
+  std::vector<bool> put_back(n);
   if (original.size() != n) {
-    return;
+    return put_back;
   }
   const std::vector<BonePose> was = bones_full_pose(original, setup_frame, armature.pose_frame, nullptr);
   std::map<uint64_t, int> index;
   for (int i = 0; i < int(n); i++) {
     index[armature.bones[i].id] = i;
   }
-  /* Picked to move: a connected bone's base is its parent's tip, so that alone doesn't pick it. */
-  const auto moved = [](const Bone &b) {
-    return !b.outer_carried && (b.selected || b.select_tail || (b.select_head && !b.connected));
-  };
+  /* Picked to move, by itself or with one it hangs from: a connected bone's base is its parent's tip, so that alone doesn't
+   * pick it. */
+  const auto moved = [](const Bone &b) { return b.selected || b.select_tail || (b.select_head && !b.connected); };
   for (const int i : bones_parents_first(armature)) {
     const auto parent = index.find(armature.bones[i].parent);
+    /* (One joined to its parent's tip keeps its way and length, wherever the move put it.) */
+    if (size_t(i) < placed.size() && placed[size_t(i)] && !armature.bones[i].connected) {
+      continue;
+    }
     /* A controller's box stays on its parent, its position holding its knob. */
     if (parent != index.end() && parent->second != i && !moved(original[i]) && moved(original[parent->second]) &&
         !bone_is_controller(armature.bones[i]))
     {
-      child_put_back(armature, original, was, size_t(i), size_t(parent->second), setup_frame);
+      child_put_back(armature, original, was, size_t(i), parent->second, setup_frame);
+      put_back[size_t(i)] = true;
     }
+  }
+  return put_back;
+}
+
+HungChildrenKeep::HungChildrenKeep(const Document &doc, const std::vector<uint64_t> &moving) : moving_(moving)
+{
+  const auto has = [](const std::vector<uint64_t> &ids, uint64_t id) { return std::find(ids.begin(), ids.end(), id) != ids.end(); };
+  /* The bone layers a move of those reaches. */
+  std::vector<uint64_t> reached = moving;
+  const auto visit = [&](auto &&self, const std::vector<Layer> &list) -> void {
+    for (const Layer &layer : list) {
+      const bool hung = std::any_of(layer.bones.begin(), layer.bones.end(),
+                                    [&](const Bone &b) { return b.outer_bone != 0 && has(reached, b.outer_layer); });
+      /* (Those moved too, for how their bones were.) */
+      if (hung || has(moving, layer.id)) {
+        Kept kept;
+        kept.layer = layer.id;
+        kept.bones = layer.bones;
+        kept.moving = has(moving, layer.id);
+        for (const Bone &b : layer.bones) {
+          for (const BoneConstraint &c : b.constraints) {
+            kept.pinned |= (c.type == BoneConstraintType::IKEnd || c.type == BoneConstraintType::IKBase) && c.enabled &&
+                           c.pin != IK_PIN_NONE;
+          }
+        }
+        kept.pins = hung && kept.pinned;
+        kept_.push_back(std::move(kept));
+        reached.push_back(layer.id);
+      }
+      self(self, layer.children);
+    }
+  };
+  if (!moving.empty()) {
+    visit(visit, doc.layers);
+  }
+}
+
+/* The last of a move, whatever it was made of (the bones moved, those of the other side with Mirror X, children put back, bones
+ * that a constraint has follow any of them): each pinned point that had its place before and can reach it is looked at as it
+ * shows, and one off it put back. The holds before this go by what each of those moves reaches; what they reach between them is
+ * only there once all are done. `edited`: moved by the user, whose chains go where they were put. `around`: as for
+ * ik_points_hold_unkeyed. Whether any was off. */
+static bool ik_points_settle(Layer &armature, const std::vector<Bone> &swayed, const std::vector<bool> &edited, bool keyed,
+                             const std::vector<Bone> &around)
+{
+  const size_t n = armature.bones.size();
+  if (armature.pose_frame == 0 || swayed.size() != n) {
+    return false;
+  }
+  const HangStill hang_still(armature);
+  std::vector<Bone> original = swayed;
+  bones_hang_still(original);
+  const std::map<uint64_t, int> index = bones_index(armature.bones);
+  IKSolvedPose played;
+  const std::vector<BonePose> was = bones_full_pose(original, false, armature.pose_frame, nullptr, true, &played);
+  bool any = false;
+  /* (An end below a base, or pinned to a bone of another chain, may be off only once that is put back.) */
+  for (int pass = 0; pass < 3; pass++) {
+    Layer now;
+    now.type = armature.type;
+    now.pose_frame = armature.pose_frame;
+    now.bones = t_ik_unkeyed ? bones_taken_in(armature.bones) : armature.bones;
+    for (size_t j = 0; j < n && t_ik_unkeyed && around.size() == n; j++) {
+      now.bones[j].outer_keyed = around[j].outer_keyed;
+    }
+    const std::vector<BonePose> shows = armature_keyed_pose(now, false);
+    std::vector<bool> only(n), put_back(n);
+    bool off = false;
+    for (size_t i = 0; i < n; i++) {
+      for (const BoneConstraint &c : armature.bones[i].constraints) {
+        if ((c.type != BoneConstraintType::IKEnd && c.type != BoneConstraintType::IKBase) || !c.enabled || c.pin == IK_PIN_NONE) {
+          continue;
+        }
+        const std::vector<size_t> chain = armature_ik_chain(armature, i, c.type);
+        if (chain.empty() || std::any_of(chain.begin(), chain.end(), [&](size_t j) { return edited[j]; })) {
+          continue;
+        }
+        float2 place = armature_ik_point(armature, was, i, c.type);
+        const auto path = std::find_if(played.points.begin(), played.points.end(),
+                                       [&](const IKSolvedPose::Point &p) { return p.bone == i && p.type == c.type; });
+        if (path != played.points.end() && distance(path->goal, place) > 1e-4f) {
+          continue;
+        }
+        if (const auto on = c.pin > 0.0f ? index.find(uint64_t(c.pin)) : index.end(); on != index.end()) {
+          place = shows[size_t(on->second)].pose.apply(was[size_t(on->second)].pose.inverted().apply(place));
+        }
+        float reach = 0.0f;
+        for (const size_t j : chain) {
+          reach += distance(shows[j].head, shows[j].tail);
+        }
+        if (distance(armature_ik_point(armature, shows, i, c.type), place) <= 1e-4f ||
+            distance(shows[chain.back()].head, place) > reach)
+        {
+          continue;
+        }
+        only[i] = off = true;
+        for (const size_t j : chain) {
+          put_back[j] = true;
+        }
+      }
+    }
+    if (!off) {
+      break;
+    }
+    any = true;
+    if (t_ik_unkeyed) {
+      ik_points_hold_unkeyed(armature, original, n, BoneConstraintType::IKEnd, false, put_back, around, &only);
+    }
+    else {
+      ik_points_hold(armature, original, n, BoneConstraintType::IKEnd, false, put_back,
+                     keyed ? HoldAfter::AroundKeyed : HoldAfter::AroundLive, &only);
+    }
+  }
+  return any;
+}
+
+void HungChildrenKeep::put_back(Document &doc, bool children_stay, bool stretch, bool keyed, uint64_t stays_with)
+{
+  /* Picked to move, or the other side of one that is, with Mirror X. */
+  const auto moved = [](const Layer &armature, const Bone &b) {
+    const auto picked = [](const Bone &x) { return x.selected || x.select_tail || (x.select_head && !x.connected); };
+    const Bone *other = armature.mirror_x ? bone_find(armature, bone_mirror_id(armature, b.id)) : nullptr;
+    return picked(b) || (other && picked(*other));
+  };
+  /* With Mirror X, the bone on the other side stretched as `stays_with` is. */
+  const Layer *first = stays_with != 0 && !moving_.empty() ? layer_find(doc, moving_.front()) : nullptr;
+  const uint64_t other_stays_with = first && first->mirror_x ? bone_mirror_id(*first, stays_with) : stays_with;
+  /* Bone `id` of bone layer `in`, or one it hangs from, was moved. */
+  const auto carries = [&](auto &&self, uint64_t in, uint64_t id, int depth) -> bool {
+    const auto kept = std::find_if(kept_.begin(), kept_.end(), [&](const Kept &k) { return k.layer == in; });
+    const Layer *layer = kept != kept_.end() ? layer_find(doc, in) : nullptr;
+    const Bone *b = layer && layer->bones.size() == kept->bones.size() ? bone_find(*layer, id) : nullptr;
+    if (!b || depth > 256) {
+      return false;
+    }
+    const Bone &was = kept->bones[size_t(b - layer->bones.data())];
+    return b->position != was.position || b->angle != was.angle || b->scale != was.scale ||
+           (b->parent != 0 ? self(self, in, b->parent, depth + 1) :
+                             b->outer_bone != 0 && self(self, b->outer_layer, b->outer_bone, depth + 1));
+  };
+  bool any = false;
+  /* The bones around on the chain's keys, as the edit there is taken in. */
+  const auto around_taken_in = [&](const Layer &layer) {
+    Document after = doc;
+    for (const auto &ids : {moving_, std::vector<uint64_t>{layer.id}}) {
+      for (const uint64_t id : ids) {
+        if (Layer *l = layer_find(after, id)) {
+          l->bones = bones_taken_in(std::move(l->bones));
+        }
+      }
+    }
+    for (const Kept &other : kept_) {
+      if (Layer *l = other.changed ? layer_find(after, other.layer) : nullptr) {
+        l->bones = bones_taken_in(std::move(l->bones));
+      }
+    }
+    bone_outer_parents_update(after);
+    return layer_find(after, layer.id)->bones;
+  };
+  /* The turns IK gave the ends that bones of `layer` hang from, to hold them (or as one was dragged), taken out of those bones: Keep
+   * Angle, as what hangs there in their own bone layer has it. */
+  const auto turn_back = [&](Layer &layer, Kept &kept, const std::vector<bool> &stays) {
+    bool turned = false;
+    for (size_t i = 0; i < layer.bones.size() && !layer.locked; i++) {
+      Bone &b = layer.bones[i];
+      const auto around = std::find_if(kept_.begin(), kept_.end(), [&](const Kept &k) { return k.layer == b.outer_layer; });
+      const Layer *outer = b.outer_bone != 0 && !stays[i] && around != kept_.end() ? layer_find(doc, b.outer_layer) : nullptr;
+      const Bone *end = outer && outer->bones.size() == around->bones.size() ? bone_find(*outer, b.outer_bone) : nullptr;
+      const size_t at = end ? size_t(end - outer->bones.data()) : 0;
+      const float by = end ? end->ik_turned.by - around->bones[at].ik_turned.by : 0.0f;
+      if (std::abs(by) <= 1e-6f) {
+        continue;
+      }
+      if (!turned) {
+        /* From how they were, as the bones moved are. */
+        if (kept.changed && !kept.moving) {
+          layer.bones = kept.bones;
+        }
+        bone_outer_parents_update(doc);
+        turned = any = kept.changed = true;
+      }
+      /* (A bone layer turned over turns its bones the other way.) */
+      const auto over = [](const Transform2D &t) { return t.a * t.d - t.b * t.c < 0.0f; };
+      const bool other_way = over(b.outer_pose) != over(ik_fk_pose(*outer)[at].pose);
+      const float way = bone_own_way(layer, i) - (other_way ? -by : by) * turn_back_share(b);
+      b.angle += bone_own_turn(layer, i, way);
+    }
+    return turned;
+  };
+  const auto settle = [&](Layer &layer, Kept &kept) {
+    if (!kept.pinned) {
+      return;
+    }
+    std::vector<bool> edited(layer.bones.size());
+    for (size_t i = 0; i < edited.size(); i++) {
+      edited[i] = kept.moving && moved(layer, layer.bones[i]);
+    }
+    const bool hung = std::any_of(layer.bones.begin(), layer.bones.end(), [](const Bone &b) { return b.outer_bone != 0; });
+    if (ik_points_settle(layer, kept.bones, edited, keyed, t_ik_unkeyed && hung ? around_taken_in(layer) : std::vector<Bone>())) {
+      any = kept.changed = true;
+    }
+  };
+  for (Kept &kept : kept_) {
+    Layer *layer = layer_find(doc, kept.layer);
+    if (!layer || layer->bones.size() != kept.bones.size()) {
+      continue;
+    }
+    std::vector<bool> stays(kept.bones.size());
+    std::vector<int> stays_on(stays.size(), -1);
+    for (size_t i = 0; i < stays.size(); i++) {
+      const Bone &b = kept.bones[i];
+      if (const Bone *own = children_stay && kept.moving ? bone_find(*layer, b.parent) : nullptr) {
+        /* Below a picked one that a bone around carries: only now is that one where it goes. */
+        stays[i] = own->outer_carried && bone_picked(*own) && !moved(*layer, b) && !bone_is_controller(b);
+        stays_on[i] = int(own - layer->bones.data());
+        continue;
+      }
+      if (b.outer_bone != 0 && b.outer_layer == moving_.front() && (b.outer_bone == stays_with || b.outer_bone == other_stays_with)) {
+        stays[i] = !bone_is_controller(b);
+        continue;
+      }
+      if (!children_stay) {
+        continue;
+      }
+      const Layer *outer = b.outer_bone != 0 && std::find(moving_.begin(), moving_.end(), b.outer_layer) != moving_.end() ?
+                               layer_find(doc, b.outer_layer) :
+                               nullptr;
+      const Bone *up = outer ? bone_find(*outer, b.outer_bone) : nullptr;
+      /* (A controller's box stays on its parent, as with one in its own bone layer.) */
+      stays[i] = up && moved(*outer, *up) && !moved(*layer, b) && !bone_is_controller(b);
+    }
+    const bool staying = std::find(stays.begin(), stays.end(), true) != stays.end();
+    const bool turned = turn_back(*layer, kept, stays);
+    if (!staying && !kept.pins && (turned || !kept.changed)) {
+      if (any) {
+        bone_outer_parents_update(doc);
+      }
+      settle(*layer, kept);
+      continue;
+    }
+    /* From how they were, as the bones moved are: what the update before put back is worked out again. */
+    if (!turned) {
+      if (kept.changed && !kept.moving) {
+        layer->bones = kept.bones;
+      }
+      bone_outer_parents_update(doc);
+    }
+    any = kept.changed = true;
+    if (staying) {
+      const std::vector<BonePose> was = bones_full_pose(kept.bones, false, layer->pose_frame, nullptr);
+      for (const int i : bones_parents_first(*layer)) {
+        if (stays[size_t(i)]) {
+          child_put_back(*layer, kept.bones, was, size_t(i), stays_on[size_t(i)], false);
+        }
+      }
+    }
+    if (kept.pins && t_ik_unkeyed) {
+      ik_points_hold_unkeyed(*layer, kept.bones, layer->bones.size(), BoneConstraintType::IKEnd, stretch, stays,
+                             around_taken_in(*layer));
+    }
+    else if (kept.pins) {
+      std::vector<bool> carried(layer->bones.size());
+      for (const int i : bones_parents_first(*layer)) {
+        const Bone &b = layer->bones[size_t(i)];
+        const Bone *own = bone_find(*layer, b.parent);
+        carried[size_t(i)] = own ? carried[size_t(own - layer->bones.data())] :
+                                   b.outer_bone != 0 && carries(carries, b.outer_layer, b.outer_bone, 0);
+      }
+      ik_points_hold(*layer, kept.bones, layer->bones.size(), BoneConstraintType::IKEnd, stretch, stays,
+                     keyed ? HoldAfter::AroundKeyed : HoldAfter::AroundLive, nullptr, &carried);
+    }
+    settle(*layer, kept);
+  }
+  if (any) {
+    bone_outer_parents_update(doc);
+  }
+}
+
+void HungChildrenKeep::show_let_go(Document &doc)
+{
+  if (!t_ik_unkeyed || std::none_of(kept_.begin(), kept_.end(), [](const Kept &k) { return k.pinned; })) {
+    return;
+  }
+  for (const Kept &kept : kept_) {
+    if (Layer *layer = kept.moving || kept.changed ? layer_find(doc, kept.layer) : nullptr) {
+      layer->bones = bones_taken_in(std::move(layer->bones));
+    }
+  }
+  bone_outer_parents_update(doc);
+}
+
+void HungChildrenKeep::held_already(uint64_t layer)
+{
+  for (Kept &kept : kept_) {
+    kept.pinned &= kept.layer != layer;
+  }
+}
+
+std::vector<Bone> *HungChildrenKeep::before_hold(uint64_t layer)
+{
+  return &before_hold_[layer];
+}
+
+void HungChildrenKeep::put_back_setup(Document &doc)
+{
+  take_back(doc);
+  /* Where the move takes what is picked: in the layers moved, as each has it before it puts its other bones back, what a bone picked
+   * around them carries along with that (as in one bone layer). */
+  std::map<uint64_t, std::vector<BonePose>> moved_to;
+  std::map<uint64_t, std::vector<Bone>> placed;
+  const bool carries = std::any_of(before_hold_.begin(), before_hold_.end(), [](const auto &at) { return !at.second.empty(); });
+  for (const Kept &kept : kept_) {
+    if (Layer *layer = kept.moving ? layer_find(doc, kept.layer) : nullptr) {
+      placed[kept.layer] = layer->bones;
+      if (const auto it = before_hold_.find(kept.layer); it != before_hold_.end() && it->second.size() == layer->bones.size()) {
+        layer->bones = it->second;
+      }
+    }
+  }
+  if (carries) {
+    bone_outer_parents_update(doc);
+  }
+  for (auto &[id, bones] : placed) {
+    Layer *layer = layer_find(doc, id);
+    moved_to[id] = armature_pose(*layer, true);
+    layer->bones = std::move(bones);
+  }
+  for (Kept &kept : kept_) {
+    /* (Each time: the layer before this one may have put back what this one hangs from.) */
+    bone_outer_parents_update(doc);
+    Layer *layer = layer_find(doc, kept.layer);
+    if (!layer || layer->bones.size() != kept.bones.size()) {
+      continue;
+    }
+    bool off = false;
+    for (size_t i = 0; i < kept.bones.size() && !off; i++) {
+      off = kept.moving && layer->bones[i].outer_carried;
+    }
+    for (size_t i = 0; i < kept.bones.size() && !off; i++) {
+      const Transform2D now = bone_outer_frame(layer->bones[i], true), was = bone_outer_frame(kept.bones[i], true);
+      off = layer->bones[i].outer_bone != 0 &&
+            (distance(now.apply({0.0f, 0.0f}), was.apply({0.0f, 0.0f})) > 1e-6f ||
+             distance(now.apply({1.0f, 0.0f}), was.apply({1.0f, 0.0f})) > 1e-6f ||
+             distance(now.apply({0.0f, 1.0f}), was.apply({0.0f, 1.0f})) > 1e-6f);
+    }
+    if (!off) {
+      continue;
+    }
+    if (kept.moving) {
+      hold_still_joints(*layer, kept.bones, picked_joints(*layer), &moved_to.at(kept.layer));
+      if (layer->mirror_x) {
+        armature_mirror_edits(*layer, kept.bones, true);
+      }
+      continue;
+    }
+    /* (Picked beside what the box is around, or with Mirror X the other side of one that is, it goes with what it hangs from.) */
+    std::vector<std::pair<bool, bool>> moves = picked_joints(*layer);
+    const std::vector<std::pair<bool, bool>> picked = moves;
+    for (size_t i = 0; i < moves.size() && layer->mirror_x; i++) {
+      if (const Bone *other = bone_find(*layer, bone_mirror_id(*layer, layer->bones[i].id))) {
+        const auto &[head, tail] = picked[size_t(other - layer->bones.data())];
+        moves[i] = {moves[i].first || head, moves[i].second || tail};
+      }
+    }
+    hold_still_joints(*layer, kept.bones, moves);
+    kept.changed = true;
+  }
+  bone_outer_parents_update(doc);
+}
+
+void HungChildrenKeep::each(const std::function<void(uint64_t layer, const std::vector<Bone> &was)> &fn) const
+{
+  for (const Kept &kept : kept_) {
+    fn(kept.layer, kept.bones);
+  }
+}
+
+std::vector<uint64_t> HungChildrenKeep::layers() const
+{
+  std::vector<uint64_t> out;
+  for (const Kept &kept : kept_) {
+    if (!kept.moving) {
+      out.push_back(kept.layer);
+    }
+  }
+  return out;
+}
+
+void HungChildrenKeep::take_back(Document &doc)
+{
+  bool any = false;
+  for (Kept &kept : kept_) {
+    Layer *layer = kept.changed && !kept.moving ? layer_find(doc, kept.layer) : nullptr;
+    if (layer && layer->bones.size() == kept.bones.size()) {
+      layer->bones = kept.bones;
+      any = true;
+    }
+    kept.changed = false;
+  }
+  if (any) {
+    bone_outer_parents_update(doc);
   }
 }
 
@@ -3850,7 +4969,8 @@ void armature_select_bones_in(Layer &armature, bool setup_frame, const std::func
   }
 }
 
-void armature_mirror_edits(Layer &armature, const std::vector<Bone> &original, bool setup_frame, bool children_stay)
+void armature_mirror_edits(Layer &armature, const std::vector<Bone> &original, bool setup_frame, bool children_stay, bool stretch,
+                           uint64_t stays_with)
 {
   /* By the bones' own values, without constraints: each side's act on it afresh, so what they had done to the side edited
    * would be done to the other twice. */
@@ -3875,15 +4995,116 @@ void armature_mirror_edits(Layer &armature, const std::vector<Bone> &original, b
     /* Past rounding: a bone that was only rebuilt in place didn't move. */
     changed[i] = distance(before[i].head, after[i].head) > 1e-5f || distance(before[i].tail, after[i].tail) > 1e-5f;
   }
+  const auto picked = [&](size_t j) {
+    const Bone &b = original[j];
+    return b.selected || b.select_tail || (b.select_head && !b.connected);
+  };
+  bool any_picked = false;
+  for (size_t j = 0; j < n; j++) {
+    any_picked = any_picked || (changed[j] && picked(j));
+  }
+  /* Moved itself. (With nothing picked, a script's edit: by the values it changed.) */
+  const auto edited = [&](size_t j) {
+    const Bone &a = armature.bones[j], &b = original[j];
+    return any_picked ? picked(j) : a.position != b.position || a.angle != b.angle || a.scale != b.scale;
+  };
+  /* Of each pinned point its chain. */
+  std::vector<std::pair<size_t, std::vector<size_t>>> pinned;
+  for (size_t i = 0; i < n && !setup_frame; i++) {
+    for (const BoneConstraint &c : armature.bones[i].constraints) {
+      if ((c.type == BoneConstraintType::IKEnd || c.type == BoneConstraintType::IKBase) && c.enabled && c.pin != IK_PIN_NONE) {
+        if (std::vector<size_t> chain = armature_ik_chain(armature, i, c.type); !chain.empty()) {
+          pinned.emplace_back(i, std::move(chain));
+        }
+      }
+    }
+  }
+  /* A bone of a pinned arm edited, the arm's own values take in what its pin had it turned by already: one that shows where it did
+   * wasn't moved. */
+  if (any_picked && !pinned.empty()) {
+    shown_before = bones_full_pose(original, false, armature.pose_frame, nullptr);
+    const std::vector<BonePose> shown = armature_keyed_pose(armature, false);
+    for (const auto &[i, chain] : pinned) {
+      for (const size_t j : chain) {
+        changed[j] = changed[j] && (edited(j) || distance(shown_before[j].head, shown[j].head) > 1e-4f ||
+                                    distance(shown_before[j].tail, shown[j].tail) > 1e-4f);
+      }
+    }
+  }
+  const auto below = [&](size_t j, const std::vector<bool> &of) {
+    const auto parent = index.find(armature.bones[j].parent);
+    return parent != index.end() && parent->second != int(j) && of[size_t(parent->second)];
+  };
+  /* A bone of the chain's parents that `moves` is moved by. */
+  const auto moved_above = [&](size_t i, const std::vector<size_t> &chain, auto &&moves) {
+    int at = int(i);
+    for (size_t steps = 0; at >= 0 && steps < n; steps++) {
+      if (size_t(at) != i && std::find(chain.begin(), chain.end(), size_t(at)) == chain.end() && moves(size_t(at))) {
+        return true;
+      }
+      const auto up = index.find(armature.bones[size_t(at)].parent);
+      at = up == index.end() || up->second == at ? -1 : up->second;
+    }
+    return false;
+  };
+  /* An arm its pin turned, as the body around it was moved, isn't an edit for the other side to take. */
+  std::vector<bool> pin_turned(n);
+  for (const auto &[i, chain] : pinned) {
+    if (any_picked ? !edited(i) && std::none_of(chain.begin(), chain.end(), edited) : moved_above(i, chain, edited)) {
+      for (const size_t j : chain) {
+        pin_turned[j] = true;
+      }
+    }
+  }
+  for (const int i : bones_parents_first(armature)) {
+    pin_turned[size_t(i)] = pin_turned[size_t(i)] || (below(size_t(i), pin_turned) && !(any_picked && edited(size_t(i))));
+  }
   /* Each bone that moved drives its other side, unless that side moved too (both picked). */
   std::vector<int> source(n, -1);
   for (size_t i = 0; i < n; i++) {
-    if (!changed[i]) {
+    if (!changed[i] || pin_turned[i]) {
       continue;
     }
     const auto m = index.find(bone_mirror_id(armature, armature.bones[i].id));
     if (m != index.end() && m->second != int(i) && !changed[m->second]) {
       source[m->second] = int(i);
+    }
+  }
+  /* Posing, a bone that only went along with its parent isn't an edit for the other side to take: that side goes along with its own
+   * parent, keeping its own pose, as one in a bone layer inside does. */
+  if (!setup_frame) {
+    const auto values_changed = [&](size_t j) {
+      const Bone &a = armature.bones[j], &b = original[j];
+      return distance(a.position, b.position) > 1e-5f || std::fabs(a.angle - b.angle) > 1e-5f || distance(a.scale, b.scale) > 1e-5f;
+    };
+    std::vector<bool> moves = changed;
+    for (const int i : bones_parents_first(armature)) {
+      const size_t j = size_t(i);
+      if (source[j] >= 0) {
+        const size_t from = size_t(source[j]);
+        source[j] = below(j, moves) && !values_changed(from) && !(any_picked && edited(from)) ? -1 : source[j];
+        moves[j] = true;
+      }
+    }
+  }
+  /* A pinned arm on the other side that only hangs from what was moved (or from a bone of the middle moved itself: a hand still on
+   * its pin after that reads as not moved) isn't given this side's: it goes along with the body there and is held on its pin, as here. One whose own bones were moved here (its hand, by the point it is pinned at) takes them. */
+  std::vector<bool> hangs(n), held_points(n), put_back(n);
+  if (!setup_frame) {
+    const auto moved_here = [&](size_t j) { return source[j] >= 0 && edited(size_t(source[j])); };
+    const auto moves_it = [&](size_t j) { return moved_here(j) || (changed[j] && edited(j)); };
+    for (const auto &[i, chain] : pinned) {
+      if ((any_picked && (moved_here(i) || std::any_of(chain.begin(), chain.end(), moved_here))) || !moved_above(i, chain, moves_it)) {
+        continue;
+      }
+      held_points[i] = true;
+      for (const size_t j : chain) {
+        hangs[j] = true;
+      }
+    }
+    /* And what hangs from it, but for what was moved here itself. */
+    for (const int i : bones_parents_first(armature)) {
+      hangs[size_t(i)] = hangs[size_t(i)] || (below(size_t(i), hangs) && !(any_picked && moved_here(size_t(i))));
     }
   }
   const auto reflect = [](float2 p) { return float2(-p.x, p.y); };
@@ -3899,7 +5120,7 @@ void armature_mirror_edits(Layer &armature, const std::vector<Bone> &original, b
     rest[i] = parent_rest * bone_local(b.setup_position, b.setup_angle, b.setup_scale);
     const Transform2D keep_end = has_parent ? bone_keep_end_values(b, armature.bones[size_t(parent->second)], setup_frame) :
                                               bone_outer_keep_end(b, setup_frame);
-    if (source[i] >= 0) {
+    if (source[i] >= 0 && !hangs[size_t(i)]) {
       const Bone &src = armature.bones[source[i]];
       const Transform2D to_parent = (parent_frame * keep_end).inverted();
       const Transform2D to_axes =
@@ -3921,14 +5142,16 @@ void armature_mirror_edits(Layer &armature, const std::vector<Bone> &original, b
         unmoved_values_keep(b, original[i]);
       }
     }
-    else if (children_stay && !setup_frame && has_parent && source[parent->second] >= 0 && !changed[i] &&
-             !bone_is_controller(b))
+    else if ((children_stay || (stays_with != 0 && up && bone_mirror_id(armature, up->id) == stays_with)) && !setup_frame &&
+             has_parent && source[parent->second] >= 0 &&
+             !hangs[size_t(parent->second)] && !changed[i] && !bone_is_controller(b))
     {
       /* What hangs from a bone moved for the other side stays, as on this side. */
       if (shown_before.empty()) {
         shown_before = bones_full_pose(original, false, armature.pose_frame, nullptr);
       }
       child_put_back(armature, original, shown_before, size_t(i), size_t(parent->second), false);
+      put_back[size_t(i)] = true;
     }
     frame[i] = bone_on_parent(b, parent_frame, parent_rest, bone_local(keep_end.apply(b.position), b.angle, b.scale), setup_frame,
                               bone_values_carry(b, up, parent_frame, parent_flip, setup_frame));
@@ -3943,6 +5166,9 @@ void armature_mirror_edits(Layer &armature, const std::vector<Bone> &original, b
       }
     }
     hold_still_joints(armature, original, moves);
+  }
+  else if (std::find(held_points.begin(), held_points.end(), true) != held_points.end()) {
+    armature_ik_hold(armature, original, n, BoneConstraintType::IKEnd, stretch, put_back, &held_points);
   }
 }
 
@@ -4601,6 +5827,21 @@ const Layer *layer_whole_binder(const Document &doc, const Layer &layer)
   return group->points_follow_bone() && !layer.is_group() && !layer.has_drawing() ? group : nullptr;
 }
 
+static bool knob_followed(const Bone *pb, const Bone &child)
+{
+  return pb && child.follow_knob && bone_is_controller(*pb);
+}
+
+const Transform2D &bone_hung_from(const BonePose &parent, const Bone *pb, const Bone &child)
+{
+  return knob_followed(pb, child) ? parent.knob : parent.pose;
+}
+
+Transform2D bone_axes_hung_from(const BonePose &parent, const Bone *pb, const Bone &child)
+{
+  return knob_followed(pb, child) ? parent.knob : parent.carry * parent.kept;
+}
+
 Transform2D bone_outer_frame(const Bone &bone, bool setup_frame)
 {
   return bone.outer_bone == 0 ? Transform2D() : setup_frame ? bone.outer_setup : bone.outer_pose;
@@ -4614,20 +5855,47 @@ float frame_size(const Transform2D &t)
 
 /* A bone's length and position keys are in its parent's frame: hung from one of another size (a bone layer around it
  * scaled), they are scaled by `by` to stay the same size. */
-void bone_frame_resize(Bone &bone, float length, float by)
+void bone_position_keys_map(Bone &bone, const Transform2D &by)
 {
-  bone.length = length * by;
-  if (std::fabs(by - 1.0f) <= 1e-6f) {
+  if (std::fabs(by.a - 1.0f) <= 1e-6f && std::fabs(by.b) <= 1e-6f && std::fabs(by.c) <= 1e-6f && std::fabs(by.d - 1.0f) <= 1e-6f) {
     return;
   }
+  const auto map = [&](Key<float2> &k) {
+    k.value = by.apply_vector(k.value);
+    key_path_shape_map(k, [&](float2 &v) { v = by.apply_vector(v); });
+  };
   for (Key<float2> &k : bone.position_keys.keys) {
-    k.value = k.value * by;
+    map(k);
   }
   for (auto &[name, keys] : bone.position_keys.actions.writable()) {
     for (Key<float2> &k : keys) {
-      k.value = k.value * by;
+      map(k);
     }
   }
+  for (auto &[name, k] : bone.position_keys.action_setup.writable()) {
+    k.path_in = by.apply_vector(k.path_in);
+    k.path_out = by.apply_vector(k.path_out);
+  }
+}
+
+Transform2D bone_changes_map(const Bone &bone, const Transform2D &parent, float angle, const Transform2D &hung, float hung_angle)
+{
+  const float size = frame_size(hung) / std::max(frame_size(parent), 1e-12f);
+  const Transform2D even = Transform2D::scaling({size, size});
+  /* A knob's place is in its box. */
+  if (bone_is_controller(bone) || frame_size(parent) <= 1e-9f || frame_size(hung) <= 1e-9f) {
+    return even;
+  }
+  Transform2D by = Transform2D::rotate(-angle) * parent.inverted() * hung * Transform2D::rotate(hung_angle);
+  by.tx = by.ty = 0.0f;
+  const float off = 1e-5f * std::max(size, 1e-6f);
+  /* Sizes alone (and turned over), to the last bit. */
+  if (std::fabs(by.b) <= off && std::fabs(by.c) <= off && std::fabs(std::fabs(by.a) - size) <= off &&
+      std::fabs(std::fabs(by.d) - size) <= off)
+  {
+    return Transform2D::scaling({std::copysign(size, by.a), std::copysign(size, by.d)});
+  }
+  return by;
 }
 
 /* A bone's frame from where it runs in bone layer space, given its parent's frame. */
@@ -4641,10 +5909,14 @@ void bone_place(Bone &bone, const Transform2D &parent, float2 head, float2 tail)
   bone.scale = {1.0f, 1.0f};
 }
 
-float frame_hung_size(const Bone &bone, const Transform2D &setup)
+Transform2D frame_hung(const Bone &bone, const Transform2D &setup)
 {
-  const float own = std::sqrt(std::fabs(bone.scale.x * bone.scale.y));
-  return frame_size(setup) / (own > 1e-6f ? own : 1.0f);
+  const Transform2D own = bone_local({0.0f, 0.0f}, bone.angle, bone.scale);
+  if (std::fabs(bone.scale.x) <= 1e-6f || std::fabs(bone.scale.y) <= 1e-6f) {
+    const float size = frame_size(setup);
+    return Transform2D::scaling({size, size});
+  }
+  return setup * own.inverted();
 }
 
 void bone_placed_flip(Bone &bone, float2 scale)
@@ -4654,15 +5926,46 @@ void bone_placed_flip(Bone &bone, float2 scale)
   }
 }
 
-void bone_place_kept(Bone &bone, const Transform2D &parent, float2 head, float2 tail, float hung_size)
+/* Hung from a frame flipped where the one before wasn't, or the other way round: a turn one way is a turn the other, the bend
+ * at rest, the keys and the limits. (Which way it rests, bone_place works out.) */
+static void bone_turns_over(Bone &bone)
 {
+  const auto over = [](Channel<float> &keys) {
+    channel_values_map(keys, [](float v) { return -v; });
+    keys.last = -keys.last;
+    keys.from_action_bones = -keys.from_action_bones;
+  };
+  over(bone.angle_keys);
+  bone_curve_channels(bone, [&](std::string_view name, float &value, Channel<float> &keys) {
+    if (bone_curve_channel_is_angle(name)) {
+      value = -value;
+      over(keys);
+    }
+  });
+  for (BoneConstraint &c : bone.constraints) {
+    c.min_angle = -std::exchange(c.max_angle, -c.min_angle);
+  }
+}
+
+bool frames_turned_over(const Transform2D &a, const Transform2D &b)
+{
+  return linear_det(a) * linear_det(b) < 0.0f;
+}
+
+void bone_place_kept(Bone &bone, const Transform2D &parent, float2 head, float2 tail, const Transform2D &hung)
+{
+  const float was = bone.angle;
   const float length = bone.length;
   const float2 scale = bone.scale;
   bone_place(bone, parent, head, tail);
   const float along = std::fabs(scale.y);
   const float shown = bone.length;
   bone_placed_flip(bone, scale);
-  bone_frame_resize(bone, length, hung_size / std::max(frame_size(parent), 1e-12f));
+  bone.length = length * (frame_size(hung) / std::max(frame_size(parent), 1e-12f));
+  bone_position_keys_map(bone, bone_changes_map(bone, parent, bone.angle, hung, was));
+  if (!bone_is_controller(bone) && frames_turned_over(parent, hung)) {
+    bone_turns_over(bone);
+  }
   /* Under a frame stretched one way its length isn't its parents' sizes' share alone. */
   if (along > 1e-6f && std::fabs(shown / along - bone.length) > 1e-5f * std::max(bone.length, 1e-6f)) {
     bone.length = shown / along;
@@ -4738,7 +6041,7 @@ void BonesRestKeep::finish(Layer &armature, bool setup) const
       /* What it hangs from is where it was: so is it, to the last bit. */
       continue;
     }
-    bone_place_kept(*b, parent, rest.head, rest.tail, frame_size(rest.parent));
+    bone_place_kept(*b, parent, rest.head, rest.tail, rest.parent);
     if (setup) {
       b->setup_position = b->position;
       b->setup_angle = b->angle;
@@ -4758,8 +6061,9 @@ void BonesRestKeep::finish(Layer &armature, bool setup) const
   }
 }
 
-/* Bone `b` of `inner` hangs from bone `parent` of `outer`, a bone layer around it, staying where it rests. */
-bool bone_outer_parent_set(Document &doc, Layer &inner, Bone &b, Layer &outer, uint64_t parent)
+/* Bone `b` of `inner` hangs from bone `parent` of `outer`, a bone layer around it, staying where it rests. (Onto a
+ * controller, from its knob, unless not `follow_knob`: from its box.) */
+bool bone_outer_parent_set(Document &doc, Layer &inner, Bone &b, Layer &outer, uint64_t parent, bool follow_knob)
 {
   const std::vector<BonePose> poses = armature_pose(inner);
   const std::vector<BonePose> up = armature_pose(outer);
@@ -4774,10 +6078,12 @@ bool bone_outer_parent_set(Document &doc, Layer &inner, Bone &b, Layer &outer, u
   b.connected = false;
   b.outer_layer = outer.id;
   b.outer_bone = parent;
+  b.follow_knob = follow_knob;
   b.outer_setup = b.outer_pose = b.outer_carry = frame;
   b.outer_flip = Transform2D();
   b.outer_stretch = 1.0f;
   b.outer_length = 0.0f;
+  b.outer_still.reset();
   kept.finish(inner, true);
   return true;
 }
@@ -4790,6 +6096,7 @@ void bone_outer_parent_clear(const Layer &inner, Bone &b)
   b.outer_setup = b.outer_pose = b.outer_carry = b.outer_flip = Transform2D();
   b.outer_stretch = 1.0f;
   b.outer_length = 0.0f;
+  b.outer_still.reset();
   kept.finish(const_cast<Layer &>(inner), true);
 }
 
@@ -4807,7 +6114,8 @@ static void bone_outer_parent_lost(Layer &inner, Bone &b, bool setup_frame)
     float2 transform;
     float turn = 0.0f;
     float2 scale;
-    float hung = 1.0f;
+    Transform2D hung;
+    float hung_angle = 0.0f;
   };
   std::vector<Posed> posed;
   const auto gather = [&posed](auto &&self, Layer &layer) -> void {
@@ -4824,33 +6132,75 @@ static void bone_outer_parent_lost(Layer &inner, Bone &b, bool setup_frame)
   };
   gather(gather, inner);
   for (Posed &p : posed) {
-    p.hung = frame_size(bone_hung_now(*p.armature, *p.bone));
+    p.hung = bone_hung_now(*p.armature, *p.bone);
+    p.hung_angle = p.bone->angle;
   }
   bone_outer_parent_clear(inner, b);
   /* (All measured before any goes back to its pose.) */
   for (Posed &p : posed) {
-    p.hung /= std::max(frame_size(bone_hung_now(*p.armature, *p.bone)), 1e-12f);
+    if (!bone_is_controller(*p.bone) && frames_turned_over(bone_hung_now(*p.armature, *p.bone), p.hung)) {
+      p.turn = -p.turn;
+    }
+    p.hung = bone_changes_map(*p.bone, bone_hung_now(*p.armature, *p.bone), p.bone->angle, p.hung, p.hung_angle);
   }
   for (const Posed &p : posed) {
     Bone &x = *p.bone;
     x.transform = p.transform;
     x.turn = p.turn;
     x.scale = p.scale;
-    if (std::fabs(p.hung - 1.0f) > 1e-6f) {
-      /* As its keys are (bone_frame_resize), and still as recorded: not an edit. */
+    if (std::fabs(p.hung.a - 1.0f) > 1e-6f || std::fabs(p.hung.b) > 1e-6f || std::fabs(p.hung.c) > 1e-6f || std::fabs(p.hung.d - 1.0f) > 1e-6f) {
+      /* As its keys are (bone_position_keys_map), and still as recorded: not an edit. */
       Channel<float2> &ch = x.position_keys;
       const bool recorded = ch.has_last && ch.last == x.transform;
-      x.transform = x.transform * p.hung;
-      ch.from_action_bones = ch.from_action_bones * p.hung;
-      ch.fix_between = ch.fix_between * p.hung;
-      ch.last = recorded ? x.transform : ch.last * p.hung;
+      x.transform = p.hung.apply_vector(x.transform);
+      ch.from_action_bones = p.hung.apply_vector(ch.from_action_bones);
+      ch.fix_between = p.hung.apply_vector(ch.fix_between);
+      ch.last = recorded ? x.transform : p.hung.apply_vector(ch.last);
     }
     bone_values_from_changes(x);
   }
 }
 
-void bones_mark_carried(Document &doc, const std::vector<Layer *> &moving)
+/* Whether bone `b` of `rig` goes along with one moved in another of `moving`, bones that aren't picked staying where they are:
+ * the one it hangs from is picked there, or goes along so itself. (Its own bone layer's marked first, from the top down.) */
+static bool bone_outer_carries(const Document &doc, const std::vector<Layer *> &moving, const Layer &rig, const Bone &b)
 {
+  const Layer *at = &rig;
+  const Bone *bone = &b;
+  for (int guard = 0; guard < 256; guard++) {
+    const Bone *up = bone_find(*at, bone->parent);
+    if (up == bone) {
+      return false;
+    }
+    if (!up && bone->outer_bone != 0) {
+      const uint64_t id = bone->outer_layer;
+      at = std::any_of(moving.begin(), moving.end(), [&](const Layer *l) { return l->id == id; }) ? layer_find(doc, id) : nullptr;
+      up = at ? bone_find(*at, bone->outer_bone) : nullptr;
+    }
+    if (!up) {
+      return false;
+    }
+    if (bone_picked(*up)) {
+      return at != &rig || up->outer_carried;
+    }
+    if (!bone_is_controller(*up)) {
+      return false;
+    }
+    bone = up;
+  }
+  return false;
+}
+
+void bones_mark_carried(Document &doc, const std::vector<Layer *> &moving, bool children_stay)
+{
+  if (children_stay) {
+    for (Layer *rig : moving) {
+      for (const int i : bones_parents_first(*rig)) {
+        rig->bones[size_t(i)].outer_carried = bone_outer_carries(doc, moving, *rig, rig->bones[size_t(i)]);
+      }
+    }
+    return;
+  }
   const auto root_of = [](const Layer &rig, const Bone *b) {
     for (int guard = 0; guard < 256; guard++) {
       const Bone *up = bone_find(rig, b->parent);
@@ -4868,12 +6218,12 @@ void bones_mark_carried(Document &doc, const std::vector<Layer *> &moving)
       /* Up through the bone layers around it, as far as bones hang there. */
       for (int guard = 0; guard < 64 && root && root->outer_bone != 0 && !b.outer_carried; guard++) {
         const uint64_t id = root->outer_layer;
-        const Layer *outer = std::find_if(moving.begin(), moving.end(), [&](const Layer *l) { return l->id == id; }) != moving.end()
-                                 ? layer_find(doc, id)
-                                 : nullptr;
+        /* (Through one with nothing picked too: what moves around that carries them all.) */
+        const bool moves = std::any_of(moving.begin(), moving.end(), [&](const Layer *l) { return l->id == id; });
+        const Layer *outer = layer_find(doc, id);
         const Bone *parent = outer ? bone_find(*outer, root->outer_bone) : nullptr;
         for (const Bone *at = parent; at && !b.outer_carried; at = at->parent != at->id ? bone_find(*outer, at->parent) : nullptr) {
-          b.outer_carried = bone_picked(*at);
+          b.outer_carried = moves && bone_picked(*at);
         }
         root = parent ? root_of(*outer, parent) : nullptr;
       }
@@ -4922,6 +6272,19 @@ static std::set<int> ik_keyed_frames_within(const Layer &layer)
   return frames;
 }
 
+std::vector<BonePose> bones_posed_by_keys(const std::vector<Bone> &bones, int frame)
+{
+  PoseExtras extras;
+  extras.frame = frame;
+  return bones_pose(bones_keyed_at(bones, frame), frame == 0, extras);
+}
+
+BoneOuterAt bone_outer_at(const Transform2D &to_here, const BonePose &outer, const Bone *pb, const Bone &b)
+{
+  return {to_here * bone_hung_from(outer, pb, b), to_here * bone_axes_hung_from(outer, pb, b), flip_seen(to_here, outer.flip),
+          pb && !bone_is_controller(*pb) ? outer.stretch : 1.0f};
+}
+
 void bone_outer_parents_update(Document &doc)
 {
   const bool setup_frame = doc.frame_current == 0;
@@ -4937,7 +6300,7 @@ void bone_outer_parents_update(Document &doc)
     }
     return true;
   };
-  std::map<uint64_t, std::vector<BonePose>> poses;
+  std::map<uint64_t, std::vector<BonePose>> poses, still;
   /* An outer bone layer's keyed poses, by its id and the frame. */
   std::map<std::pair<uint64_t, int>, std::vector<BonePose>> keyed;
   std::vector<const Layer *> around;
@@ -4950,6 +6313,7 @@ void bone_outer_parents_update(Document &doc)
       const std::set<int> ik_frames = ik_keyed_frames_within(layer);
       for (Bone &b : layer.bones) {
         b.outer_keyed.clear();
+        b.outer_still.reset();
         if (b.outer_bone == 0) {
           continue;
         }
@@ -4963,29 +6327,32 @@ void bone_outer_parents_update(Document &doc)
         if (parent) {
           const Transform2D to_here = layer_relative_transform(doc, layer.id, b.outer_layer);
           b.outer_setup = layer_setup_relative_transform(doc, layer.id, b.outer_layer) * parent->setup;
-          b.outer_pose = to_here * parent->pose;
-          /* Without the parent's stretch, for its axes; and how far it is stretched, for Keep End Distance. */
-          b.outer_carry = to_here * parent->carry;
-          b.outer_flip = flip_seen(to_here, parent->flip);
           const Bone *pb = bone_find(**outer, b.outer_bone);
+          b.outer_pose = to_here * bone_hung_from(*parent, pb, b);
+          /* Without the parent's stretch, for its axes; and how far it is stretched, for Keep End Distance. */
+          b.outer_carry = to_here * bone_axes_hung_from(*parent, pb, b);
+          b.outer_flip = flip_seen(to_here, parent->flip);
           b.outer_stretch = pb && !bone_is_controller(*pb) ? parent->stretch : 1.0f;
           b.outer_length = pb ? pb->length : 0.0f;
+          if (!setup_frame && !ik_frames.empty() && bones_swayed((*outer)->bones, &(*outer)->dynamics_now)) {
+            auto it = still.find(b.outer_layer);
+            if (it == still.end()) {
+              it = still.emplace(b.outer_layer, bones_still_pose((*outer)->bones, (*outer)->pose_frame)).first;
+            }
+            if (const BonePose *then = bone_pose_find(it->second, b.outer_bone)) {
+              b.outer_still = bone_outer_at(to_here, *then, pb, b);
+            }
+          }
           /* Where IK's keyed poses need it: as the outer bone layer's keys put that bone on each of their frames (in
            * this bone layer's space as it is now: the bone layers between taken as they are). */
           for (const int k : ik_frames) {
             auto it = keyed.find({b.outer_layer, k});
             if (it == keyed.end()) {
               const int then_frame = held((*outer)->id) ? 0 : k;
-              PoseExtras ek;
-              ek.frame = then_frame;
-              it = keyed
-                       .emplace(std::pair{b.outer_layer, k},
-                                bones_pose(bones_keyed_at((*outer)->bones, then_frame), then_frame == 0, ek))
-                       .first;
+              it = keyed.emplace(std::pair{b.outer_layer, k}, bones_posed_by_keys((*outer)->bones, then_frame)).first;
             }
             if (const BonePose *then = bone_pose_find(it->second, b.outer_bone)) {
-              b.outer_keyed[k] = {to_here * then->pose, to_here * then->carry, flip_seen(to_here, then->flip),
-                                  pb && !bone_is_controller(*pb) ? then->stretch : 1.0f};
+              b.outer_keyed[k] = bone_outer_at(to_here, *then, pb, b);
             }
           }
           continue;
@@ -4996,6 +6363,7 @@ void bone_outer_parents_update(Document &doc)
       self(self, layer.children);
       around.pop_back();
       poses.erase(layer.id);
+      still.erase(layer.id);
     }
   };
   visit(visit, doc.layers);

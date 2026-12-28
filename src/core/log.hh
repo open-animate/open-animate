@@ -22,6 +22,19 @@ struct Report {
 void report(ReportType type, const std::string &message, bool banner = true);
 const std::vector<Report> &reports();
 
+/* While one is alive, reports are kept in it and nothing is shown: for work that may be done over another way, whoever holds
+ * them reporting those that still say something true. */
+struct ReportsHeld {
+  std::vector<Report> held;
+  ReportsHeld();
+  ~ReportsHeld();
+  ReportsHeld(const ReportsHeld &) = delete;
+  ReportsHeld &operator=(const ReportsHeld &) = delete;
+
+ private:
+  ReportsHeld *outer_;
+};
+
 /* The report the status bar shows: the latest Info, Warning or Error. `title` is a bold lead-in
  * (what went wrong) and `hint` what to do, when the report has them; `serial` counts them, so the
  * status bar sees a new one. */

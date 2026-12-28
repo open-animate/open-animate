@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <memory>
 #include <set>
+#include <utility>
 
 #include "core/log.hh"
 #include "data/document.hh"
@@ -28,6 +29,7 @@
 #include "ops/stretch_sync.hh"
 #include "ops/gradient_ops.hh"
 #include "ops/undo.hh"
+#include "ops/view_state.hh"
 #include "wm/context.hh"
 #include "core/profile.hh"
 
@@ -197,6 +199,8 @@ static LastOperation g_last_redo;
 static bool g_has_last_redo = false;
 /* What it is run on instead (operator_last_redo_base). */
 static std::shared_ptr<const Document> g_last_redo_base;
+/* What it drew with (OPTYPE_DRAWS). */
+static std::shared_ptr<const ToolSettings> g_last_redo_tool;
 
 const LastOperation *operator_last_redo(const Context &C)
 {
@@ -224,6 +228,7 @@ void operator_last_redo_clear()
 {
   g_has_last_redo = false;
   g_last_redo_base.reset();
+  g_last_redo_tool.reset();
 }
 
 OpStatus operator_redo_last(Context &C, const OpArgs &args)
@@ -234,7 +239,7 @@ OpStatus operator_redo_last(Context &C, const OpArgs &args)
   }
   const std::string idname = last->idname, area = last->area;
   const bool stepped = last->stepped;
-  /* As Undo does: the frame, the texts and the overlays aren't part of the step. */
+  /* As Undo does: the frame, the texts and how it is shown and edited (Auto Keying) aren't part of the step. */
   const std::shared_ptr<const Document> base = g_last_redo_base;
   /* With no step of its own there is nothing to undo, and nothing to redo should it be cancelled: only what it is run
    * on is put in, and taken out again. */
@@ -254,12 +259,7 @@ OpStatus operator_redo_last(Context &C, const OpArgs &args)
     if (!stepped && !base) {
       return;
     }
-    const int frame = C.document->frame_current;
-    auto texts = C.document->texts;
-    const ViewportOverlays overlays = C.document->overlays;
-    auto ui_open = C.document->ui_open;
-    const ViewportView view = C.document->view;
-    const ViewportShading shading = C.document->shading;
+    ViewState view = view_state_get(*C.document);
     /* Nor is whether it edits or poses there: the step was made in the mode it is in. */
     const bool edit_frame_zero = C.document->edit_frame_zero;
     const int mode_frame = C.document->edit_mode_frame;
@@ -279,9 +279,7 @@ OpStatus operator_redo_last(Context &C, const OpArgs &args)
     else {
       *C.document = *unstepped;
     }
-    C.document->view = view;
-    C.document->shading = shading;
-    C.document->frame_current = frame;
+    view_state_restore(*C.document, view);
     C.document->edit_frame_zero = edit_frame_zero;
     C.document->edit_mode_frame = mode_frame;
     C.document->edit_mode_layer = mode_layer;
@@ -291,9 +289,6 @@ OpStatus operator_redo_last(Context &C, const OpArgs &args)
       C.document->edit_frame_zero = made_edit;
       document_edit_mode_keep(*C.document);
     }
-    C.document->texts = std::move(texts);
-    C.document->overlays = overlays;
-    C.document->ui_open = std::move(ui_open);
     /* The frame gone to is shown first: what runs on it would be recorded as the frame the state was kept on. */
     animation_sync(*C.document);
   };
@@ -301,7 +296,28 @@ OpStatus operator_redo_last(Context &C, const OpArgs &args)
   /* As it was first run: from the same editor. */
   const std::string saved_area = C.area_type;
   C.area_type = area;
+  /* And with what it drew with; the tool is as it was left after. */
+  const std::shared_ptr<const ToolSettings> drew_with = g_last_redo_tool;
+  std::optional<ToolSettings> picked;
+  if (drew_with && C.wm) {
+    picked = std::exchange(C.wm->tool_settings, *drew_with);
+  }
   const OpStatus status = operator_call(C, idname, args);
+  if (picked) {
+    /* (But for what these keep for the next one, as their panels set it.) */
+    const ToolSettings &ran = C.wm->tool_settings;
+    if (idname == "draw.fill_bucket") {
+      picked->fill_bucket = ran.fill_bucket;
+    }
+    if (idname == "mesh.primitive_grid_add") {
+      picked->grid_columns = ran.grid_columns;
+      picked->grid_rows = ran.grid_rows;
+    }
+    if (ran.draw_fill != drew_with->draw_fill) {
+      picked->draw_fill = ran.draw_fill;
+    }
+    C.wm->tool_settings = std::move(*picked);
+  }
   C.area_type = saved_area;
   if (status == OpStatus::Cancelled) {
     /* The last result stands, and the panel stays on what was asked, for another option to make it work. */
@@ -464,6 +480,10 @@ OpStatus operator_call(Context &C, std::string_view idname, const OpArgs &args)
   C.undo_name.clear();
   const bool undo_step = (ot.flag & OPTYPE_UNDO) && g_undo_depth == 0;
   const uint64_t first_new = C.document ? C.document->next_layer_id : 0;
+  std::shared_ptr<const ToolSettings> draws_with;
+  if ((ot.flag & OPTYPE_DRAWS) && !outer_args && C.wm) {
+    draws_with = std::make_shared<const ToolSettings>(C.wm->tool_settings);
+  }
   struct UndoDepth {
     bool counts;
     explicit UndoDepth(bool c) : counts(c) { g_undo_depth += counts ? 1 : 0; }
@@ -613,6 +633,7 @@ OpStatus operator_call(Context &C, std::string_view idname, const OpArgs &args)
       g_last_redo.stepped = g_last_redo.change_count != changes_before;
       g_has_last_redo = true;
       g_last_redo_base.reset();
+      g_last_redo_tool = draws_with;
     }
   }
   return status;
@@ -647,11 +668,11 @@ bool operator_edits_artwork(const OperatorType &ot)
     return any_of({"draw.stroke", "draw.stroke_finish", "draw.quick_shape", "draw.fill_bucket"});
   }
   /* Not what picks, or moves points: that is taken into frame 0 as it is recorded (edits_into_frame_zero). Subdivide begins
-   * one itself where it needs to (splits_as_stored). */
+   * one itself where it needs to (splits_as_stored), and Paste Shapes without the shapes' keys: those come in as stored. */
   return id.rfind("mesh.", 0) == 0 && id.find("select") == std::string::npos && id.find("point_group") == std::string::npos &&
          !any_of({"mesh.translate", "mesh.rotate", "mesh.resize", "mesh.slide", "mesh.transform_selected", "mesh.cage_transform",
                   "mesh.radius_scale", "mesh.points_keyframe", "mesh.points_mean_set", "mesh.clear_location",
-                  "mesh.clear_handles", "mesh.smooth_points", "mesh.brush_set", "mesh.copy", "mesh.knife",
+                  "mesh.clear_handles", "mesh.smooth_points", "mesh.brush_set", "mesh.copy", "mesh.paste", "mesh.knife",
                   "mesh.subdivide"});
 }
 

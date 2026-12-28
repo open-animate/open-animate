@@ -13,7 +13,7 @@ import oanim
 
 ops, layers, doc = oanim.ops, oanim.data.layers, oanim.data.document
 FIN, NO = {"FINISHED"}, {"CANCELLED"}
-SETTINGS = ({"interp": "CYCLE"}, {"hold": "3"}, {"interval": "4"})
+SETTINGS = ({"hold": "3"}, {"interval": "4"})
 WORK = tempfile.mkdtemp(prefix="oanim_links_")
 SQUARE = [(0, 0), (.4, 0), (.4, .4), (0, .4)]
 

@@ -108,6 +108,25 @@ void frame_drawings_each(Layer &layer, const std::function<void(VectorDrawing &)
  * goes by the layer. Once on any other layer. */
 void frame_drawings_each_shown(Layer &layer, const std::function<void()> &change);
 void frame_pictures_each(Layer &layer, const std::function<void(RasterImage &)> &change);
+/* Every drawing changed, the one shown too, each as it is in the list: kept there as well, so the one shown doesn't read as
+ * edited since. */
+void frame_drawings_change(Layer &layer, const std::function<void(int id, VectorDrawing &)> &change);
+
+/* A frame a drawing is shown on, in a timeline: the main one (""), or an action's. */
+struct FrameShown {
+  std::string timeline;
+  int frame = 0;
+};
+/* For a change to `layer`'s drawings that goes by the frame, as a drawing holds still: one that would have two shapes gets a
+ * copy for the frames of each, its blocks parted there. `at` says what a drawing gets on a frame (told apart by those
+ * numbers), and `last` the frame from which that stays the same in a timeline. Its timing is its group's where it is in one,
+ * whose other layers get the copies too. Returns the drawings shown, each with a frame it is; `r_added`: how many were added. */
+std::map<int, FrameShown> frame_drawings_part(Document &doc, Layer &layer,
+                                              const std::function<std::vector<float>(int id, const FrameShown &on)> &at,
+                                              const std::function<int(const std::string &timeline)> &last, int *r_added);
+/* A layer's copy out of the frame-by-frame group its original is in: the timing it followed is its own, the drawing shown still
+ * shown. */
+void frame_timing_own(const Document &doc, Layer &layer);
 /* The artwork of drawing `id`, the one shown as it is now; null where it has none. */
 const VectorDrawing *frame_artwork(const Layer &layer, int id);
 const RasterImage *frame_picture(const Layer &layer, int id);

@@ -56,8 +56,10 @@ bool ui_curve_graph(TimingCurve &stored, const TimingCurve &fallback, const char
 /* Layer Colors' rows (ui_row_label rows): the colour of each brush layer with Layer Color on, then Reset (back to the
  * colours of the brush preset `b` was loaded from, `b.preset`); the switch, Strength and Color Blend are Brush
  * Settings'. True when anything changed; `r_finished` set when an edit ends (an undo step's place). Properties' rows
- * for a line. `ids` keeps two lists' widgets apart. */
-bool brush_layer_colors_rows(Document &doc, BrushSettings &b, bool *r_finished, const char *ids);
+ * for a line. `ids` keeps two lists' widgets apart. With `several` lines picked Reset (`r_reset`) is for each of them, to its
+ * own brush's colours, which the caller sees to for the others; `others_changed`: one of those has something to reset. */
+bool brush_layer_colors_rows(Document &doc, BrushSettings &b, bool *r_finished, const char *ids, bool several,
+                             bool others_changed, bool *r_reset);
 /* Whether Layer Colors has anything to show for `b`: a layer with it on. */
 bool brush_layer_colors_shown(Document &doc, const BrushSettings &b);
 /* The Taper panel's bar for `b`, `w` pixels long and `thick` across: each pixel column's width (0-1 of the line's)

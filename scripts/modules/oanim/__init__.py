@@ -810,13 +810,15 @@ class _Layer:
     def keyframes(self, path):
         """The keys of channel `path` ("position", "rotation", "scale", "opacity",
         "points[3].pos", "points[3].radius", "curves[0].points[2].curvature", ...): dicts with
-        "frame", "value", "interp" and the key's settings. Frame 0's key, where it holds a pose (frame0_posed), has the
+        "frame", "value", "interp" and the key's settings. A shape's colour ("shapes[0].fill_color",
+        "shapes[0].line_color") has (r, g, b, a) as each "value", and no keys until it is first keyed. Frame 0's key, where it holds a pose (frame0_posed), has the
         pose as its "value" and the setup as its "rest"."""
         return _oanim.layer_keyframes(self._id, path)
 
     def keyframe_insert(self, path="", frame=None):
         """Key channel `path` (or, with no path, every channel of the layer) at `frame` (default:
-        the current frame) with its current value, as the I key does."""
+        the current frame) with its current value, as the I key does. A shape's colour is keyed by its own path
+        ("shapes[0].fill_color"), its four numbers together: from then on a change to it is keyed as any other."""
         _oanim.layer_keyframe_insert(self._id, path, -1 if frame is None else frame)
 
     def keyframe_delete(self, path, frame):

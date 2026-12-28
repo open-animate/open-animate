@@ -428,12 +428,15 @@ bool raster_stroke_paint(RasterStroke &stroke, const Style &style, const InkStro
   /* The line through the pen's samples after the brush's own stabilizer, fed as they come. */
   BrushSettings brush = traced_stroke_brush(style.brush, ink);
   brush.stay_inside_line_art = stroke.line_art != nullptr;
-  const bool pen = ink.settings().pen;
-  if (!stroke.stabilizer_begun) {
-    stroke.stabilizer.begin(traced_stabilizer_settings(brush, pen || ink.settings().touch));
+  /* (A pen shows by a sample pressed less than fully: one that began at full pressure begins again there, or its start would
+   * stay a mouse's.) */
+  const bool pen = ink.settings().pen || ink.settings().touch;
+  if (!stroke.stabilizer_begun || stroke.stabilizer_pen != pen) {
+    stroke.stabilizer.begin(traced_stabilizer_settings(brush, pen));
+    stroke.feed = {};
     stroke.stabilizer_begun = true;
+    stroke.stabilizer_pen = pen;
   }
-  stroke.stabilizer.set_pen(pen || ink.settings().touch);
   const float pixel = ink.begun_view().pixel;
   std::vector<InkSample> inputs = traced_inputs(ink, pressure_curve);
   std::vector<InkSample> samples;

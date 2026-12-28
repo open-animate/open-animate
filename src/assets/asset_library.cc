@@ -1061,6 +1061,7 @@ static void preferences_apply(const json &j)
     const json &k = *it;
     if (auto v = k.find("interp"); v != k.end() && v->is_string()) {
       interp_from_identifier(v->get<std::string>(), &s.interp);
+      s.interp = s.interp == Interp::Cycle ? KeySettings().interp : s.interp;
     }
     if (auto v = k.find("ease"); v != k.end() && v->is_string()) {
       ease_from_identifier(v->get<std::string>(), &s.ease);
@@ -1140,7 +1141,7 @@ static void preferences_write()
     return;
   }
   static bool failed = false;
-  const bool written = file_replace(preferences_path(), preferences_json().dump(2) + "\n");
+  const bool written = file_replace(preferences_path(), preferences_json().dump(2, ' ', false, json::error_handler_t::replace) + "\n");
   if (!written && !failed) {
     report(ReportType::Error, "Couldn't save the preferences to " + path_to_utf8(preferences_path()) +
                                   ": is the disk full? They are as they were saved last");
@@ -1206,7 +1207,7 @@ void preferences_factory()
 
 std::string preferences_to_json()
 {
-  return preferences_json().dump(2);
+  return preferences_json().dump(2, ' ', false, json::error_handler_t::replace);
 }
 
 bool preferences_from_json(const std::string &text)

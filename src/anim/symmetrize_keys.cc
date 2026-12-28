@@ -341,6 +341,14 @@ void keep_drawing(VectorDrawing &now, const VectorDrawing &old, const Transform2
       }
     }
   }
+  for (Shape &shape : now.shapes) {
+    for (const Shape &was : old.shapes) {
+      if (was.id == shape.id) {
+        shape.smoothing_keys = was.smoothing_keys;
+        shape_color_keys_copy(shape, was);
+      }
+    }
+  }
 }
 
 void keep_layer(Layer &now, const Layer &old)
@@ -358,6 +366,20 @@ void keep_layer(Layer &now, const Layer &old)
     now.switch_keys = old.switch_keys;
   }
   now.opacity_keys = old.opacity_keys;
+  if (now.frame_by_frame && old.frame_by_frame) {
+    /* Its timing, showing the new drawings: each by its id (a copy keeps them), else the one at the same place in the list. */
+    const auto drawing_now = [&](float value) {
+      const auto by_id = [&](const FrameDrawing &d) { return float(d.id) == value; };
+      if (std::any_of(now.frame_drawings.begin(), now.frame_drawings.end(), by_id)) {
+        return value;
+      }
+      const auto at = std::find_if(old.frame_drawings.begin(), old.frame_drawings.end(), by_id);
+      const size_t place = size_t(at - old.frame_drawings.begin());
+      return at != old.frame_drawings.end() && place < now.frame_drawings.size() ? float(now.frame_drawings[place].id) : 0.0f;
+    };
+    now.frame_value = drawing_now(old.frame_value);
+    keys_taken(now.frame_keys, old.frame_keys, drawing_now);
+  }
   /* Its transform's keys as changes from the setup: onto the new one's. */
   const float2 moved = now.position - old.position, sheared = now.shear - old.shear;
   const float turned = now.rotation - old.rotation;
@@ -384,11 +406,26 @@ void keep_layer(Layer &now, const Layer &old)
         }
         m.bevel_amount_keys = w.bevel_amount_keys;
         m.deform_strength_keys = w.deform_strength_keys;
+        m.deform_shift_keys = w.deform_shift_keys;
+        m.deform_shift2_keys = w.deform_shift2_keys;
       }
     }
   }
   if (now.has_drawing() && old.has_drawing() && !now.is_reference() && !old.is_reference()) {
     keep_drawing(now.drawing, old.drawing, now.local_transform(), old.local_transform());
+  }
+  if (now.is_reference() && old.is_reference()) {
+    /* What it moved of its original's, by the original's points (whose ids the two sides share). */
+    const auto take = [](auto &moved, const auto &were) {
+      for (auto &[id, point] : moved) {
+        if (const auto it = were.find(id); it != were.end()) {
+          const float2 by = point.offset - it->second.offset;
+          keys_taken(point.offset_keys, it->second.offset_keys, [&](float2 v) { return v + by; });
+        }
+      }
+    };
+    take(now.reference.points, old.reference.points);
+    take(now.reference.handles, old.reference.handles);
   }
   if (now.is_bone_layer() && old.is_bone_layer()) {
     /* Bones by name: their keys are changes from their setup, so they come as they are. */
@@ -606,7 +643,26 @@ std::vector<std::string> symmetrize_actions_apply(Layer &copy, const SymmetrizeN
 
 void symmetrize_keep_partner(Layer &now, const Layer &old)
 {
+  /* (A frame-by-frame layer's timing goes with its drawings where the partner has none of its own.) */
+  std::map<uint64_t, std::pair<Channel<float>, float>> timings;
+  const auto each = [](auto &&self, Layer &l, const auto &f) -> void {
+    f(l);
+    for (Layer &child : l.children) {
+      self(self, child, f);
+    }
+  };
+  each(each, now, [&](Layer &l) {
+    if (l.frame_by_frame) {
+      timings[l.id] = {l.frame_keys, l.frame_value};
+    }
+  });
   layer_strip_keys(now, false, false);
+  each(each, now, [&](Layer &l) {
+    if (const auto it = timings.find(l.id); it != timings.end()) {
+      l.frame_keys = it->second.first;
+      l.frame_value = it->second.second;
+    }
+  });
   keep_layer(now, old);
 }
 

@@ -125,4 +125,87 @@ assert abs(angle(rig_b, "b") - rest_b - 0.5) < 1e-4, "still in B's wave after a 
 doc.frame_current = 0
 assert layer_json(snap(), mark.id) == layer_json(before, mark.id), "B's drawing kept its frame 0 keys"
 
+# --- Keep Animation while an action that poses frame 0 is open: its frame 0 is kept as its other frames are ----------------------
+import math
+
+
+def posed_rig():
+    ops.wm.read_homefile(confirmed="1")
+    doc.frame_current, doc.auto_key, doc.auto_freeze_keys = 0, True, False
+    ops.layer.new_bone()
+    rig = layers.active
+    rig.name = "Rig"
+    for name, head, tail, up in (("Arm", (0, 0), (1, 0), ""), ("Fore", (1, 0), (2, .2), "Arm")):
+        assert ops.armature.bone_add(name=name, head_x=str(head[0]), head_y=str(head[1]), tail_x=str(tail[0]),
+                                     tail_y=str(tail[1]), parent=up) == {'FINISHED'}
+        ops.armature.select_none()
+    ops.layer.new()
+    cup = layers.active
+    cup.name = "Cup"
+    cup.add_curve([(1, 0), (1.3, 0), (1.3, .3), (1, .3)], closed=True, fill=True)
+    if cup.parent is None:
+        assert ops.layer.move_to_group(group=str(named_layer("Rig").id)) == {'FINISHED'}
+    doc.frame_current = 9
+    named_layer("Cup").location_x = .2
+    named_layer("Cup").set_point(1, (1.4, 0))
+    named_layer("Rig").bone_set("Fore", angle=.5, scale=(1.1, 1.1))
+    doc.frame_current = 0
+    layers.active = named_layer("Rig")
+    assert ops.anim.action_new(name="Act") == {'FINISHED'}
+
+
+def named_layer(name):
+    return next(l for l in layers.all() if l.name == name)
+
+
+def in_act(frame, mode="POSE"):
+    ops.anim.action_set(name="")
+    doc.frame_current = 0
+    oanim.wm.set_edit_mode("EDIT")
+    layers.active = named_layer("Rig")
+    assert ops.anim.action_set(name="Act", layer=str(named_layer("Rig").id)) == {'FINISHED'}
+    doc.frame_current = frame
+    if frame == 0:
+        oanim.wm.set_edit_mode("POSE")
+        oanim.wm.set_edit_mode(mode)
+
+
+def fore_way(frame):
+    in_act(frame)
+    b = next(b for b in named_layer("Rig").bones if b["name"] == "Fore")
+    return math.atan2(b["tail"][1] - b["head"][1], b["tail"][0] - b["head"][0])
+
+
+def cup_shown(frame):
+    in_act(frame)
+    return [tuple(p[:2]) for p in named_layer("Cup").shown()[0]]
+
+
+for what in ("inherit_rotation", "weights"):
+    posed_rig()
+    doc.frame_current = 0
+    oanim.wm.set_edit_mode("POSE")
+    named_layer("Rig").bone_set("Arm", angle=.9)
+    doc.frame_current = 8
+    named_layer("Rig").bone_set("Arm", angle=.3)
+    look = fore_way if what == "inherit_rotation" else cup_shown
+    was = {f: look(f) for f in (0, 8)}
+    assert ops.anim.action_set(name="") == {'FINISHED'}
+    in_act(0, "EDIT")
+    if what == "inherit_rotation":
+        layers.active = named_layer("Rig")
+        named_layer("Rig").select_bone("Fore")
+        assert ops.armature.bone_relations_set(bone="Fore", keep_animation="1", inherit_rotation="0") == {'FINISHED'}
+    else:
+        layers.active = named_layer("Cup")
+        ops.mesh.select_all()
+        named_layer("Rig").select_bone("Arm")
+        assert ops.weight.automatic(keep_animation="1") == {'FINISHED'}
+    assert doc.action == "Act"
+    for f in (0, 8):
+        now = look(f)
+        off = abs(math.remainder(now - was[f], 2 * math.pi)) if what == "inherit_rotation" else max(
+            math.dist(p, q) for p, q in zip(now, was[f]))
+        assert off < 5e-3, (what, "frame", f, "of the open action is off by", off)
+
 print("test_keep_animation_edited_action: ok")

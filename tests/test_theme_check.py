@@ -47,12 +47,36 @@ try:
     assert _oanim.theme_fix_rule("panel.text") == fix
     theme_set(named={"panel.text": "readable({main.panel}, on {main.panel}, 2)"})
     assert _oanim.theme_fix_rule("panel.text") == fix, _oanim.theme_fix_rule("panel.text")
+    # A colour drawn on several backgrounds that fails on a later one is made readable there too
+    of_preview = lambda: [c for c in _oanim.theme_check() if c["fore"] == "brush_settings.preview"]
+    named = {"card.well": "#757679", "card": "#25262B", "brush_settings.preview.back": "#18191E", "brush_settings.preview": "#CECECE"}
+    theme_set(named=named)
+    assert [c["passes"] for c in of_preview()] == [True, True, False], of_preview()
+    theme_set(named=dict(named, **{"brush_settings.preview": _oanim.theme_fix_rule("brush_settings.preview")}))
+    assert all(c["passes"] for c in of_preview()), of_preview()
     # A see-through colour is judged as it shows on its background
     theme_set(named={"panel.text": "alpha({text}, 20%)"})
     assert not check("panel.text")["passes"]
     # A colour with no background to read on has no Fix
     assert _oanim.theme_fix_rule("panel.off") == ""
     print("fix: OK")
+
+    # --- Fix All never leaves anything harder to read: a colour others follow, fixed for the one light place it is drawn on, would
+    # darken them all on their dark panels, and one drawn on light and dark both would be worse on the other
+    theme_set(named={}, gap="#399B98", area="#7DC0B5", text="#EEF1F7", panel="#1D2330", bar="#0F131B", field="#0F131B", button="#2A3344",
+              popup="#161B26", kind="dark")
+    before = _oanim.theme_check()
+    for press in range(2):
+        _oanim.theme_fix()
+        after = _oanim.theme_check()
+        for was, now in zip(before, after):
+            assert now["passes"] or now["contrast"] >= was["contrast"] - .011, (press, was, now)
+        assert sum(not c["passes"] for c in after) < sum(not c["passes"] for c in before), (press, after)
+    left = {c["fore"] for c in after if not c["passes"]}
+    assert "text" in left and "area.text" not in left, left
+    named = json.loads(_oanim.preferences_json())["theme"]["named"]
+    assert "text" not in named and "area.text" in named, named
+    print("fix all: OK")
 
     # --- An icon hard to see on its surface is read against its rim, as it is drawn
     theme_set(named={"area.icon": "mix({main.area}, #FFFFFF, 8%)"}, icon_rim=100)
@@ -63,6 +87,22 @@ try:
     assert with_rim["against_rgb"] != with_rim["back_rgb"] and without["against_rgb"] == without["back_rgb"]
     assert with_rim["contrast"] > without["contrast"], (with_rim, without)
     print("rims: OK")
+
+    # --- Words on a field that is keyed or animated: as readable in a light theme as its words can be on a field
+    for preset, least in (("Light", 4.4), ("Default", 2.5)):
+        _oanim.theme_preset_set(preset)
+        colours = {c["name"]: c["rgb"] for c in _oanim.theme_colors()}
+
+        def light(rgb):
+            parts = [(rgb >> shift & 255) / 255 for shift in (16, 8, 0)]
+            parts = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in parts]
+            return .2126 * parts[0] + .7152 * parts[1] + .0722 * parts[2] + .05
+
+        for name in ("field.animated", "field.animated_lit", "field.keyed", "field.keyed_lit"):
+            if preset == "Light" or not name.endswith("_lit"):
+                a, b = sorted((light(colours["text"]), light(colours[name])))
+                assert b / a >= least, (preset, name, b / a)
+    print("keyed fields: OK")
 
     # --- All Colours' tree: each under the colour its rule names first, roots at the main colours
     theme_set(named={})

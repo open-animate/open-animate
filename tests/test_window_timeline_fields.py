@@ -199,6 +199,19 @@ def in_a_window():
         assert rows[749][1084 * size] > 200, "the tile's middle"
         assert crossed([(x, 749) for x in range(1052, 1116)]) == 2, "its outline left and right"
         assert crossed([(1084, y) for y in range(717, 781)]) == 2, "its outline above and below"
+
+        # --- One of seven alike made three times as big: the others' tiles are framed again too, all alike and all at once
+        go("for k in range(6):\n    ops.fbf.drawing_new(mode='DUPLICATE')", 0.6)
+        go("ops.mesh.select_all(); ops.mesh.resize(scale_x='3', scale_y='3')", 0.3)
+        mouse(700, 320)
+        time.sleep(1.2)
+        rows, size = pixel_rows(base64.b64decode(oa_remote.call(session, "screenshot", max_size=4096)["result"]["png"]))
+        widths = []
+        for k in range(7):
+            dark = [x for x in range(1052 + 78 * k, 1116 + 78 * k)
+                    if min(rows[y][x * size] for y in range(735, 763)) < 200]
+            widths.append(dark[-1] - dark[0] if dark else 0)
+        assert max(widths) > 55 and sorted(widths)[5] < 30, ("the tiles' drawings", widths)
         print("in a window", flush=True)
     finally:
         proc.kill()

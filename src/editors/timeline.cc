@@ -1023,14 +1023,14 @@ static bool interp_item(const char *name, const KeySettings &shape, bool selecte
                         bool selectable = false)
 {
   const std::string label = curve_room() + name;
-  const bool chosen = selectable ? ImGui::Selectable(label.c_str(), selected)
+  const bool chosen = selectable ? ImGui::Selectable(label.c_str(), selected, enabled ? 0 : ImGuiSelectableFlags_Disabled)
                                  : ui_menu_item(label.c_str(), nullptr, selected, enabled);
   const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
   const float h = b.y - a.y;
   const float x = a.x + (selectable ? 2.0f : ImGui::GetStyle().ItemSpacing.x * 0.5f);
   curve_draw(ImGui::GetWindowDrawList(), ImVec2(x, a.y + 2.0f), ImVec2(x + h * 1.5f, b.y - 2.0f), shape,
              enabled ? ui_col(UiColor::AccentFill) : ui_col(UiColor::TextHidden), 1.5f);
-  if (tooltip && tooltip[0] && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+  if (tooltip && tooltip[0] && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
     ImGui::SetTooltip("%s", tooltip);
   }
   return chosen;
@@ -1044,7 +1044,7 @@ static KeySettings interp_shown(const SelectedKeys &sel)
 }
 
 void timeline_interp_modes(const KeySettings &current, bool mixed, bool mixed_ease, bool separators,
-                           const std::function<void(const OpArgs &)> &set)
+                           const std::function<void(const OpArgs &)> &set, bool new_keys)
 {
   for (const InterpGroup &group : INTERP_GROUPS) {
     if (group.heading) {
@@ -1057,7 +1057,10 @@ void timeline_interp_modes(const KeySettings &current, bool mixed, bool mixed_ea
       const Interp mode = group.modes[i];
       KeySettings shape = current;
       shape.interp = mode;
-      if (interp_item(interp_name(mode), shape, !mixed && current.interp == mode, true, interp_tooltip(mode))) {
+      const bool left_out = new_keys && mode == Interp::Cycle;
+      if (interp_item(interp_name(mode), shape, !mixed && current.interp == mode, !left_out,
+                      left_out ? NO_NEW_CYCLES : interp_tooltip(mode)))
+      {
         set({{"interp", interp_identifier(mode)}});
       }
     }
@@ -1145,7 +1148,7 @@ static void interp_menu_items(Context &C, const std::function<void()> &prepare)
     }
   }
   timeline_interp_modes(current, sel.mixed, sel.mixed_ease, !prepare,
-                        [&](const OpArgs &args) { run("anim.keys_interpolation_set", args); });
+                        [&](const OpArgs &args) { run("anim.keys_interpolation_set", args); }, !prepare && sel.count == 0);
   if (!prepare) {
     /* The header's dropdown is the modes alone: the key type, copying and the settings have their own buttons beside
      * it and in the settings window. */
@@ -1555,7 +1558,7 @@ static void interp_settings_popup(Context &C)
   const auto set = [&](const char *name, const std::string &value) {
     operator_call(C, "anim.keys_interpolation_set", {{name, value}});
   };
-  const auto live = [&](const std::function<void(KeySettings &)> &change) {
+  const auto change_all = [&](const std::function<void(KeySettings &)> &change) {
     animation_record(doc);
     if (keys) {
       layers_change_selected_keys(doc, layers, change);
@@ -1565,8 +1568,34 @@ static void interp_settings_popup(Context &C)
       change(new_key_settings().settings);
     }
   };
+  /* The keys' settings before the drag going on, in their order: given up with Esc or a right click, each has its own back
+   * (the field knows only the one it showed). */
+  static std::vector<KeySettings> rest;
+  bool given_up = false;
+  if (ImGui::GetActiveID() == 0) {
+    rest.clear();
+  }
+  const auto live = [&](const std::function<void(KeySettings &)> &change) {
+    /* (A field dragged along with the one given up goes back too, to the value it showed.) */
+    if (given_up) {
+      return;
+    }
+    if (rest.empty()) {
+      change_all([](KeySettings &k) { rest.push_back(k); });
+    }
+    change_all(change);
+  };
   const auto done = [&]() {
     if (ImGui::IsItemDeactivatedAfterEdit()) {
+      if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        size_t next = 0;
+        change_all([&](KeySettings &k) {
+          if (next < rest.size()) {
+            k = rest[next++];
+          }
+        });
+        given_up = true;
+      }
       if (keys) {
         C.undo->push("Interpolation Settings", doc);
       }
@@ -1615,7 +1644,7 @@ static void interp_settings_popup(Context &C)
       }
       const ImVec2 p = ImGui::GetCursorScreenPos();
       const std::string label = std::string("   ") + key_type_name(type);
-      if (ImGui::Button(label.c_str(), ImVec2(half, 0.0f))) {
+      if (ui_button(label.c_str(), half)) {
         set("type", key_type_identifier(type));
       }
       if (on) {
@@ -1776,7 +1805,7 @@ static void interp_settings_popup(Context &C)
       if (on) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
       }
-      if (ImGui::Button(presets[i].first, ImVec2(quarter, 0.0f))) {
+      if (ui_button(presets[i].first, quarter)) {
         const BezierHandles &p = presets[i].second;
         char arg[96];
         std::snprintf(arg, sizeof(arg), "%g,%g,%g,%g", p[0], p[1], p[2], p[3]);
@@ -1810,8 +1839,9 @@ static void interp_settings_popup(Context &C)
       for (int i = 0; i < group.count; i++) {
         KeySettings shape = s;
         shape.interp = group.modes[i];
-        if (interp_item(interp_name(group.modes[i]), shape, !sel.mixed && s.interp == group.modes[i], true,
-                        interp_tooltip(group.modes[i]), true))
+        const bool left_out = !keys && group.modes[i] == Interp::Cycle;
+        if (interp_item(interp_name(group.modes[i]), shape, !sel.mixed && s.interp == group.modes[i], !left_out,
+                        left_out ? NO_NEW_CYCLES : interp_tooltip(group.modes[i]), true))
         {
           set("interp", interp_identifier(group.modes[i]));
         }
@@ -1911,7 +1941,7 @@ static void interp_settings_popup(Context &C)
         ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
       }
       const std::string label = std::to_string(on) + "s";
-      if (ImGui::Button(label.c_str(), ImVec2(bw, 0.0f))) {
+      if (ui_button(label.c_str(), bw)) {
         set("interval", std::to_string(on));
       }
       if (active) {
@@ -2494,7 +2524,7 @@ static void timeline_header(Area &area, Context &C)
       if (on) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
       }
-      if (ImGui::Button(label, ImVec2(seg_w, 0.0f)) && !on) {
+      if (ui_button(label, seg_w) && !on) {
         doc.onion_style = look;
         C.undo->mark_changed();
       }
@@ -2516,7 +2546,7 @@ static void timeline_header(Area &area, Context &C)
       if (on) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
       }
-      if (ImGui::Button(label, ImVec2(seg_w, 0.0f)) && !on) {
+      if (ui_button(label, seg_w) && !on) {
         doc.onion_mode = mode;
         C.undo->mark_changed();
       }
@@ -2733,7 +2763,7 @@ static void timeline_header(Area &area, Context &C)
       if (on) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
       }
-      if (ImGui::Button(label, ImVec2(seg_w, 0.0f)) && !on) {
+      if (ui_button(label, seg_w) && !on) {
         doc.auto_key_mode = mode;
         C.undo->mark_changed();
       }
@@ -2907,6 +2937,24 @@ static const Document *g_timeline_doc = nullptr;
 static std::string keyed_value(Layer &layer, const std::string &path, int frame)
 {
   ChannelRef ref;
+  if (channel_path_is_color(path)) {
+    /* A colour's four numbers as its code, "#E08040"; see-through ones with how solid, "#E08040 50%". */
+    int parts[COLOR_PARTS] = {0, 0, 0, 255};
+    Interp how = Interp::Smooth;
+    const std::vector<std::string> paths = channel_path_parts(path);
+    for (size_t i = 0; i < paths.size(); i++) {
+      const Key<float> *k = layer_channel(layer, paths[i], &ref) ? ref.scalar->key_at(frame) : nullptr;
+      if (!k) {
+        return "";
+      }
+      parts[i] = int(std::lround(std::clamp(k->value, 0.0f, 1.0f) * 255.0f));
+      how = k->interp;
+    }
+    char code[32];
+    std::snprintf(code, sizeof(code), "#%02X%02X%02X", parts[0], parts[1], parts[2]);
+    const std::string solid = parts[3] < 255 ? " " + std::to_string(int(std::lround(parts[3] / 2.55))) + "%" : "";
+    return std::string(code) + solid + "  " + interp_name(how);
+  }
   if (!layer_channel(layer, path, &ref)) {
     return "";
   }
@@ -2994,7 +3042,13 @@ static std::vector<KeyedEntry> keyed_entries(Document &doc, const KeyedHere &k)
   for (const auto &[layer, path] : keyed) {
     owners.insert(layer->id);
   }
-  for (const auto &[layer, path] : keyed) {
+  std::set<std::pair<uint64_t, std::string>> colors;
+  for (const auto &[layer, part] : keyed) {
+    /* A colour's four numbers are one line. */
+    const std::string path = channel_path_whole(part);
+    if (path != part && !colors.insert({layer->id, path}).second) {
+      continue;
+    }
     std::string single;
     if (const char *kind = point_kind(path, &single)) {
       const auto key = std::make_pair(layer->id, std::string(kind));
@@ -3102,6 +3156,7 @@ static OpArgs row_key_args(const std::vector<Layer *> &layers, const KeyFilter &
               {"kinds", std::to_string(filter.kinds)},
               {"selected_only", filter.selected_only ? "1" : "0"},
               {"picked_bones", filter.picked_bones_only ? "1" : "0"},
+              {"picked_bones_or_all", filter.picked_bones_or_all ? "1" : "0"},
               {"path", filter.path},
               {"pinned", filter.pinned_only ? "1" : "0"}};
   if (filter.channels) {
@@ -3119,6 +3174,7 @@ static bool timeline_key_click(Context &C, const std::vector<Layer *> &layers, c
                                int keys, int selected, bool ctrl, bool shift, bool double_click, bool *r_reselect)
 {
   *r_reselect = false;
+  timeline_hidden_keys_let_go(C); /* (Or a drag of the key would take them along.) */
   OpArgs args = row_key_args(layers, filter);
   if (double_click && !ctrl && !shift) {
     args["frame_start"] = std::to_string(-1000000);
@@ -3366,6 +3422,11 @@ static bool bone_picked_in(const Layer &l, const Bone &b)
   return bone_picked_any(b) || g_path_picked.bones.contains({l.id, b.id});
 }
 
+bool timeline_bone_listed(const Layer &layer, const Bone &bone)
+{
+  return bone_picked_in(layer, bone);
+}
+
 /* `layers`: what the timeline shows. `open_all`: every folding row open (for listing them). `show_all`: a row
  * for every channel, keys or not (the filters' All). */
 static std::vector<ChannelRow> channel_rows_built(const Area &area, const std::vector<Layer *> &layers, Document &doc,
@@ -3429,7 +3490,15 @@ static std::vector<ChannelRow> channel_rows_built(const Area &area, const std::v
     /* Points get no row of their own: not listing them spares working out every point's channel. */
     KeyFilter listed = base;
     listed.kinds &= ~uint32_t(KEY_POINTS);
-    for (const ChannelRef &ref : layer_filtered_channels(*l, listed)) {
+    std::string color;
+    for (ChannelRef &ref : layer_filtered_channels(*l, listed)) {
+      /* A colour's four numbers (one after another) are one row. */
+      if (std::string whole = channel_path_whole(ref.path); whole != ref.path) {
+        if (whole == color) {
+          continue;
+        }
+        ref.path = color = std::move(whole);
+      }
       const bool animated = ref.scalar ? ref.scalar->animated() : ref.vector->animated();
       if ((!animated && !show_all) || channel_kind(ref.path) == KEY_POINTS || (keep && !keep(ref.path))) {
         continue;
@@ -3459,7 +3528,9 @@ static std::vector<ChannelRow> channel_rows_built(const Area &area, const std::v
       continue;
     }
     for (const ChannelRef &ref : layer_filtered_channels(*l, pins)) {
-      pinned.push_back({l, ref.path});
+      if (std::pair<Layer *, std::string> one{l, channel_path_whole(ref.path)}; pinned.empty() || pinned.back() != one) {
+        pinned.push_back(std::move(one));
+      }
     }
   }
   for (const ChannelRef &ref : layer_filtered_channels(document_simulation(doc), pins)) {
@@ -3471,6 +3542,12 @@ static std::vector<ChannelRow> channel_rows_built(const Area &area, const std::v
   const bool sel_only = doc.timeline_only_selected && !doc.timeline_lock;
   KeyFilter layer_keys;
   layer_keys.picked_bones_only = sel_only;
+  /* Locked, a rig with bones picked lists those alone (one with none, all of them): its name row and the Summary stand
+   * for the same, or a click on their keys took keys no row shows. The rows themselves stay, whatever is picked. */
+  const KeyFilter any_keys = layer_keys;
+  if (doc.timeline_only_selected && doc.timeline_lock) {
+    layer_keys.picked_bones_only = layer_keys.picked_bones_or_all = true;
+  }
   const auto named = [&](const Layer &l) {
     return sel_only && (l.selected || (l.id == doc.active_layer && doc.active_unpicked != l.id));
   };
@@ -3483,7 +3560,7 @@ static std::vector<ChannelRow> channel_rows_built(const Area &area, const std::v
       all.push_back(l);
     }
   }
-  if (keyed(all, layer_keys) || !pinned.empty() || (show_all && !layers.empty())) {
+  if (keyed(all, any_keys) || !pinned.empty() || (show_all && !layers.empty())) {
     add("Summary", all, layer_keys, 0, "", false, false, 0);
     rows.back().summary = true;
     rows.back().picked_frames = picked_frames(all);
@@ -3617,7 +3694,7 @@ static std::vector<ChannelRow> channel_rows_built(const Area &area, const std::v
   };
   /* A frame-by-frame layer always has its row, for its blocks (a group's, on its layers). */
   const auto has_rows = [&](const std::vector<Layer *> &ls) {
-    return keyed(ls, layer_keys) || std::any_of(ls.begin(), ls.end(), [](const Layer *l) { return layer_is_frames(*l); });
+    return keyed(ls, any_keys) || std::any_of(ls.begin(), ls.end(), [](const Layer *l) { return layer_is_frames(*l); });
   };
   const auto tree = [&](auto &&self, std::vector<Layer> &list, int depth) -> void {
     for (Layer &l : list) {
@@ -3862,6 +3939,15 @@ static bool row_channel_changes(const ChannelRow &row)
     return true;
   }
   ChannelRef ch;
+  if (channel_path_is_color(path)) {
+    const std::vector<std::string> parts = channel_path_parts(path);
+    return std::any_of(parts.begin(), parts.end(), [&](const std::string &part) {
+      return layer_channel(*row.layers[0], part, &ch) &&
+             std::any_of(ch.scalar->keys.begin(), ch.scalar->keys.end(), [&](const Key<float> &k) {
+               return std::fabs(k.value - ch.scalar->keys.front().value) > 1e-6f;
+             });
+    });
+  }
   if (!layer_channel(*row.layers[0], path, &ch)) {
     return true;
   }
@@ -5309,7 +5395,7 @@ static void timeline_body(Area &area, Context &C)
     if (rows[r].layers.size() == 1 && rows[r].layers[0]->is_bone_layer() && row_path.rfind("bones[\"", 0) == 0 &&
         row_path.size() > 4 && row_path.compare(row_path.size() - 4, 4, ".pin") == 0)
     {
-      const size_t end = row_path.find("\"].constraints[", 7);
+      const size_t end = bone_path_name_end(row_path, "\"].constraints[");
       if (end != std::string::npos) {
         pin_bone = bone_find_by_name(*rows[r].layers[0], row_path.substr(7, end - 7));
         const size_t ci = size_t(std::strtoull(row_path.c_str() + end + 15, nullptr, 10));
@@ -5466,11 +5552,13 @@ static void timeline_body(Area &area, Context &C)
     else if (row.selected) {
       dl->AddRectFilled(ImVec2(p0.x, top), ImVec2(k0.x, top + row_h), ui_col(UiColor::TimelineSelectedRowChannel));
     }
+    /* (Pale words on the row's tint, or the Accent Color, don't show on a high contrast theme's.) */
     const ImU32 col = row.dim           ? ui_col(UiColor::TextHidden)
                       : row.changed     ? ui_col(UiColor::TimelineChannelChanged)
-                      : row.depth == 0 ? (row.selected ? ui_col(UiColor::TimelineSelectedRowText)
+                      : row.depth == 0 ? (row.selected ? ui_contrast_or(is_active ? UiColor::AccentListsOn : UiColor::Text,
+                                                                        ui_col(UiColor::TimelineSelectedRowText))
                                           : ui_col(is_active ? UiColor::AccentListsOn : UiColor::Text))
-                      : is_active      ? ui_col(UiColor::TextPicked)
+                      : is_active      ? ui_contrast_or(UiColor::AccentListsOn, ui_col(UiColor::TextPicked))
                                        : ui_col(UiColor::TimelineQuiet);
     float x = p0.x + 6.0f + float(row.depth) * font_size;
     if (row.chain != ChannelRow::Chain::None) {

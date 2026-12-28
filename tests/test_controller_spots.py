@@ -184,4 +184,39 @@ assert ops.armature.symmetrize() == {'FINISHED'}
 # joy_R plays turn_l on its Left and nothing Up (look_up is joy_L's): Wink's Up 10 is outside its range, so it goes.
 assert r.spots("joy_R") == [("Turn_R", (-30.0, 0.0))], r.spots("joy_R")
 
+# --- A knob a constraint moves too: Add Spot saves where it is seen, and going to a spot puts it there under a part influence --
+for influence in (.5, .2):
+    r = Rig()
+    assert ops.armature.bone_add(name="at", head_x="-2.8", head_y="3.1", tail_x="-2.4", tail_y="3.1", parent="") == {'FINISHED'}
+    r.rig.select_bone("joy")
+    assert ops.armature.constraint_add(type="COPY_LOCATION", bone="joy") == {'FINISHED'}
+    r.rig.bone_constraint_set("joy", 0, target="at", influence=influence)
+    r.doc.frame_current = 10
+    r.knob(24.0, 3.0)
+    seen = tuple(r.bone()["knob_shown"])
+    assert not close(seen, r.bone()["knob"], .5), (seen, r.bone()["knob"])
+    r.rig.select_bone("joy")
+    assert ops.armature.controller_spot_add(name="Here") == {'FINISHED'}
+    assert close(dict(r.spots())["Here"], seen, .02), (influence, seen, r.spots())
+    assert ops.armature.controller_spot_add(name="Far", x="30", y="15") == {'FINISHED'}
+    assert ops.armature.controller_spot_go(name="Far") == {'FINISHED'}
+    r.settle()
+    assert close(tuple(r.bone()["knob_shown"]), (30.0, 15.0), .05), (influence, r.bone()["knob_shown"])
+
+# --- Contain Knob off and the knob outside the box: no spot is saved at the box's edge, where it isn't
+for influence in (None, .5):
+    r = Rig()
+    if influence:
+        assert ops.armature.bone_add(name="at", head_x="-2.8", head_y="3.1", tail_x="-2.4", tail_y="3.1", parent="") == {'FINISHED'}
+        r.rig.select_bone("joy")
+        assert ops.armature.constraint_add(type="COPY_LOCATION", bone="joy") == {'FINISHED'}
+        r.rig.bone_constraint_set("joy", 0, target="at", influence=influence)
+    r.rig.bone_set("joy", contain_knob=False)
+    r.doc.frame_current = 10
+    r.knob(200.0, 5.0)
+    r.rig.select_bone("joy")
+    before = r.spots()
+    assert ops.armature.controller_spot_add(name="Out") == {'CANCELLED'} and r.spots() == before, (influence, r.spots())
+    assert "Outside the knob's range" in oanim.wm.banner_report()[3], (influence, oanim.wm.banner_report())
+
 print("test_controller_spots: ok")

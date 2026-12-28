@@ -487,4 +487,19 @@ held, _, _ = paint(40, corner_path(hold=1.0), False)
 assert near(held, corner) < 1.0, near(held, corner)
 assert dist(held[-1], end) < 1.0
 
+# --- A pen that touches down at full pressure is known for a pen only by its next samples: painted as it is drawn, its
+# line starts as it does painted at once.
+def pressed(live):
+    layer, ps = fresh(6)
+    tool("dynamics", '{"size": {"pressure": {"min": 0.0, "max": 1.0}}}')
+    text = ";".join("%r,%r,%r,%r" % (x * ps, y * ps, p, i * .009) for i, (x, y, p) in enumerate(
+        [(0., 27., 1.), (0., 25., .9), (-1., 21., .8), (-3., 14., .7), (-5., 6., .5), (-7., -2., .3), (-9., -10., .2)]))
+    assert ops.draw.stroke(samples=text, pixel=ps, live=live) == {"FINISHED"}
+    return [tuple(s[:3]) for s in _oanim.raster_traced_stamps()[0]]
+
+
+at_once, live = pressed("0"), pressed("1")
+assert at_once[-1][2] < 1.5 < max(s[2] for s in at_once), at_once
+assert len(at_once) == len(live) and all(abs(p - q) < 1e-3 for a, b in zip(at_once, live) for p, q in zip(a, b)), (at_once[:3], live[:3])
+
 print("traced stabilizer: ok")

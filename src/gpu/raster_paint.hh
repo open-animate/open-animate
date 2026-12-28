@@ -45,7 +45,7 @@ struct RasterStroke {
   std::shared_ptr<TracedState> traced;
   TracedStabilizer stabilizer;
   StabilizerFeed feed;
-  bool stabilizer_begun = false;
+  bool stabilizer_begun = false, stabilizer_pen = false;
   /* Stay Inside Line Art (line_art.hh): the Line Art layers' lines as walls, worked out as the stroke begins, and the
    * area they close around its first pixel, once it has one. */
   std::shared_ptr<const LineArtWalls> line_art;

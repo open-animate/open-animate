@@ -212,26 +212,8 @@ static void key_menu(Context &C, const char *name)
 
 static OpArgs target_args(const Document &doc, const MotionPathTarget &t, int frame)
 {
-  OpArgs args = {{"layer", std::to_string(t.layer)}, {"frame", std::to_string(frame)}};
-  if (const Layer *l = layer_find(doc, t.layer)) {
-    for (const Bone &b : l->bones) {
-      if (b.id == t.bone) {
-        args["bone"] = b.name;
-      }
-    }
-  }
-  if (t.point) {
-    args["point"] = std::to_string(t.point);
-  }
-  if (t.head) {
-    args["head"] = "1";
-  }
-  if (t.drawing) {
-    args["drawing"] = "1";
-  }
-  if (!t.channel.empty()) {
-    args["channel"] = t.channel;
-  }
+  OpArgs args = motion_path_target_args(doc, t);
+  args["frame"] = std::to_string(frame);
   return args;
 }
 
@@ -612,14 +594,14 @@ void timeline_path_strip(Context &C, int area, ImVec2 min, ImVec2 max, float key
         operator_call(C, "anim.motion_path_scale_spacing", args);
       }
     };
-    if (modal_key_take(C, "ESC") || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-      g_right_spent |= ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    if (modal_key_take(C, "ESC") || ui_modal_clicked(ImGuiMouseButton_Right)) {
+      g_right_spent |= ui_modal_clicked(ImGuiMouseButton_Right);
       end(false);
       return;
     }
     const bool typed = num_input_keys(C, sc.num, 1);
     const bool confirm = modal_key_take(C, "RET") || modal_key_take(C, "KEYPAD_ENTER") ||
-                         ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+                         ui_modal_clicked(ImGuiMouseButton_Left);
     const float2 m = sc.precise.update(float2{io.MousePos.x, io.MousePos.y}, io.KeyShift);
     const float pivot_x = x_of(sc.pivot);
     float f = std::fabs(m.x - pivot_x) / std::max(std::fabs(sc.press_x - pivot_x), 1.0f);
@@ -657,6 +639,9 @@ void timeline_path_strip(Context &C, int area, ImVec2 min, ImVec2 max, float key
                                             ui_col(UiColor::PathTimingScaleText), text.c_str());
     if (confirm) {
       end(true);
+    }
+    else {
+      ui_modal_clicks_take();
     }
     return;
   }
@@ -1484,7 +1469,10 @@ static void path_timing_graph(Context &C, const MotionPathTarget &t, const Motio
         }
       }
     }
-    num_input_keys(C, gx.num, gx.kind == 'G' ? 2 : 1);
+    num_input_keys(C, gx.num, gx.kind == 'G' && gx.axis == 0 ? 2 : 1);
+    if (gx.axis != 0) {
+      gx.num.field = 0;
+    }
     const bool confirm = gx.drag ? !ImGui::IsMouseDown(ImGuiMouseButton_Left)
                                  : modal_key_take(C, "RET") || modal_key_take(C, "KEYPAD_ENTER") ||
                                        ui_modal_clicked(ImGuiMouseButton_Left);
@@ -1531,7 +1519,9 @@ static void path_timing_graph(Context &C, const MotionPathTarget &t, const Motio
       factor = std::round(factor * 10.0f) / 10.0f;
     }
     if (gx.num.any()) {
-      offset = {gx.num.value(0, offset.x), gx.num.value(1, offset.y * 100.0f) / 100.0f};
+      /* (One way only: the one number is that one's.) */
+      offset = gx.axis == 'Y' ? float2{0.0f, gx.num.value(0, 0.0f) / 100.0f} :
+                                float2{gx.num.value(0, 0.0f), gx.axis == 'X' ? 0.0f : gx.num.value(1, 0.0f) / 100.0f};
       angle = gx.num.value(0, angle * 180.0f / 3.14159265f) * 3.14159265f / 180.0f;
       factor = gx.num.value(0, factor);
     }
@@ -1547,8 +1537,8 @@ static void path_timing_graph(Context &C, const MotionPathTarget &t, const Motio
     C.undo->mark_changed();
     const char *only = gx.axis == 'X' ? "  (in time only)" : gx.axis == 'Y' ? "  (the way along only)" : "";
     if (gx.kind == 'G') {
-      ImGui::SetTooltip("Move %s frames, %s%%%s", gx.num.shown(0, offset.x, "%.2f").c_str(),
-                        gx.num.shown(1, offset.y * 100.0f, "%.1f").c_str(), only);
+      ImGui::SetTooltip("Move %s frames, %s%%%s", gx.axis == 'Y' ? "0" : gx.num.shown(0, offset.x, "%.2f").c_str(),
+                        gx.num.shown(gx.axis == 'Y' ? 0 : 1, offset.y * 100.0f, "%.1f").c_str(), only);
     }
     else if (gx.kind == 'R') {
       ImGui::SetTooltip("Rotate %s degrees", gx.num.shown(0, gx.angle * 180.0f / 3.14159265f, "%.1f").c_str());

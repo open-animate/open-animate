@@ -104,4 +104,25 @@ click(-0.3, -0.2)
 _, closed = layer.shape_outline(0, 8)
 assert closed and curv(layer) == [SMOOTH, SMOOTH, SMOOTH], curv(layer)
 
+# --- With Mirror X: the mirror image's last point goes with it, in the same step, on the same layer and on its partner --------
+for name in ("One", "Ear_L"):
+    layer = fresh()
+    layer.name = name
+    if name == "Ear_L":
+        ops.layer.new()
+        oanim.data.layers.active.name = "Ear_R"
+        oanim.data.layers.active = layer
+    assert ops.layer.mirror_x_set(on="1") == {"FINISHED"}
+    ops.wm.tool_draw(mode="PEN")
+    for p in ((.2, -.3), (.6, 0), (.3, .4)):
+        click(*p)
+    other = layer if name == "One" else next(l for l in oanim.data.layers.all() if l.name == "Ear_R")
+    mine = lambda: [curv(layer), curv(other, other.curve_count - 1)]
+    assert mine() == [[SMOOTH] * 3] * 2, (name, mine())
+    for last in (0.0, SMOOTH):
+        click(.3, .4, alt=True)
+        assert mine() == [[SMOOTH, SMOOTH, last]] * 2, (name, mine())
+    ops.ed.undo()
+    assert mine() == [[SMOOTH, SMOOTH, 0.0]] * 2, (name, mine())
+
 print("test_pen_sharp_points: ok")

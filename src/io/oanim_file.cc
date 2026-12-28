@@ -42,6 +42,7 @@
 #include "core/log.hh"
 #include "core/parallel.hh"
 #include "anim/deform.hh"
+#include "anim/switch.hh"
 #include "anim/vector_deform.hh"
 #include "data/bones.hh"
 #include "data/camera.hh"
@@ -425,6 +426,12 @@ template<typename T> static json keys_to_json(const Channel<T> &ch)
   return keys;
 }
 
+/* "fill_color_r_keys": where one number of a shape's colour keeps its keys. */
+static std::string color_keys_name(bool fill, size_t part)
+{
+  return std::string(fill ? "fill_color_" : "line_color_") + COLOR_PART_NAMES[part] + "_keys";
+}
+
 /* Adds `name` to `j` when the channel is animated. */
 template<typename T> static void put_keys(json &j, const char *name, const Channel<T> &ch)
 {
@@ -684,6 +691,11 @@ static json drawing_to_json(const VectorDrawing &drawing)
       shapes.back()["use_parent_line"] = false;
     }
     put_keys(shapes.back(), "smoothing_keys", shape.smoothing_keys);
+    shape_each_color(shape, [&](const ColorKeys &keys, const Color & /*color*/, bool fill) {
+      for (size_t i = 0; i < COLOR_PARTS && !keys.blank(); i++) {
+        put_keys(shapes.back(), color_keys_name(fill, i).c_str(), keys[i]);
+      }
+    });
     if (!shape.shown) {
       shapes.back()["shown"] = false;
     }
@@ -866,12 +878,18 @@ static json media_to_json(const MediaSettings &m)
     if (c.loop_in >= 0.0) {
       cj["loop_in"] = c.loop_in;
     }
-    if (const MediaInfo info = media_clip_info(c); info.kind == MediaKind::Video ? info.fps > 0.0 : c.file_fps > 0.0) {
-      cj["file_fps"] = info.kind == MediaKind::Video ? info.fps : c.file_fps;
+    if (const double rate = media_clip_own_rate(c); rate > 0.0) {
+      cj["file_fps"] = rate;
     }
     if (!g_file_folder.empty() && !c.filepath.empty()) {
       std::error_code ec;
-      const std::filesystem::path rel = std::filesystem::relative(path_from_utf8(c.filepath), g_file_folder, ec);
+      const std::filesystem::path file = path_from_utf8(c.filepath);
+      /* (As it is named from the project, a link to somewhere else on the way too. Going up from a project folder that is
+       * itself a link lands elsewhere: then by where the two really are.) */
+      std::filesystem::path rel = file.lexically_normal().lexically_relative(g_file_folder.lexically_normal());
+      if (rel.empty() || (*rel.begin() == ".." && !std::filesystem::equivalent(g_file_folder / rel, file, ec))) {
+        rel = std::filesystem::relative(file, g_file_folder, ec);
+      }
       if (!c.relative.empty() && c.relative_of == c.filepath &&
           !std::filesystem::is_regular_file(path_from_utf8(c.filepath), ec))
       {
@@ -1493,6 +1511,9 @@ static json layer_to_json(const Layer &layer, bool children = true)
     if (layer.switch_link) {
       j["switch_link"] = layer.switch_link;
     }
+    if (layer.switch_own) {
+      j["switch_own"] = layer.switch_own;
+    }
     if (layer.switch_link_off) {
       j["switch_link_off"] = true;
     }
@@ -1565,7 +1586,7 @@ static json layer_to_json(const Layer &layer, bool children = true)
 std::string oanim_layer_alone_json(const Layer &layer)
 {
   Layer::rna();
-  return layer_to_json(layer, false).dump();
+  return layer_to_json(layer, false).dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 std::vector<std::string> oanim_layers_alone_json(const std::vector<const Layer *> &layers,
@@ -1578,7 +1599,7 @@ std::vector<std::string> oanim_layers_alone_json(const std::vector<const Layer *
   }
   each_side_by_side(layers.size(), [&](size_t i) {
     const json j = layer_to_json(*layers[i], false);
-    out[i] = j.dump();
+    out[i] = j.dump(-1, ' ', false, json::error_handler_t::replace);
     if (r_cbor) {
       json::to_cbor(j, (*r_cbor)[i]);
     }
@@ -1785,7 +1806,8 @@ static json document_root(const Document &doc, bool with_layers)
                 for (const SwitchLinkName &n : l.names) {
                   names.push_back({n.id, n.name});
                 }
-                links.push_back({{"id", l.id}, {"lead", l.lead}, {"names", names}, {"next_name", l.next_name}});
+                json lj = {{"id", l.id}, {"lead", l.lead}, {"names", names}, {"next_name", l.next_name}};
+                links.push_back(std::move(lj));
               }
               return links;
             }()},
@@ -1830,7 +1852,7 @@ static json document_root(const Document &doc, bool with_layers)
 std::string oanim_document_to_json(const Document &doc)
 {
   /* Compact: a large file's indentation and line breaks were two thirds of its text. */
-  return document_root(doc, true).dump();
+  return document_root(doc, true).dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 std::string oanim_document_shell_json(const Document &doc)
@@ -1844,7 +1866,7 @@ std::string oanim_document_shell_json(const Document &doc)
   {
     d.erase(key);
   }
-  return root.dump();
+  return root.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 static bool file_write_bytes(const std::filesystem::path &path, const void *data, size_t size)
@@ -2238,7 +2260,7 @@ static BrushDynamicsSet brush_dynamics_from_json_value(const json &j, const Brus
 
 std::string brush_dynamics_to_json(const BrushDynamicsSet &set)
 {
-  return brush_value(set).dump();
+  return brush_value(set).dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 bool brush_dynamics_from_json(const std::string &text, BrushDynamicsSet *r_set)
@@ -2494,7 +2516,7 @@ static BrushSettings brush_from_json(const json &j, float *r_size = nullptr, con
 
 std::string brush_settings_to_json(const BrushSettings &settings)
 {
-  return brush_to_json(settings).dump();
+  return brush_to_json(settings).dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 bool brush_settings_from_json(const std::string &text, BrushSettings *r_settings)
@@ -2800,7 +2822,7 @@ static void controllers_keys_to_distance(Document &doc)
         bj["frame_size"] = controller_unit(*b);
       }
     }
-    p.pose = pose.dump();
+    p.pose = pose.dump(-1, ' ', false, json::error_handler_t::replace);
   }
   /* Drivers: one reading a knob's place read its frames, and one setting it set frames. Each read is divided back
    * into frames and what sets one multiplied out to its distance, so they drive as they did. */
@@ -2809,7 +2831,7 @@ static void controllers_keys_to_distance(Document &doc)
     if (r.path.rfind(HEAD, 0) != 0) {
       return 0.0f;
     }
-    const size_t end = r.path.find("\"]", 8);
+    const size_t end = bone_path_name_end(r.path);
     const Layer *layer = layer_find(doc, r.layer);
     if (end == std::string::npos || r.path.substr(end + 2) != ".position" || !layer) {
       return 0.0f;
@@ -3344,7 +3366,7 @@ static json screen_to_json(const Screen &screen)
 
 std::string screen_to_text(const Screen &screen)
 {
-  return screen_to_json(screen).dump();
+  return screen_to_json(screen).dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 /* Each area in `free` once: what a part names that isn't there, or is in another, it goes without. False: nothing left
@@ -3779,6 +3801,22 @@ static VectorDrawing drawing_from_json(const json &j)
       shape.seed = it->get<uint64_t>();
     }
     get_keys(s, "smoothing_keys", shape.smoothing_keys);
+    for (const bool fill : {true, false}) {
+      /* Most shapes have none, told by one look at what the shape holds. */
+      const std::string_view start = fill ? "fill_color_" : "line_color_";
+      if (std::none_of(s.items().begin(), s.items().end(), [&](const auto &item) { return item.key().starts_with(start); })) {
+        continue;
+      }
+      ColorKeys &keys = fill ? shape.fill_color_keys : shape.line_color_keys;
+      keys.make(fill ? shape.style.fill : shape.style.line);
+      for (size_t i = 0; i < COLOR_PARTS; i++) {
+        get_keys(s, color_keys_name(fill, i).c_str(), keys[i]);
+        keys[i].has_last = false;
+      }
+      if (keys.blank()) {
+        keys.clear();
+      }
+    }
     shape.shown = get_bool(s, "shown", true);
     for (const json &e : get_array(s, "edges")) {
       if (!e.is_array() || e.size() != 2 || !e[0].is_number_integer() || !e[1].is_number_integer()) {
@@ -4713,7 +4751,7 @@ static Layer layer_from_json(const json &j, int depth)
           b.controller_actions[side] = get_or(actions, controller_side_id(side), std::string());
         }
       }
-      b.controller_frame_size = std::max(get_float(bj, "controller_frame_size", b.controller_frame_size), 1e-5f);
+      b.controller_frame_size = std::max(get_float(bj, "controller_frame_size", b.controller_frame_size), 1e-6f);
       b.controller_size_auto = get_bool(bj, "controller_size_auto", true);
       b.controller_box_angle = get_float(bj, "controller_box_angle", 0.0f);
       /* Knob Stays in Place was saved under its first name. */
@@ -4999,6 +5037,7 @@ static Layer layer_from_json(const json &j, int depth)
     if (const auto it = j.find("switch_link"); it != j.end() && it->is_number_unsigned()) {
       layer.switch_link = it->get<uint64_t>();
     }
+    layer.switch_own = get_or(j, "switch_own", uint64_t(0));
     layer.switch_link_off = get_bool(j, "switch_link_off", false);
     get_keys(j, "switch_keys", layer.switch_keys);
   }
@@ -5954,6 +5993,12 @@ bool oanim_document_from_json(const std::string &text, Document &r_doc, std::str
     SwitchLink l;
     l.id = get_or(lj, "id", uint64_t(0));
     l.lead = get_or(lj, "lead", uint64_t(0));
+    /* (Older files kept a linked switch's own child in its value, and the lead's here.) */
+    for (Layer *m : switch_link_members(doc, l.id)) {
+      if (!m->switch_own) {
+        m->switch_own = m->id == l.lead ? get_or(lj, "lead_own", uint64_t(0)) : uint64_t(std::max(m->switch_value, 0.0f));
+      }
+    }
     l.next_name = get_or(lj, "next_name", uint64_t(1));
     for (const json &nj : get_array(lj, "names")) {
       if (nj.is_array() && nj.size() == 2 && nj[0].is_number_unsigned() && nj[1].is_string()) {
@@ -5977,7 +6022,7 @@ bool oanim_document_from_json(const std::string &text, Document &r_doc, std::str
     p.id = get_or(pj, "id", uint64_t(0));
     p.name = get_string(pj, "name", "Pose");
     p.collection = get_or(pj, "collection", uint64_t(0));
-    p.pose = pj["pose"].dump();
+    p.pose = pj["pose"].dump(-1, ' ', false, json::error_handler_t::replace);
     if (const auto f = pj.find("frame_points"); f != pj.end() && f->is_array()) {
       for (const json &e : *f) {
         if (e.is_array() && e.size() == 2 && e[0].is_number_unsigned() && e[1].is_number_unsigned()) {
@@ -6150,6 +6195,7 @@ bool oanim_document_from_json(const std::string &text, Document &r_doc, std::str
     doc.guide_settings.opacity = std::clamp(get_int(*it, "opacity", 100), 0, 100);
   }
   layers_validate(doc);
+  switches_held_find(doc);
   /* Older files' flexi-binding becomes the same weights, kept. */
   document_weight_new_points(doc, true);
   /* Older files' Vector Deforms become the deform their shape fits. */

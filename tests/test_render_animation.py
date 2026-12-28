@@ -91,4 +91,15 @@ doc.render_format = "MP4"
 doc.render_sound = True
 assert oanim.ops.wm.open_mainfile(filepath=saved, confirmed="1") == {'FINISHED'}
 assert (oanim.data.document.render_format, oanim.data.document.render_sound) == ("PNG", False)
+
+# The window's question about frames already in the folder goes with its project: another one's Replace would write over them.
+frames = os.path.join(folder, "frames")
+os.makedirs(frames)
+doc = oanim.data.document
+doc.name, doc.render_format, doc.frame_start, doc.frame_end = "Old", "PNG", 1, 6
+for f in range(1, 7):
+    open(name(frames, "Old", f), "wb").close()
+assert _oanim.render_animation_question(frames) == 6 and _oanim.render_animation_question() == 6
+assert oanim.ops.wm.read_homefile(confirmed="1") == {'FINISHED'}
+assert _oanim.render_animation_question() == 0
 print("render animation OK")

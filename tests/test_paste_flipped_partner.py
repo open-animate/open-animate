@@ -1,5 +1,7 @@
 """Paste Pose Flipped with a bone layer for each hand: the left hand's pose goes onto the right hand's bones, whether the
 bones have a side in their names or only their layers do."""
+import math
+
 import oanim
 
 ops, layers, doc = oanim.ops, oanim.data.layers, oanim.data.document
@@ -49,7 +51,9 @@ def rig(side):
         layer.selected = layer.name == "Hand_L"
     assert ops.layer.symmetrize() == DONE
     doc.frame_current = 10
-    named("Hand_L").bone_set(finger, angle=0.7)
+    # (Moved too: which way it went on the page is through both hands' setups.)
+    x, y = named("Hand_L").bones[0]["position"]
+    named("Hand_L").bone_set(finger, angle=0.7, position=(x + 0.2, y + 0.35))
     named("Rig").bone_set("Arm_L", angle=0.4)
     return finger
 
@@ -87,5 +91,56 @@ for side in ("_L", ""):
     (hx, hy), (tx, ty) = now["Hand_R", right["name"]]
     # (On an arm lying flat: the finger up and out by its .7 alone.)
     assert abs((tx - hx) + 0.5 * 0.76484) < 3e-3 and abs((ty - hy) - 0.5 * 0.64422) < 3e-3, (side, "the right takes it", now)
+
+# --- Two characters of the same names: the drawing's points go to its own other side, not the other character's, whether the two sides lie side by side or in a group each ------------------------
+for grouped in (False, True):
+    ops.wm.read_homefile(confirmed="1")
+    doc.frame_current, doc.auto_key, doc.auto_freeze_keys = 0, True, False
+    ops.layer.new_bone()
+    layers.active.name = "Man"
+    man = layers.active.id
+    by_id = lambda i: next(l for l in layers.all() if l.id == i)
+    for name, side in (("Eye_L", 1), ("Eye_R", -1)):
+        layers.active = by_id(man)
+        ops.layer.new()
+        layers.active.name = name
+        layers.active.edit_with_bones = True
+        layers.active.add_curve([(side * .2, 1), (side * .6, 1), (side * .6, 1.4), (side * .2, 1.4)], closed=True, fill=True)
+        if layers.active.parent is None:
+            assert ops.layer.move_to_group(group=str(man)) == DONE
+        if grouped:
+            eye = layers.active.id
+            for l in layers.all():
+                l.selected = l.id == eye
+            assert ops.layer.group() == DONE
+            layers.active = by_id(eye)
+            assert layers.active.parent.id != man and layers.active.parent.parent.id == man
+    for l in layers.all():
+        l.selected = l.id == man
+    layers.active = by_id(man)
+    assert ops.layer.duplicate() == DONE
+    inside = {}
+    for l in layers.all():
+        if l.name[:4] == "Eye_":
+            inside.setdefault((l.parent.parent if grouped else l.parent).id, {})[l.name[:5]] = l.id
+    assert len(inside) == 2, inside
+    for mine, eyes in inside.items():
+        for l in layers.all():
+            l.selected = l.id == mine
+            if l.type == "VECTOR":
+                l.select_points([])
+        doc.frame_current = 10
+        by_id(eyes["Eye_L"]).set_point(1, (.9, 1.1))
+        layers.active = by_id(mine)
+        by_id(eyes["Eye_L"]).select_points([0, 1, 2, 3])
+        assert ops.pose.copy() == DONE
+        doc.frame_current = 30
+        shown = lambda i: [tuple(round(c, 3) for c in p[:2]) for p in by_id(i).shown()[0]]
+        others = [i for e in inside.values() if e is not eyes for i in e.values()]
+        right, rest = shown(eyes["Eye_R"]), [shown(i) for i in others]
+        assert ops.pose.paste_flipped() == DONE
+        assert [shown(i) for i in others] == rest, "the other character is left alone"
+        assert shown(eyes["Eye_R"]) != right and math.dist(shown(eyes["Eye_R"])[1], (-.9, 1.1)) < 2e-3, shown(eyes["Eye_R"])
+        assert ops.ed.undo() == DONE
 
 print("paste flipped onto a partner: ok")

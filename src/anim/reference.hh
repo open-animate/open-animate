@@ -21,6 +21,7 @@ namespace oanim {
 
 struct Document;
 struct Layer;
+struct ReferenceSettings;
 
 /* The reference's drawing built from its original, in the original's layer space: the original's
  * drawing now (or as on the setup frame: `setup`, or Follow Original's Animation off) with the
@@ -30,8 +31,11 @@ VectorDrawing reference_build(const Document &doc, const Layer &ref, bool setup)
  * is gone becomes an ordinary layer, keeping what it showed. */
 void references_build(Document &doc);
 /* Turns edits made to references' drawings since they were built into their overrides (undoing,
- * with a message, what can't be kept), then builds them again. */
+ * with a message, what can't be kept), then builds them again. A layer channel edited is the reference's own, until the edit
+ * is recorded only while it differs: a number dragged and given up follows the original as before. */
 void references_capture(Document &doc);
+/* The edit is recorded: the channels taken over in it are the references' own from now on. */
+void references_taken_keep(Document &doc);
 
 /* Break Reference: an ordinary layer with the drawing it showed, its offsets added to its points'
  * keys (so its animation stays as it was), its hidden shapes left out, following the bone its original does. Not what is
@@ -39,17 +43,32 @@ void references_capture(Document &doc);
  * a reference in one that is a reference still takes the bone for itself. `with_group`: where `ref` is a copy of a layer in
  * the document, whether the group it is in there is broken as well. */
 void reference_break(Document &doc, Layer &ref, bool with_group = true);
+/* What drove what a reference showed (its original's channels it hadn't taken over, colours, shapes and modifiers, and those of
+ * the groups' deforms it took) drives it now that it is broken, `now`, reading its own where it read its original's. `source`,
+ * `was`: what it was a reference of, and how. (reference_break does so for one in the document.) */
+void reference_drivers_take(Document &doc, const Layer &now, uint64_t source, const ReferenceSettings &was);
+/* A live copy of a switch with no picks of its own shows its original's: those become its own, naming its own drawings (nothing
+ * where it has some, or isn't one). */
+void reference_switch_take_picks(Document &doc, Layer &sw);
+/* Several of the document's at once, which all go on showing where they did on every frame of every timeline: looked over
+ * once they are broken, what doesn't is keyed there, and what can't be is said. `going`: layers about to be deleted. */
+void references_break(Document &doc, const std::vector<uint64_t> &ids, const std::vector<uint64_t> &going = {});
+/* Frames of copies of the document worked out since the app began, to see that nothing broken, left without its original or pushed
+ * shows elsewhere: for tests of what looking costs. */
+int64_t reference_frames_looked();
 /* A layer of the document and every reference in it. */
 void reference_break_tree(Document &doc, Layer &layer);
-/* Whether a reference moved aside bends otherwise than its original once it is broken, and what is said of the ones
- * broken that do (`names`; nothing for none). */
-bool reference_bends_apart(const Document &doc, const Layer &ref);
-void reference_bends_apart_say(const std::vector<std::string> &names);
 
 /* Match Original: from the reference's drawing (in the original's layer space) to the reference's
  * own layer space, so it sits where the original does; the top reference's own transform (and
  * everything inside a referenced group) moves it from there. */
 Transform2D reference_match_transform(const Document &doc, const Layer &ref);
+
+/* Whether a reference's own place, turn and size show nothing: in a copied group what matches its original is placed by the
+ * original's place in the group, and by the copy's own. */
+bool reference_place_unseen(const Document &doc, const Layer &ref);
+/* What is said of that. */
+extern const char *REFERENCE_PLACE_UNSEEN;
 
 /* Turns Match Original on or off. Off, the reference starts with the original's weights where its
  * own bone layer has bones of the same names (or automatic ones). */
@@ -78,6 +97,10 @@ int reference_remove_unused(Document &doc, Layer &ref);
 /* Sync Channel to Original: a layer channel the reference took over ("position", "rotation",
  * "scale", "opacity") follows the original again (its own keys go). */
 void reference_sync_channel(Layer &ref, const std::string &name);
+/* `ref`, just made of the group `source` and not in the document yet: each layer in it takes its original's Show in Renders and
+ * Draw Order, keys too, naming the copies of what is in the group, and the drivers of its eye and of Show in Renders; its own from
+ * then on, as its eye is. */
+void reference_group_as_made(Document &doc, const Layer &source, Layer &ref);
 /* Hides (or shows again) one of the original's shapes on this reference. */
 void reference_hide_shape(Layer &ref, uint64_t shape_id, bool hide);
 /* Swaps a colour of the original for another on this reference (`to` == `from` removes it). */

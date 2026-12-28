@@ -6,9 +6,15 @@
  * shown. Operators poselib.*. */
 
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
+#include "anim/keep_poses.hh"
 #include "core/math.hh"
 #include "data/document.hh"
 
@@ -23,6 +29,32 @@ const PoseAsset *pose_asset_find(const Document &doc, uint64_t id);
 /* The document's collections the selected bones, the drawings whose points are selected and the picked layers (selected
  * in the Layers editor, or active) are in, in the order of the document's collections. */
 std::vector<uint64_t> pose_selection_collections(Context &C);
+
+/* The saved poses carried along with a new rest (Apply Pose as Rest Pose with Keep Animation): a pose holds changes from
+ * the rest, as keys do, so each is worked out again to show what it showed. */
+class PosesCarried {
+ public:
+  /* Before anything changes: where each pose's points of `drawings` show with it on. */
+  PosesCarried(Document &doc, const std::vector<uint64_t> &drawings);
+  /* After the bones rest anew, `before` how they did (setup_snapshot_hang done). */
+  void bones(const SetupSnapshot &before);
+  /* After everything, on the frame it began on: the points, and the poses put back in the file. Returns how many changed. */
+  int finish();
+
+ private:
+  /* By drawing, then by point id: where the point shows, and by (curve, place on it) its handles. */
+  struct Drawing {
+    std::map<uint64_t, float2> points;
+    std::map<std::pair<size_t, size_t>, std::pair<float2, float2>> handles;
+  };
+  void posed(size_t pose, const std::function<void(nlohmann::ordered_json &, const Layer &, const std::vector<Transform2D> &)> &f);
+
+  Document &doc_;
+  std::vector<uint64_t> drawings_;
+  std::vector<nlohmann::ordered_json> poses_;
+  std::vector<std::map<uint64_t, Drawing>> shown_;
+  std::vector<char> changed_;
+};
 
 /* A row of the shelf's Poses: a collection (0: Unsorted, for poses whose collection is gone) and its poses, in the
  * order they were saved. */

@@ -13,6 +13,7 @@
 
 #include "anim/animation.hh"
 #include "anim/edit_pose.hh"
+#include "core/app_files.hh"
 #include "core/log.hh"
 #include "data/camera.hh"
 #include "data/document.hh"
@@ -66,17 +67,6 @@ std::string utf8_of(const std::filesystem::path &path)
 {
   const std::u8string text = path.u8string();
   return std::string(text.begin(), text.end());
-}
-
-/* A document's name as a file's: without what Windows refuses in one. */
-std::string file_name(std::string name)
-{
-  for (char &c : name) {
-    if (static_cast<unsigned char>(c) < 32 || std::string("<>:\"/\\|?*").find(c) != std::string::npos) {
-      c = '_';
-    }
-  }
-  return name.empty() ? "Untitled" : name;
 }
 
 int frames_there(const RenderAnimation &options)
@@ -198,7 +188,7 @@ RenderAnimation render_animation_from_document(const Context &C)
 std::string render_animation_png_path(const std::string &path, const std::string &document_name, int frame)
 {
   std::filesystem::path folder = path_of(path);
-  std::string name = file_name(document_name);
+  std::string name = name_for_file(document_name);
   if (SDL_strcasecmp(utf8_of(folder.extension()).c_str(), ".png") == 0) {
     name = utf8_of(folder.stem());
     folder = folder.parent_path();
@@ -316,6 +306,12 @@ bool render_animation_step()
   return true;
 }
 
+void render_animation_question_drop()
+{
+  g.replace_count = 0;
+  g.replace = RenderAnimation();
+}
+
 void render_animation_free()
 {
   render_animation_cancel();
@@ -344,24 +340,36 @@ static void start_from_window(Context &C, const RenderAnimation &options)
   }
 }
 
+/* `options`' frames into the folder picked, asked about first where it holds some of their names. */
+static void folder_picked(Context &C, const RenderAnimation &options, const std::string &folder)
+{
+  RenderAnimation o = options;
+  o.path = folder;
+  g.replace_count = frames_there(o);
+  if (g.replace_count > 0) {
+    g.replace = o;
+    return;
+  }
+  start_from_window(C, o);
+}
+
+int render_animation_question(Context &C, const std::string &folder)
+{
+  if (!folder.empty()) {
+    folder_picked(C, render_animation_from_document(C), folder);
+  }
+  return g.replace_count;
+}
+
 static void ask_where(Context &C)
 {
   Context *ctx = &C;
   const RenderAnimation options = render_animation_from_document(C);
   if (options.png) {
-    file_dialog_folder([ctx, options](const std::string &folder) {
-      RenderAnimation o = options;
-      o.path = folder;
-      g.replace_count = frames_there(o);
-      if (g.replace_count > 0) {
-        g.replace = o;
-        return;
-      }
-      start_from_window(*ctx, o);
-    });
+    file_dialog_folder([ctx, options](const std::string &folder) { folder_picked(*ctx, options, folder); });
     return;
   }
-  file_dialog_save("MP4 videos", "mp4", file_name(options.name) + ".mp4", [ctx, options](const std::string &path) {
+  file_dialog_save("MP4 videos", "mp4", name_for_file(options.name) + ".mp4", [ctx, options](const std::string &path) {
     RenderAnimation o = options;
     o.path = path;
     start_from_window(*ctx, o);

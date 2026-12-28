@@ -167,7 +167,8 @@ const std::vector<uint64_t> &timeline_pinned_layer_ids(Context &C)
 }
 
 /* A timeline row's channels as the row operators take them: layers' channels of kinds= (KeyKind bits), selected_only=
- * (only selected points' and bones'), picked_bones= (bones' only for the picked bones), path= (one channel, or ending in
+ * (only selected points' and bones'), picked_bones= (bones' only for the picked bones; with
+ * picked_bones_or_all=, all of them in a layer with none picked), path= (one channel, or ending in
  * '.' those under it), pinned= (only pinned ones) and summary= (the Summary's: only what the rows shown hold). */
 static KeyFilter op_key_filter(Context &C)
 {
@@ -175,6 +176,7 @@ static KeyFilter op_key_filter(Context &C)
   filter.kinds = uint32_t(op_arg_int(C, "kinds", int(KEY_ALL)));
   filter.selected_only = op_arg_bool(C, "selected_only");
   filter.picked_bones_only = op_arg_bool(C, "picked_bones");
+  filter.picked_bones_or_all = op_arg_bool(C, "picked_bones_or_all");
   filter.point_layers = editable_layer_ids(*C.document);
   filter.path = op_arg(C, "path");
   filter.pinned_only = op_arg_bool(C, "pinned");
@@ -192,6 +194,93 @@ static void keys_editable_only(const Document &doc, std::vector<Layer *> &layers
       return l == &doc.camera || l == &doc.simulation || !layer_keys_editable(doc, l->id);
     });
   }
+}
+
+void timeline_hidden_keys_let_go(Context &C)
+{
+  const Document &doc = *C.document;
+  const bool filtered = doc.timeline_show == TIMELINE_SHOW_CHANGED || !doc.timeline_search.empty() ||
+                        (doc.timeline_kinds & TIMELINE_KIND_ALL) != TIMELINE_KIND_ALL;
+  /* Only Selected: a bone's keys are listed while it is picked, or, locked, while none in its rig is. (A script may work
+   * on any bone's.) */
+  const bool picked_bones = doc.timeline_only_selected && !C.by_script;
+  if (!filtered && !picked_bones) {
+    return;
+  }
+  KeyFilter listed;
+  const std::vector<Layer *> layers = timeline_layers(C);
+  if (filtered) {
+    listed.channels = timeline_summary_channels(C);
+  }
+  std::set<const void *> shown;
+  for (Layer *layer : layers) {
+    const auto show = [&](const ChannelRef &ref) {
+      shown.insert(ref.scalar ? static_cast<const void *>(ref.scalar) : static_cast<const void *>(ref.vector));
+    };
+    std::vector<std::string> unlisted;
+    for (const Bone &bone : layer->bones) {
+      if (picked_bones && !timeline_bone_listed(*layer, bone)) {
+        unlisted.push_back("bones[\"" + bone.name + "\"]");
+      }
+    }
+    if (doc.timeline_lock && unlisted.size() == layer->bones.size()) {
+      unlisted.clear();
+    }
+    for (const ChannelRef &ref : layer_filtered_channels(*layer, listed)) {
+      if (std::none_of(unlisted.begin(), unlisted.end(), [&](const std::string &b) { return ref.path.rfind(b, 0) == 0; })) {
+        show(ref);
+      }
+    }
+    if (!unlisted.empty()) {
+      for (const ChannelRef &ref : layer_filtered_channels(*layer, KeyFilter{KEY_ALL, false, "", true})) {
+        show(ref); /* (Pinned, always listed.) */
+      }
+    }
+  }
+  layers_deselect_keys(layers, &shown);
+}
+
+/* `channels` (null: every one of `layers`) without those of the bones that have no row where others of their rig are picked and listed (pinned ones have
+ * a row of their own). */
+static std::shared_ptr<const std::set<const void *>> timeline_channels_without_unlisted(
+    const std::vector<Layer *> &layers, const std::shared_ptr<const std::set<const void *>> &channels)
+{
+  const auto id = [](const ChannelRef &ref) {
+    return ref.scalar ? static_cast<const void *>(ref.scalar) : static_cast<const void *>(ref.vector);
+  };
+  auto kept = channels ? std::make_shared<std::set<const void *>>(*channels) : std::make_shared<std::set<const void *>>();
+  for (Layer *layer : layers) {
+    if (!channels) {
+      for (const ChannelRef &ref : layer_filtered_channels(*layer, KeyFilter())) {
+        kept->insert(id(ref));
+      }
+    }
+    std::vector<std::string> unlisted;
+    for (const Bone &bone : layer->bones) {
+      if (!timeline_bone_listed(*layer, bone)) {
+        unlisted.push_back("bones[\"" + bone.name + "\"]");
+      }
+    }
+    if (unlisted.empty() || unlisted.size() == layer->bones.size()) {
+      continue;
+    }
+    for (const ChannelRef &ref : layer_filtered_channels(*layer, KeyFilter{KEY_ALL & ~uint32_t(KEY_POINTS)})) {
+      if (!(ref.scalar ? ref.scalar->pinned : ref.vector->pinned) &&
+          std::any_of(unlisted.begin(), unlisted.end(), [&](const std::string &b) { return ref.path.rfind(b, 0) == 0; }))
+      {
+        kept->erase(id(ref));
+      }
+    }
+  }
+  return kept;
+}
+
+/* timeline_layers for a tool that works on the picked keys: those not listed now (picked before another layer or bone
+ * was) are let go of first. */
+static std::vector<Layer *> timeline_picked_layers(Context &C)
+{
+  timeline_hidden_keys_let_go(C);
+  return timeline_layers(C);
 }
 
 std::vector<Layer *> timeline_layers(Context &C)
@@ -607,6 +696,14 @@ static bool stretch_row_timing(const std::vector<Layer *> &layers, const KeyFilt
   return true;
 }
 
+/* I on one number of a pair linked both ways keyed the side read too: a key where nothing was edited, so it is told. */
+static void linked_keyed_report(const std::string &names)
+{
+  if (!names.empty()) {
+    report(ReportType::Info, "Keyed " + names + " too: linked both ways, its keys are what the link plays");
+  }
+}
+
 void anim_operators_register()
 {
   {
@@ -620,13 +717,17 @@ void anim_operators_register()
     ot.exec = [](Context &C) {
       Document &doc = *C.document;
       animation_record(doc);
-      const std::vector<Layer *> layers = timeline_layers(C);
+      const std::vector<Layer *> layers = timeline_picked_layers(C);
       std::string what;
       if (layers_selected_keys(layers).count == 0) {
         /* Nothing selected: the mode for new keys. */
         KeySettings &s = new_key_settings().settings;
         KeySettings changed = s;
         if (!interp_args_apply(C, changed, &what)) {
+          return OpStatus::Cancelled;
+        }
+        if (changed.interp == Interp::Cycle) {
+          report(ReportType::Warning, NO_NEW_CYCLES);
           return OpStatus::Cancelled;
         }
         s = changed;
@@ -678,7 +779,7 @@ void anim_operators_register()
                     "Copy the first selected key's interpolation and settings",
                     OPTYPE_REGISTER, [](Context &C) {
                       animation_record(*C.document);
-                      const SelectedKeys sel = layers_selected_keys(timeline_layers(C));
+                      const SelectedKeys sel = layers_selected_keys(timeline_picked_layers(C));
                       if (sel.count == 0) {
                         report(ReportType::Warning, "Select a key to copy its interpolation");
                         return OpStatus::Cancelled;
@@ -702,7 +803,7 @@ void anim_operators_register()
                       animation_record(doc);
                       /* Interpolation only: each keeps its key type. A Custom curve fits any stretch. */
                       const int count = layers_change_selected_keys(
-                          doc, timeline_layers(C),
+                          doc, timeline_picked_layers(C),
                           [&clip](KeySettings &s) {
                             const KeyType type = s.type;
                             s = clip.settings;
@@ -720,7 +821,7 @@ void anim_operators_register()
                     "New keys get the first selected key's interpolation and settings",
                     OPTYPE_REGISTER, [](Context &C) {
                       animation_record(*C.document);
-                      const SelectedKeys sel = layers_selected_keys(timeline_layers(C));
+                      const SelectedKeys sel = layers_selected_keys(timeline_picked_layers(C));
                       if (sel.count == 0) {
                         report(ReportType::Warning, "Select a key whose interpolation new keys should get");
                         return OpStatus::Cancelled;
@@ -729,8 +830,13 @@ void anim_operators_register()
                       const KeyType type = new_key_settings().settings.type;
                       new_key_settings().settings = sel.first;
                       new_key_settings().settings.type = type;
+                      const bool cycle = sel.first.interp == Interp::Cycle;
+                      if (cycle) {
+                        new_key_settings().settings.interp = KeySettings().interp;
+                      }
                       preferences_save();
-                      report(ReportType::Info, std::string("New keys: ") + interp_name(sel.first.interp));
+                      report(ReportType::Info, std::string("New keys: ") + interp_name(new_key_settings().settings.interp) +
+                                                   (cycle ? ". A Cycle is only for a key made already" : ""));
                       return OpStatus::Finished;
                     });
   {
@@ -1018,8 +1124,13 @@ void anim_operators_register()
                       Document &doc = *C.document;
                       const int frame = doc.frame_current;
                       std::set<uint64_t> switches;
+                      std::string linked;
+                      const std::vector<IKWays> ways = ik_ways_before_keys(doc, keying_layers(C));
                       for (Layer *layer : keying_layers(C)) {
                         keys += layer_insert_keys(*layer, frame);
+                        if (const std::string too = driver_two_way_halves_start(doc, layer->id); !too.empty()) {
+                          linked += (linked.empty() ? "" : ", ") + too;
+                        }
                         /* A switch it sits in with a pick not keyed (Auto Keying off): that pick is keyed too. */
                         for (Layer *p = layer_parent(doc, layer->id); p && frame != 0; p = layer_parent(doc, p->id)) {
                           /* A linked switch's keys are its group lead's. */
@@ -1035,6 +1146,10 @@ void anim_operators_register()
                           }
                         }
                       }
+                      for (const IKWays &was : ways) {
+                        ik_ways_hold(doc, was);
+                      }
+                      linked_keyed_report(linked);
                       return keys > 0 ? OpStatus::Finished : OpStatus::Cancelled;
                     });
   anim_operator_add("anim.keyframe_delete", "Delete Keyframe",
@@ -1101,10 +1216,25 @@ void anim_operators_register()
           paths = {path};
         }
       }
+      for (const std::string &path : paths) {
+        if (const std::string why = layer_color_keys_refused(*layer, path); !why.empty()) {
+          report(ReportType::Warning, why);
+          return OpStatus::Cancelled;
+        }
+      }
       const bool adding = layer_key_state(*layer, paths, doc.frame_current) != 2;
+      const std::vector<IKWays> ways = adding ? ik_ways_before_keys(doc, {layer}) : std::vector<IKWays>();
+      const IKKeysBefore before = adding ? IKKeysBefore() : ik_keys_before_delete(doc, {layer});
       int changed = layer_toggle_keys(*layer, paths, doc.frame_current);
+      ik_keys_deleted(doc, before);
+      for (const IKWays &was : ways) {
+        ik_ways_hold(doc, was);
+      }
       for (Layer *inside : group_descendants(*layer)) {
         changed += std::abs(layer_toggle_keys(*inside, paths, doc.frame_current, adding ? 1 : -1));
+      }
+      if (adding) {
+        linked_keyed_report(driver_two_way_halves_start(doc, layer->id, &paths));
       }
       if (changed == 0) {
         if (doc.frame_current == 0) {
@@ -1143,8 +1273,17 @@ void anim_operators_register()
                       }
                       const int frame = doc.frame_current;
                       int keys = 0;
+                      const std::vector<IKWays> ways = ik_ways_before_keys(doc, op_layers(C));
                       for (Layer *layer : op_layers(C)) {
                         keys += layer_insert_filtered_keys(*layer, filter, frame);
+                        std::vector<std::string> paths;
+                        for (const ChannelRef &ref : layer_filtered_channels(*layer, filter)) {
+                          paths.push_back(ref.path);
+                        }
+                        linked_keyed_report(driver_two_way_halves_start(doc, layer->id, &paths));
+                      }
+                      for (const IKWays &was : ways) {
+                        ik_ways_hold(doc, was);
                       }
                       if (keys == 0) {
                         report(ReportType::Info, "Nothing in this row to key");
@@ -1307,6 +1446,10 @@ void anim_operators_register()
       }
       const std::string how = op_arg(C, "pinned", "1");
       const bool pin = how == "TOGGLE" ? !layer_channel_pinned(*layer, paths.front()) : how != "0";
+      if (const std::string why = layer_color_keys_refused(*layer, paths.front()); pin && !why.empty()) {
+        report(ReportType::Warning, why);
+        return OpStatus::Cancelled;
+      }
       return layer_pin_channels(*layer, paths, pin) > 0 ? OpStatus::Finished : OpStatus::Cancelled;
     };
     operators().add(std::move(ot));
@@ -1337,6 +1480,10 @@ void anim_operators_register()
                         KeyFilter filter;
                         filter.picked_bones_only = C.document->timeline_only_selected && !C.document->timeline_lock;
                         filter.channels = timeline_summary_channels(C);
+                        /* Locked, a rig with bones picked lists those alone, though its own row sums up every bone's. */
+                        if (C.document->timeline_only_selected && C.document->timeline_lock) {
+                          filter.channels = timeline_channels_without_unlisted(layers, filter.channels);
+                        }
                         layers_select_keys(layers, 0, 1 << 30, true, filter);
                       }
                       return OpStatus::Finished;
@@ -1349,6 +1496,7 @@ void anim_operators_register()
                     });
   anim_operator_add("anim.keys_offset", "Move Keys", "Move the selected keys (Ctrl: the keys after go along)",
                     OPTYPE_REGISTER | OPTYPE_UNDO, [](Context &C) {
+                      timeline_hidden_keys_let_go(C);
                       const bool ripple = op_arg(C, "ripple", "0") == "1";
                       /* Past every frame there is, f + frames wraps round the int (INT_MAX moved keys left). */
                       const int asked = std::clamp(op_arg_int(C, "frames", 0), -KEY_FRAME_LAST, KEY_FRAME_LAST);
@@ -1467,6 +1615,7 @@ void anim_operators_register()
       if (op_has_arg(C, "only_selected")) {
         doc.timeline_only_selected = op_arg_bool(C, "only_selected");
       }
+      timeline_hidden_keys_let_go(C);
       C.undo->mark_changed();
       return OpStatus::Finished;
     };
@@ -1615,7 +1764,7 @@ void anim_operators_register()
                       return OpStatus::Finished;
                     });
   anim_operator_add("anim.keys_scale", "Scale Keys",
-                    "Scale the spacing of the selected keys around the current frame",
+                    "Scale the spacing of the selected keys around the current frame, how many frames back a Cycle goes with it",
                     OPTYPE_REGISTER | OPTYPE_UNDO, [](Context &C) {
                       const float factor = op_arg_float(C, "factor", 1.0f);
                       const int center = document_frame(*C.document);
@@ -1626,13 +1775,14 @@ void anim_operators_register()
                       animation_record(*C.document);
                       const std::vector<Layer> was = C.document->layers;
                       const Layer was_camera = C.document->camera, was_simulation = C.document->simulation;
+                      const auto scaled = [&](int f) {
+                        /* In double and held to twice the frames there are: a big factor wrapped round the int. */
+                        const double to = double(center) + double(f - center) * double(factor);
+                        return int(std::lround(std::clamp(to, -2.0 * KEY_FRAME_LAST, 2.0 * KEY_FRAME_LAST)));
+                      };
+                      selected_cycles_scale(timeline_picked_layers(C), scaled);
                       const int followed = keys_move_selected(
-                          *C.document, timeline_layers(C),
-                          [&](int f) {
-                            /* In double and held to twice the frames there are: a big factor wrapped round the int. */
-                            const double to = double(center) + double(f - center) * double(factor);
-                            return int(std::lround(std::clamp(to, -2.0 * KEY_FRAME_LAST, 2.0 * KEY_FRAME_LAST)));
-                          },
+                          *C.document, timeline_picked_layers(C), scaled,
                           op_arg(C, "ripple", "0") == "1", op_arg(C, "together", "1") != "0");
                       if (C.document->layers == was && C.document->camera == was_camera &&
                           C.document->simulation == was_simulation)
@@ -1725,9 +1875,12 @@ void anim_operators_register()
   anim_operator_add("anim.keys_delete", "Delete Keys", "Delete the selected keys (frame-0 setup keys stay)",
                     OPTYPE_REGISTER | OPTYPE_UNDO, [](Context &C) {
                       animation_record(*C.document);
-                      if (layers_delete_selected_keys(timeline_layers(C)) == 0) {
+                      const std::vector<Layer *> layers = timeline_picked_layers(C);
+                      const IKKeysBefore before = ik_keys_before_delete(*C.document, layers);
+                      if (layers_delete_selected_keys(layers) == 0) {
                         return OpStatus::Cancelled;
                       }
+                      ik_keys_deleted(*C.document, before);
                       animation_evaluate_kept(*C.document);
                       return OpStatus::Finished;
                     });
@@ -1746,7 +1899,7 @@ void anim_operators_register()
         OPTYPE_REGISTER | OPTYPE_UNDO,
         [](Context &C) {
           Document &doc = *C.document;
-          const std::vector<Layer *> layers = timeline_layers(C);
+          const std::vector<Layer *> layers = timeline_picked_layers(C);
           if (!layers_any_key_selected(layers)) {
             return OpStatus::Cancelled;
           }
@@ -1836,7 +1989,7 @@ void anim_operators_register()
         }
         /* A bone's: select the bone (its constraint settings also show in Bone Constraints). */
         if (path.rfind("bones[\"", 0) == 0) {
-          const size_t close = path.find("\"]", 7);
+          const size_t close = bone_path_name_end(path);
           const std::string name = close == std::string::npos ? std::string() : path.substr(7, close - 7);
           Bone *bone = nullptr;
           for (Bone &b : layer->bones) {
@@ -1906,6 +2059,19 @@ void anim_operators_register()
           }
           return OpStatus::Finished;
         }
+        /* A shape's color: its points picked, so the Shape card with it shows. */
+        if (const Shape *shape = layer_color_shape(*layer, path)) {
+          doc.active_layer = layer->id;
+          VectorDrawing &d = layer->drawing;
+          for (MeshPoint &p : d.points) {
+            p.selected = p.selected && extend;
+          }
+          for (const int p : shape_points(d, *shape)) {
+            d.points[size_t(p)].selected = true;
+          }
+          show(10, "");
+          return OpStatus::Finished;
+        }
         /* The layer's own settings: the Layer tab. */
         doc.active_layer = layer->id;
         show(1, path == "visible"                                               ? "Layer"
@@ -1918,7 +2084,7 @@ void anim_operators_register()
                     "Copy the selected keys, to paste in any action",
                     OPTYPE_REGISTER, [](Context &C) {
                       animation_record(*C.document);
-                      const int copied = layers_copy_selected_keys(*C.document, timeline_layers(C));
+                      const int copied = layers_copy_selected_keys(*C.document, timeline_picked_layers(C));
                       if (copied == 0) {
                         report(ReportType::Warning, "Select keys to copy");
                         return OpStatus::Cancelled;
@@ -1950,11 +2116,12 @@ void anim_operators_register()
                       const bool keep_place = keep_place_arg(C);
                       std::vector<std::pair<uint64_t, uint64_t>> ids;
                       std::vector<std::pair<int, int>> frames;
+                      std::vector<PastedChannel> channels;
                       std::unique_ptr<Document> was;
                       if (keep_place) {
                         was = std::make_unique<Document>(doc);
                       }
-                      const int pasted = layers_paste_keys(doc, timeline_layers(C), doc.frame_current, &ids, &frames);
+                      const int pasted = layers_paste_keys(doc, timeline_layers(C), doc.frame_current, &ids, &frames, &channels);
                       if (pasted == 0) {
                         report(ReportType::Warning, "The copied keys' layers aren't selected");
                         return OpStatus::Cancelled;
@@ -1970,6 +2137,9 @@ void anim_operators_register()
                           placed.push_back(id);
                         }
                         keys_keep_place(doc, *was, placed, frames);
+                      }
+                      if (const std::string went = driver_two_way_pasted(doc, channels); !went.empty()) {
+                        report(ReportType::Info, went);
                       }
                       if (doc.frame_current == 0) {
                         animation_record(doc);
@@ -2006,6 +2176,9 @@ void anim_operators_register()
                                    : "Copy the selected keys and move the copies with the mouse";
     ot.poll = [](Context &C) { return layers_any_key_selected(timeline_layers(C)); };
     ot.exec = [kind](Context &C) {
+      if (!layers_any_key_selected(timeline_picked_layers(C))) {
+        return OpStatus::Cancelled;
+      }
       C.wm->timeline_transform_request = kind;
       return OpStatus::Finished;
     };

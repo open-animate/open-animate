@@ -225,6 +225,48 @@ static float2 end_way(const VectorDrawing &drawing, int c, bool at_end)
   return {};
 }
 
+/* Each end's mirror image among them (itself, on a line along the axis), -1 for one that has none. */
+static std::vector<int> end_images(const VectorDrawing &drawing, const std::vector<LooseEnd> &ends)
+{
+  /* Where an end is, and the point its line comes from (setup pose). */
+  const auto places = [&](const LooseEnd &end) {
+    const std::vector<CurvePoint> &on = drawing.curves[size_t(end.curve)].points;
+    const size_t last = on.size() - 1;
+    return std::pair(point_setup_pos(drawing.points[size_t(on[end.at_end ? last : 0].point)]),
+                     point_setup_pos(drawing.points[size_t(on[end.at_end ? last - 1 : 1].point)]));
+  };
+  std::vector<int> image(ends.size(), -1);
+  for (size_t i = 0; i < ends.size(); i++) {
+    const Curve &curve = drawing.curves[size_t(ends[i].curve)];
+    const int other = drawing_find_mirror_point(
+        drawing, ends[i].at_end ? curve.points.back().point : curve.points.front().point, true, false);
+    if (other >= 0) {
+      const auto there = std::find_if(ends.begin(), ends.end(), [&](const LooseEnd &end) {
+        return end.point == drawing.points[size_t(other)].id;
+      });
+      image[i] = there != ends.end() ? int(there - ends.begin()) : -1;
+      continue;
+    }
+    /* On the axis: the end there whose line comes from the other side (a line along the axis: its own). */
+    constexpr float NEAR = 3e-4f;
+    const auto [at, from] = places(ends[i]);
+    for (size_t k = 0; k < ends.size() && image[i] < 0; k++) {
+      const size_t j = (i + k) % ends.size();
+      const auto [its, came] = places(ends[j]);
+      if (distance(its, {-at.x, at.y}) <= NEAR && distance(came, {-from.x, from.y}) <= NEAR) {
+        image[i] = int(j);
+      }
+    }
+  }
+  std::vector<int> both = image;
+  for (size_t i = 0; i < ends.size(); i++) {
+    if (image[i] >= 0 && image[size_t(image[i])] != int(i)) {
+      both[i] = -1;
+    }
+  }
+  return both;
+}
+
 static void channel_scale(Channel<float> &ch, float k)
 {
   ch.last *= k;
@@ -308,6 +350,28 @@ LineConnected drawing_lines_connect(VectorDrawing &drawing, const std::vector<ui
     }
   }
   std::stable_sort(pairs.begin(), pairs.end(), [](const Pair &a, const Pair &b) { return a.cost < b.cost; });
+  /* Mirrored: each pair's image, joined with it (-1: it has none of its own). */
+  std::vector<int> image_of(pairs.size(), -1);
+  if (how.mirrored) {
+    const std::vector<int> images = end_images(work, ends);
+    const auto image = [&](const Pair &pair) {
+      const int a = images[size_t(pair.a)], b = images[size_t(pair.b)];
+      return a < 0 || b < 0 ? std::pair(-1, -1) : std::pair(std::min(a, b), std::max(a, b));
+    };
+    /* One end the same and the other not: only one of the two could be. */
+    std::erase_if(pairs, [&](const Pair &pair) {
+      const auto [a, b] = image(pair);
+      return a >= 0 && (a == pair.a || a == pair.b) != (b == pair.a || b == pair.b);
+    });
+    std::map<std::pair<int, int>, int> at;
+    for (int k = 0; k < int(pairs.size()); k++) {
+      at[{pairs[size_t(k)].a, pairs[size_t(k)].b}] = k;
+    }
+    for (int k = 0; k < int(pairs.size()); k++) {
+      const auto found = at.find(image(pairs[size_t(k)]));
+      image_of[size_t(k)] = found != at.end() && found->second != k ? found->second : -1;
+    }
+  }
 
   /* Which lines are joined so far (union-find by curve), and how long each run of them is. */
   std::vector<int> up(work.curves.size());
@@ -329,18 +393,47 @@ LineConnected drawing_lines_connect(VectorDrawing &drawing, const std::vector<ui
     used[size_t(pair.a)] = used[size_t(pair.b)] = true;
     chosen.push_back(pair);
   };
-  std::vector<Pair> own_ends;
+  const auto free = [&](const Pair &pair) { return !used[size_t(pair.a)] && !used[size_t(pair.b)]; };
+  const auto run_ends = [&](const Pair &pair) {
+    const int a = find(ends[size_t(pair.a)].curve), b = find(ends[size_t(pair.b)].curve);
+    return std::pair(std::min(a, b), std::max(a, b));
+  };
+  std::vector<int> all_pairs(pairs.size()), own_ends;
+  std::iota(all_pairs.begin(), all_pairs.end(), 0);
   for (int pass = 0; pass < 2; pass++) {
-    for (const Pair &pair : pass == 0 ? pairs : own_ends) {
-      if (used[size_t(pair.a)] || used[size_t(pair.b)]) {
+    for (const int k : pass == 0 ? all_pairs : own_ends) {
+      const Pair &pair = pairs[size_t(k)];
+      if (!free(pair)) {
         continue;
       }
       const int a = find(ends[size_t(pair.a)].curve), b = find(ends[size_t(pair.b)].curve);
       const float gap = distance(ends[size_t(pair.a)].shown, ends[size_t(pair.b)].shown);
       if (a != b) {
+        const Pair *image = image_of[size_t(k)] >= 0 && free(pairs[size_t(image_of[size_t(k)])]) ?
+                                &pairs[size_t(image_of[size_t(k)])] :
+                                nullptr;
+        /* Its image joins the same two lines at their other ends: both or neither. */
+        const bool round = image && run_ends(*image) == run_ends(pair);
+        const float all_long = long_as[size_t(a)] + long_as[size_t(b)] + gap;
+        if (round && gap > CLOSE_SHARE * all_long) {
+          continue;
+        }
         up[size_t(b)] = a;
-        long_as[size_t(a)] += long_as[size_t(b)] + gap;
+        long_as[size_t(a)] = all_long;
         choose(pair);
+        if (round) {
+          closing.insert(a);
+          choose(*image);
+          result.closed++;
+        }
+        else if (image) {
+          const auto [c, d] = run_ends(*image);
+          if (c != d) {
+            up[size_t(d)] = c;
+            long_as[size_t(c)] += long_as[size_t(d)] + distance(ends[size_t(image->a)].shown, ends[size_t(image->b)].shown);
+            choose(*image);
+          }
+        }
         /* (Lines that run on into others now: a pair put off as one line's own ends stays that.) */
         continue;
       }
@@ -348,7 +441,7 @@ LineConnected drawing_lines_connect(VectorDrawing &drawing, const std::vector<ui
         continue;
       }
       if (pass == 0 && !pair.touch) {
-        own_ends.push_back(pair);
+        own_ends.push_back(k);
         continue;
       }
       closing.insert(a);
@@ -426,22 +519,34 @@ LineConnected drawing_lines_connect(VectorDrawing &drawing, const std::vector<ui
     });
     each([&](int s, const Shape &shape) { runs[run_of[size_t(shape.edges.front().curve)]].push_back(s); });
   }
+  /* The shape whose look a run's takes: the one asked for, or its image on the other side. */
+  const auto look_in = [&](const std::vector<int> &members) {
+    const bool has = std::any_of(members.begin(), members.end(),
+                                 [&](int s) { return work.shapes[size_t(s)].id == how.look; });
+    return has || how.look_image == 0 ? how.look : how.look_image;
+  };
   std::map<uint64_t, bool> had_fill;
   std::map<uint64_t, float> width_of;
-  std::set<uint64_t> scaled;
+  std::set<uint64_t> scaled, by_image;
   for (const auto &[root, members] : runs) {
+    const uint64_t wanted = look_in(members);
     const Shape *look = nullptr;
     float widest = 0.0f;
     bool filled = false;
     for (const int s : members) {
       const Shape &shape = work.shapes[size_t(s)];
-      if (shape.has_outline && (!look || shape.id == how.look)) {
+      if (shape.has_outline && (!look || shape.id == wanted)) {
         look = &shape;
       }
       widest = std::max(widest, shape.has_outline ? shape.style.line_width : 0.0f);
       filled |= shape.has_fill;
     }
     const float width = look && look->material != 0 ? look->style.line_width : widest;
+    if (wanted == how.look_image && wanted != 0) {
+      for (const int s : members) {
+        by_image.insert(work.shapes[size_t(s)].id);
+      }
+    }
     for (const int s : members) {
       const Shape &shape = work.shapes[size_t(s)];
       had_fill[shape.id] = filled;
@@ -535,6 +640,10 @@ LineConnected drawing_lines_connect(VectorDrawing &drawing, const std::vector<ui
     if (count == 2) {
       drawing_split_segments(work, c, {{0, {1.0f / 3.0f, 2.0f / 3.0f}}});
     }
+    else if (count == 3 && how.mirrored) {
+      /* (One would be on one side only.) */
+      drawing_split_segments(work, c, {{0, {0.5f}}, {1, {0.5f}}});
+    }
     else if (count == 3) {
       drawing_split_segments(work, c, {{0, {0.5f}}});
     }
@@ -588,10 +697,23 @@ LineConnected drawing_lines_connect(VectorDrawing &drawing, const std::vector<ui
   result.joins = int(chosen.size());
 
   /* The shapes on the points joined, and only those, become one. */
-  for (MeshPoint &p : work.points) {
-    p.selected = joints.contains(p.id);
+  std::set<uint64_t> image_joints;
+  for (const Shape &shape : work.shapes) {
+    for (const ShapeEdge &e : by_image.contains(shape.id) ? shape.edges : std::vector<ShapeEdge>()) {
+      int a, b;
+      curve_segment_points(work.curves[size_t(e.curve)], e.segment, &a, &b);
+      image_joints.insert({work.points[size_t(a)].id, work.points[size_t(b)].id});
+    }
   }
-  drawing_shapes_join(work, how.look, true);
+  for (const bool image : {false, true}) {
+    if (image && image_joints.empty()) {
+      continue;
+    }
+    for (MeshPoint &p : work.points) {
+      p.selected = joints.contains(p.id) && image_joints.contains(p.id) == image;
+    }
+    drawing_shapes_join(work, image ? how.look_image : how.look, true);
+  }
   for (Shape &shape : work.shapes) {
     if (!joining.contains(shape.id)) {
       continue;

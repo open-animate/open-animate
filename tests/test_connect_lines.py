@@ -205,6 +205,47 @@ sides = [{x > 0 for x, _ in layer.evaluated_outline(s, steps=4)[0]} for s in ran
 assert sorted(map(sorted, sides)) == [[False], [True]], sides
 assert all(x > 0 for (x, _), p in zip(places(layer), layer.points) if p[2]), "only the side picked stays picked"
 
+def both_sides(*lines, on=(), picked=None, look=None, gap=0.2):
+    """`lines` with their images (and `on`, each its own image) connected with X mirror on: how many shapes, after checking
+    that the result is its own mirror image, looks and all."""
+    layer = scene(*(side for line in lines for side in (line, [(-x, y) for x, y in line])), *on)
+    for s in range(layer.shape_count):
+        layer.set_shape_style(s, line=RED if s // 2 % 2 else BLUE)
+    assert ops.layer.mirror_x_set(on=True) == DONE
+    if picked is not None:
+        pick(layer, *picked)
+    if look is not None:
+        _oanim.layer_set_active_shape(layer.id, look)
+    ops.mesh.connect_lines(max_gap=gap)
+    seen = [set(), set()]
+    for s in range(layer.shape_count):
+        for side, k in enumerate((1, -1)):
+            line = sorted((round(k * x, 3) + 0.0, round(y, 3) + 0.0) for x, y in layer.evaluated_outline(s, steps=2)[0])
+            seen[side].add((tuple(line), tuple(layer.shape_style(s)["line"])))
+    assert all(any(len(a) == len(b) and c == d and max(map(math.dist, a, b)) < 0.003 for b, d in seen[1])
+               for a, c in seen[0]), ("the two sides differ", layer.shape_count, places(layer))
+    return layer.shape_count
+
+
+# Both sides picked, their lines crossing the axis beside each other: joined into a loop, the line outside left on each side.
+crossing, outside = [(-0.27, 0.13), (0.215, 0.17)], [(-0.61, 0.33), (-0.36, 0.23)]
+assert both_sides(crossing) == 1
+assert both_sides(outside, crossing) == 3
+assert both_sides(crossing, outside) == 3
+assert both_sides(outside, crossing, picked=[0, 2, 3]) == 3, "the last one's image is picked for it"
+# Each side's own two: each in the look of the shape picked, or of its image.
+for look in range(4):
+    assert both_sides([(0.3, 0.0), (0.5, 0.1)], [(0.55, 0.1), (0.8, 0.0)], look=look) == 2
+# A line along the axis can't go to one side alone; the two sides still join each other over it.
+assert both_sides([(0.05, 0.0), (0.4, 0.1)], on=[[(0.0, 0.1), (0.0, 0.5)]]) == 2
+assert both_sides([(0.15, 0.0), (0.4, 0.1)], on=[[(0.0, 0.1), (0.0, 0.5)]]) == 3
+assert both_sides([(0.0, 0.0), (0.4, 0.1)], on=[[(0.0, 0.0), (0.0, 0.5)]]) == 2
+# A line across the axis closed into a loop by one on each side: the points it gets to go round are on both sides.
+assert both_sides([(0.35, 0.05), (0.1, 0.5)], on=[[(-0.3, 0.0), (0.0, 0.1), (0.3, 0.0)]]) == 1
+# One line across the axis, a line at each end of it.
+assert both_sides([(0.35, 0.0), (0.6, 0.1)], on=[[(-0.3, 0.0), (0.0, 0.1), (0.3, 0.0)]]) == 1
+assert both_sides([(0.35, 0.0), (0.6, 0.1)], on=[[(-0.3, 0.0), (0.0, 0.1), (0.3, 0.0)]], picked=[0, 2]) == 1
+
 # --- A line that crosses itself at a point of its own, its ends run on past it: both tails go and it closes there ---------
 layer = scene([(-0.045, -0.16), (0.0, -0.1), (0.3, 0.2), (0.0, 0.4), (-0.3, 0.2), (0.0, -0.09), (0.045, -0.16)])
 ops.mesh.select_none()
@@ -293,5 +334,29 @@ for how in ("connect", "segment", "pen", "extrude", "drawn on"):
     beside = wide[-0.5]
     across = {x: w for x, w in wide.items() if -0.2 < x < 0.0}
     assert len(across) > 5 and min(across.values()) > 0.8 * beside, (how, "pinched", beside, across)
+
+# --- A shape that goes round through two points, as erasers and an applied Intersect leave them, isn't picked: joining points of
+# another line leaves it whole
+for how in ("merge", "distance", "connect"):
+    ops.wm.read_homefile(confirmed="1")
+    layer = L.active
+    for ring in ([(-.85, .25), (-.5, -.1), (-.85, -.45), (-1.2, -.1)], [(-.47, .63), (-.12, .28), (-.47, -.07), (-.82, .28)]):
+        layer.add_curve(ring, closed=True, fill=True)
+    both = [str(s[0]) for s in layer.shapes]
+    assert ops.mesh.shape_parent_set(shape=both[1], parent=both[0]) == DONE
+    assert ops.mesh.shape_op_set(shape=both[1], op="INTERSECT") == DONE and ops.mesh.shape_apply(shape=both[1]) == DONE
+    leaf = [c for c in layer.shown()[1]]
+    assert len(leaf) == 1 and len(leaf[0][0]) == 2 and leaf[0][1], leaf
+    n = len(layer.points)
+    layer.add_curve([(.3, -.3), (.7, -.3), (.75, .2), (.7, .25), (.3, .3)], closed=True, fill=True)
+    layer.add_curve([(.1, -.45), (.4, -.5)])
+    layer.add_curve([(.45, -.5), (.8, -.45)])
+    ops.mesh.select_none()
+    layer.select_points([n + 5, n + 6, n + 7, n + 8] if how == "connect" else [n + 2, n + 3])
+    was = str(layer.shapes[0])
+    assert {"merge": ops.mesh.merge, "distance": lambda: ops.mesh.merge_by_distance(distance=".2"),
+            "connect": lambda: ops.mesh.connect_lines(max_gap=".1", trim="0", fill="0")}[how]() == DONE, how
+    now = layer.shown()[1][0]
+    assert len(now[0]) == 2 and now[1] and str(layer.shapes[0]) == was, (how, now, was, layer.shapes[0])
 
 print("connect lines: ok")

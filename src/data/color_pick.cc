@@ -226,11 +226,30 @@ bool ColorPick::hex_set(const std::string &text, bool with_alpha)
     return false;
   }
   const auto part = [&](size_t i) { return double(std::strtol(digits.substr(i, 2).c_str(), nullptr, 16)) / 255.0; };
-  rgb_set(part(0), part(2), part(4));
+  /* (Two digits are a rounding of what a part is: with only the alpha's typed, the colour stays as it is.) */
+  const std::string own = hex(false);
+  if (!std::equal(own.begin() + 1, own.end(), digits.begin(), digits.begin() + 6,
+                  [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); }))
+  {
+    rgb_set(part(0), part(2), part(4));
+  }
   if (with_alpha) {
-    alpha = digits.size() == 8 ? part(6) : 1.0;
+    const double to = digits.size() == 8 ? part(6) : 1.0;
+    alpha = std::lround(std::clamp(alpha, 0.0, 1.0) * 255.0) == std::lround(to * 255.0) ? alpha : to;
   }
   return true;
+}
+
+Color color_taken(const Color &own, const Color &was, const Color &now, bool alpha_only)
+{
+  if (was == now && !alpha_only) {
+    return now;
+  }
+  /* (Typed as hex it is `was` to the nearest whole 255th, in every part.) */
+  const auto same = [](float a, float b) { return std::abs(a - b) <= 1e-6f; };
+  const auto as_hex = [&](float a, float b) { return same(std::round(a * 255.0f) / 255.0f, b); };
+  const auto all = [&](auto &&alike) { return alike(was.r, now.r) && alike(was.g, now.g) && alike(was.b, now.b); };
+  return all(same) || all(as_hex) ? Color{own.r, own.g, own.b, now.a} : now;
 }
 
 void recent_colors_add(std::vector<std::string> &recent, const std::string &hex)

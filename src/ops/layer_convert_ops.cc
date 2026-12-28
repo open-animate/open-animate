@@ -334,6 +334,9 @@ static std::vector<std::string> let_go(const Document &doc, const Layer &layer, 
     if (keyed) {
       gone.push_back("its points' animation");
     }
+    if (std::any_of(d.shapes.begin(), d.shapes.end(), [](const Shape &s) { return shape_colors_keyed(s); })) {
+      gone.push_back("its colors' animation");
+    }
     if (layer_armature(doc, layer.id) && (layer.parent_bone == 0 || layer.points_follow_bone())) {
       const bool weighted = std::any_of(d.points.begin(), d.points.end(),
                                         [](const MeshPoint &p) { return !p.weights.empty(); });

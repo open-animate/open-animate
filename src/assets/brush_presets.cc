@@ -97,8 +97,12 @@ static void presets_scan(const std::string &dir, std::vector<BrushPreset> &found
       }
       BrushPreset p;
       const auto name = j.find("name");
-      p.name = name != j.end() && name->is_string() ? name->get<std::string>() : path_to_utf8(e.path().stem());
+      p.name = name != j.end() && name->is_string() ? name->get<std::string>() : text_readable(path_to_utf8(e.path().stem()));
       p.group = path_to_utf8(e.path().parent_path().lexically_relative(root));
+      /* (A group in a group is Trees/Oak on every system.) */
+#ifdef _WIN32
+      std::replace(p.group.begin(), p.group.end(), '\\', '/');
+#endif
       if (p.group == ".") {
         p.group.clear();
       }
@@ -205,6 +209,53 @@ std::string brush_preset_unique_name(const std::string &wanted, const std::funct
     }
   }
   return base;
+}
+
+std::string preset_file_new(const std::string &folder, const std::string &name, const std::string &ext)
+{
+  const fs::path dir = path_from_utf8(folder);
+  const std::string stem = brush_preset_unique_name(file_safe(name), [&](const std::string &n) {
+    std::error_code ec;
+    return fs::exists(dir / path_from_utf8(n + ext), ec);
+  });
+  return path_to_utf8(dir / path_from_utf8(stem + ext));
+}
+
+/* Whether a preset file's preset is the one named `name`. */
+static bool preset_file_is(const fs::path &file, const std::string &name)
+{
+  std::ifstream in(file, std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const json j = json::parse(text, nullptr, false);
+  if (!j.is_object()) {
+    return false;
+  }
+  const auto said = j.find("name");
+  return said != j.end() && said->is_string() ? *said == name : text_readable(path_to_utf8(file.stem())) == name;
+}
+
+std::string preset_file_named(const std::string &folder, const std::string &name, const std::string &ext, bool deep)
+{
+  std::error_code ec;
+  const fs::path dir = path_from_utf8(folder);
+  /* (The one it would have been given is nearly always it.) */
+  const fs::path likely = dir / path_from_utf8(file_safe(name) + ext);
+  if (fs::is_regular_file(likely, ec) && preset_file_is(likely, name)) {
+    return path_to_utf8(likely);
+  }
+  for (const fs::directory_entry &e : fs::directory_iterator(dir, ec)) {
+    if (e.is_regular_file(ec) && e.path().extension() == ext && preset_file_is(e.path(), name)) {
+      return path_to_utf8(e.path());
+    }
+  }
+  if (deep) {
+    for (const fs::directory_entry &e : fs::recursive_directory_iterator(dir, ec)) {
+      if (e.is_regular_file(ec) && e.path().extension() == ext && preset_file_is(e.path(), name)) {
+        return path_to_utf8(e.path());
+      }
+    }
+  }
+  return {};
 }
 
 const BrushSettings *brush_preset_settings_find(Document &doc, const std::string &name)
@@ -390,7 +441,7 @@ static bool order_file_write(const json &j, std::string *r_error)
   const fs::path file = category_order_file();
   std::error_code ec;
   fs::create_directories(file.parent_path(), ec);
-  if (!file_replace(file, j.dump(2))) {
+  if (!file_replace(file, j.dump(2, ' ', false, json::error_handler_t::replace))) {
     *r_error = "Couldn't write " + path_to_utf8(file);
     return false;
   }
@@ -535,7 +586,7 @@ std::string library_brush_category_add(const std::string &name, std::string *r_e
   return category;
 }
 
-static void shape_into_library(const BrushPreset &preset, BrushSettings &settings, bool *r_shape_copied);
+static bool shape_into_library(const BrushPreset &preset, BrushSettings &settings, bool *r_shape_copied, std::string *r_error);
 
 /* A preset's file: its name and its brush, who made it, and an imported brush's source settings. */
 std::string brush_preset_file_text(const BrushPreset &preset)
@@ -555,7 +606,7 @@ std::string brush_preset_file_text(const BrushPreset &preset)
   if (!preset.licence.empty()) {
     j["licence"] = preset.licence;
   }
-  return j.dump(1, '\t');
+  return j.dump(1, '\t', false, json::error_handler_t::replace);
 }
 
 static bool preset_file_write(const fs::path &file, const BrushPreset &preset, std::string *r_error)
@@ -581,7 +632,14 @@ std::string library_brush_preset_save(const BrushPreset &preset, const std::stri
   while (!category.empty() && (category.back() == ' ' || category.back() == '.')) {
     category.pop_back();
   }
-  category = category.empty() ? std::string(BRUSH_CATEGORY_DEFAULT) : file_safe(category);
+  /* (A folder in a folder is a group too, "Trees/Oak": one there already is itself.) */
+  const std::vector<std::string> there = library_brush_categories();
+  if (category.empty()) {
+    category = BRUSH_CATEGORY_DEFAULT;
+  }
+  else if (std::find(there.begin(), there.end(), category) == there.end()) {
+    category = file_safe(category);
+  }
   const std::string dir = path_to_utf8(path_from_utf8(dir_root) / path_from_utf8(category));
   if (r_shape_copied) {
     *r_shape_copied = false;
@@ -591,40 +649,27 @@ std::string library_brush_preset_save(const BrushPreset &preset, const std::stri
   BrushPreset saved = preset;
   saved.group.clear();
   saved.settings.preset.clear();
-  shape_into_library(preset, saved.settings, r_shape_copied);
+  if (!shape_into_library(preset, saved.settings, r_shape_copied, r_error)) {
+    return {};
+  }
   saved.name = brush_preset_unique_name(preset.name, [](const std::string &n) { return library_brush_preset_find(n) != nullptr; });
-  if (!preset_file_write(path_from_utf8(dir) / path_from_utf8(file_safe(saved.name) + BRUSH_EXT), saved, r_error)) {
+  if (!preset_file_write(path_from_utf8(preset_file_new(dir, saved.name, BRUSH_EXT)), saved, r_error)) {
     return {};
   }
   brushes_reload();
   return saved.name;
 }
 
-/* The file a library preset was read from: the one named after it in its group's folder, or the one
- * whose name field says it. Empty when there's none. */
+/* The file a library preset was read from: in its group's folder, else wherever it is. Empty when there's none. */
 static fs::path preset_file_find(const BrushPreset &preset)
 {
   const std::string dir = asset_library_presets_dir();
-  std::error_code ec;
   if (dir.empty()) {
     return {};
   }
-  const fs::path named = path_from_utf8(dir) / path_from_utf8(preset.group) / path_from_utf8(file_safe(preset.name) + BRUSH_EXT);
-  if (fs::is_regular_file(named, ec)) {
-    return named;
-  }
-  for (const fs::directory_entry &e : fs::recursive_directory_iterator(path_from_utf8(dir), ec)) {
-    if (!e.is_regular_file(ec) || e.path().extension() != BRUSH_EXT) {
-      continue;
-    }
-    std::ifstream in(e.path(), std::ios::binary);
-    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const json j = json::parse(text, nullptr, false);
-    if (j.is_object() && j.contains("name") && j["name"] == preset.name) {
-      return e.path();
-    }
-  }
-  return {};
+  const std::string group = path_to_utf8(path_from_utf8(dir) / path_from_utf8(preset.group));
+  const std::string file = preset_file_named(group, preset.name, BRUSH_EXT);
+  return path_from_utf8(file.empty() ? preset_file_named(dir, preset.name, BRUSH_EXT, true) : file);
 }
 
 std::string library_brush_preset_file(const BrushPreset &preset)
@@ -652,14 +697,16 @@ bool library_brush_preset_replace(const std::string &name, const BrushPreset &wi
    * of its name in its group's folder, which wins over it (and deleting that brings the app's back). */
   fs::path file = old->builtin ? fs::path() : preset_file_find(*old);
   if (file.empty()) {
-    file = path_from_utf8(dir) / path_from_utf8(old->group) / path_from_utf8(file_safe(name) + BRUSH_EXT);
+    file = path_from_utf8(preset_file_new(path_to_utf8(path_from_utf8(dir) / path_from_utf8(old->group)), name, BRUSH_EXT));
   }
   std::error_code ec;
   fs::create_directories(file.parent_path(), ec);
   BrushPreset saved = with;
   saved.name = name;
   saved.settings.preset.clear();
-  shape_into_library(with, saved.settings, r_shape_copied);
+  if (!shape_into_library(with, saved.settings, r_shape_copied, r_error)) {
+    return false;
+  }
   if (!preset_file_write(file, saved, r_error)) {
     return false;
   }
@@ -712,45 +759,63 @@ static void carried_into_library(BrushSettings &settings, bool *r_copied)
 }
 
 /* The shape: the library's own when it has the same images under that name; otherwise the copy
- * goes in, under a new name if that one is taken by other images. */
-static void shape_into_library(const BrushPreset &preset, BrushSettings &settings, bool *r_shape_copied)
+ * goes in, under a new name if that one is taken by other images. False when it can't be written. */
+static bool shape_into_library(const BrushPreset &preset, BrushSettings &settings, bool *r_shape_copied, std::string *r_error)
 {
   std::error_code ec;
   const std::string brushes_dir = asset_library_shapes_dir();
   if (!preset.settings.name.empty() && !preset.shape_data.empty()) {
-    const Brush *existing = brush_find_in_library(preset.settings.name);
+    /* (A name a file can't have is there as the file could be named.) */
+    const std::string safe = file_safe(preset.settings.name);
     bool same = false;
-    if (existing) {
+    for (const std::string &wanted : {preset.settings.name, safe}) {
+      const Brush *existing = same ? nullptr : brush_find_in_library(wanted);
       std::vector<std::string> files, data;
-      same = brush_shape_bytes(existing->name, files, data) && data == preset.shape_data;
+      if (existing && brush_shape_bytes(existing->name, files, data) && data == preset.shape_data) {
+        same = true;
+        settings.name = wanted;
+      }
     }
     if (!same) {
       const fs::path root = path_from_utf8(brushes_dir);
       /* (By the disk too: to Windows, "Rough" is the file "rough".) */
-      const std::string shape = brush_preset_unique_name(preset.settings.name, [&](const std::string &n) {
-        return brush_find_in_library(n) || fs::exists(root / path_from_utf8(file_safe(n)), ec) ||
-               fs::exists(root / path_from_utf8(file_safe(n) + ".png"), ec);
+      const std::string shape = brush_preset_unique_name(safe, [&](const std::string &n) {
+        return brush_find_in_library(n) || fs::exists(root / path_from_utf8(n), ec) ||
+               fs::exists(root / path_from_utf8(n + ".png"), ec);
       });
-      if (preset.shape_data.size() == 1) {
-        std::ofstream out(root / path_from_utf8(file_safe(shape) + ".png"), std::ios::binary | std::ios::trunc);
-        out.write(preset.shape_data[0].data(), std::streamsize(preset.shape_data[0].size()));
+      const bool one = preset.shape_data.size() == 1;
+      const fs::path folder = one ? root : root / path_from_utf8(shape);
+      fs::create_directories(folder, ec);
+      std::vector<fs::path> written;
+      bool ok = true;
+      for (size_t i = 0; i < preset.shape_data.size() && ok; i++) {
+        /* (Its name alone: one from a file somebody made could lead out of the folder.) */
+        written.push_back(one ? folder / path_from_utf8(shape + ".png") :
+                                folder / path_from_utf8(preset.shape_files[i]).filename());
+        std::ofstream out(written.back(), std::ios::binary | std::ios::trunc);
+        out.write(preset.shape_data[i].data(), std::streamsize(preset.shape_data[i].size()));
+        out.close();
+        ok = bool(out);
       }
-      else {
-        const fs::path folder = root / path_from_utf8(file_safe(shape));
-        fs::create_directories(folder, ec);
-        for (size_t i = 0; i < preset.shape_data.size(); i++) {
-          /* (Its name alone: one from a file somebody made could lead out of the folder.) */
-          std::ofstream out(folder / path_from_utf8(preset.shape_files[i]).filename(), std::ios::binary | std::ios::trunc);
-          out.write(preset.shape_data[i].data(), std::streamsize(preset.shape_data[i].size()));
+      if (!ok) {
+        for (const fs::path &file : written) {
+          fs::remove(file, ec);
         }
+        if (!one) {
+          /* (Only while empty.) */
+          fs::remove(folder, ec);
+        }
+        *r_error = "Couldn't write the brush's tip into " + brushes_dir;
+        return false;
       }
-      settings.name = file_safe(shape);
+      settings.name = shape;
       if (r_shape_copied) {
         *r_shape_copied = true;
       }
     }
   }
   carried_into_library(settings, r_shape_copied);
+  return true;
 }
 
 std::string library_brush_shape_add(const std::string &name, const std::vector<std::string> &files,
@@ -761,8 +826,8 @@ std::string library_brush_shape_add(const std::string &name, const std::vector<s
   preset.shape_files = files;
   preset.shape_data = data;
   BrushSettings settings = preset.settings;
-  shape_into_library(preset, settings, nullptr);
-  return settings.name;
+  std::string error;
+  return shape_into_library(preset, settings, nullptr, &error) ? settings.name : std::string();
 }
 
 bool library_brush_preset_rename(const std::string &name, const std::string &to, const BrushPreset &with,
@@ -808,7 +873,9 @@ bool library_brush_preset_rename(const std::string &name, const std::string &to,
   BrushPreset saved = with;
   saved.name = to;
   saved.settings.preset.clear();
-  shape_into_library(with, saved.settings, r_shape_copied);
+  if (!shape_into_library(with, saved.settings, r_shape_copied, r_error)) {
+    return false;
+  }
   if (!preset_file_write(same_file ? was : file, saved, r_error)) {
     return false;
   }

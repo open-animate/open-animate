@@ -16,6 +16,11 @@ namespace oanim {
 const char *app_version();
 const std::string &app_version_series();
 
+/* The package this runs from when it is the Microsoft Store's copy (its family name), else "". */
+const std::string &app_store_package();
+/* For tests: as if it ran from this package. */
+void app_store_package_simulate(const std::string &family);
+
 /* The folder the executable is in. */
 const std::filesystem::path &app_dir();
 
@@ -29,6 +34,14 @@ std::filesystem::path app_file(const std::filesystem::path &packaged, const std:
 /* The home of the embedded Python: python\ next to the executable, else the installation the build used. Empty when
  * there is neither (on Linux, the system's Python, which knows its own). */
 std::filesystem::path app_python_home();
+
+/* Whether `text` is UTF-8 throughout, as everything saved must be (a file's name on Linux is any bytes). */
+bool text_is_utf8(const std::string &text);
+/* `text` with each byte that isn't UTF-8 shown as the "?" in a diamond: a name taken from a file's. */
+std::string text_readable(const std::string &text);
+
+/* `name` (a document's, a layer's) as a file's: without what a system refuses in one, "Untitled" where it is empty. */
+std::string name_for_file(std::string name);
 
 /* Writes a small file whole: beside it first, then in its place, so a disk with no room left, or a crash meanwhile,
  * leaves the one there was. False when it couldn't be written. */

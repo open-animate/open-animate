@@ -269,4 +269,251 @@ for seed in range(12):
             off = abs(math.remainder(now[name][1] - was[f][name][1], 2 * math.pi))
             assert off < 1e-3, (name + " keeps its posed angle", seed, f, off)
 
+# --- The bone with no keys has a Limit Angle it doesn't reach, or is in the bone layer around; the parent is keyed longer --------------
+def rig_named(name):
+    return next(l for l in layers.all() if l.name == name)
+
+
+def bone_in(group, name, head, tail, parent=""):
+    layers.active = rig_named(group)
+    assert oanim.ops.armature.bone_add(name=name, head_x=str(head[0]), head_y=str(head[1]), tail_x=str(tail[0]),
+                                       tail_y=str(tail[1]), parent=parent) == {'FINISHED'}
+    oanim.ops.armature.select_none()
+
+
+def posed_at(group):
+    b = next(b for b in rig_named(group).bones if b["name"] == "Fore")
+    return [rig_named(group).to_document(p) for p in (b["head"], b["tail"])]
+
+
+for kind in ("limit", "group around", "group around, and one between", "longer"):
+    for turned in (True, False):
+        oanim.ops.wm.read_homefile(confirmed="1")
+        doc.frame_current, doc.auto_key, doc.auto_freeze_keys = 0, True, False
+        oanim.ops.layer.new_bone()
+        layers.active.name = "Rig"
+        bone_in("Rig", "Upper", (0, 0), (1, 0))
+        group = "Rig"
+        if kind in ("limit", "longer"):
+            bone_in("Rig", "Fore", (1.1, .1), (2, .3), "Upper")
+            if kind == "limit":
+                layers.active.select_bone("Upper")
+                assert oanim.ops.armature.constraint_add(type="LIMIT_ANGLE", bone="Upper") == {'FINISHED'}
+        else:
+            group, first = "In", "Fore" if kind == "group around" else "Root"
+            layers.active = rig_named("Rig")
+            oanim.ops.layer.new_bone()
+            layers.active.name = "In"
+            if layers.active.parent is None:
+                assert oanim.ops.layer.move_to_group(group=str(rig_named("Rig").id)) == {'FINISHED'}
+            bone_in("In", first, (1.1, .1), (2, .3))
+            layers.active = rig_named("In")
+            assert oanim.ops.armature.bone_parent_set(bone=first, parent="Upper",
+                                                      parent_layer=str(rig_named("Rig").id)) == {'FINISHED'}
+            if first == "Root":
+                bone_in("In", "Fore", (2, .3), (2.8, .1), "Root")
+        doc.frame_current = 10
+        if kind == "longer":
+            rig_named("Rig").bone_set("Upper", angle=.5, scale=(1, 1.5))
+        at = next(b for b in rig_named(group).bones if b["name"] == "Fore")
+        rig_named(group).bone_set("Fore", angle=at["angle"] + .8, position=(at["position"][0] + .3, at["position"][1] + .2))
+        doc.frame_current = 9
+        doc.frame_current = 10
+        was = posed_at(group)
+        doc.frame_current = 0
+        layers.active = rig_named("Rig")
+        oanim.ops.armature.select_none()
+        rig_named("Rig").select_bone("Upper")
+        if turned and kind != "longer":
+            assert oanim.ops.armature.rotate(angle="40", keep_poses="1") == {'FINISHED'}
+        else:
+            assert oanim.ops.armature.translate(move_x=".3", move_y=".2", keep_poses="1") == {'FINISHED'}
+        doc.frame_current = 10
+        off = max(math.dist(p, q) for p, q in zip(was, posed_at(group)))
+        assert off < 2e-3, (kind, turned, "the posed bone is off by", off)
+
+# --- Only the parent's length changed, the posed bone at rest where it was: posed stretched, the parent holds it by its nearer end ------
+for scale in ((1.5, 1), (.6, 1.2)):
+    oanim.ops.wm.read_homefile(confirmed="1")
+    doc.frame_current, doc.auto_key, doc.auto_freeze_keys = 0, True, False
+    oanim.ops.layer.new_bone()
+    layers.active.name = "Rig"
+    bone_in("Rig", "Upper", (0, 0), (1, 0))
+    bone_in("Rig", "Fore", (1.1, .1), (2, .3), "Upper")
+    oanim.ops.armature.bone_relations_set(bone="Fore", keep_end_distance="1")
+    doc.frame_current = 10
+    rig_named("Rig").bone_set("Upper", scale=scale)
+    at = next(b for b in rig_named("Rig").bones if b["name"] == "Fore")
+    rig_named("Rig").bone_set("Fore", angle=at["angle"] + .8, position=(at["position"][0] + .3, at["position"][1] + .2))
+    doc.frame_current = 9
+    doc.frame_current = 10
+    was = posed_at("Rig")
+    doc.frame_current = 0
+    rest = posed_at("Rig")
+    oanim.ops.armature.select_none()
+    rig_named("Rig").select_bone("Upper", part="TAIL")
+    assert oanim.ops.armature.translate(move_x=".5", move_y="0", keep_poses="1") == {'FINISHED'}
+    assert max(math.dist(p, q) for p, q in zip(rest, posed_at("Rig"))) < 1e-6
+    doc.frame_current = 10
+    off = max(math.dist(p, q) for p, q in zip(was, posed_at("Rig")))
+    assert off < 1e-4, (scale, "the posed bone is off by", off)
+
+# --- The same, with a bone between that has no keys: the posed one is further down ------------------------------------------------------
+for scale in ((1.5, 1), (.6, 1.2)):
+    oanim.ops.wm.read_homefile(confirmed="1")
+    doc.frame_current, doc.auto_key, doc.auto_freeze_keys = 0, True, False
+    oanim.ops.layer.new_bone()
+    layers.active.name = "Rig"
+    bone_in("Rig", "Upper", (0, 0), (1, 0))
+    bone_in("Rig", "Fore", (1.1, .1), (2, .3), "Upper")
+    bone_in("Rig", "Hand", (2, .3), (2.4, .3), "Fore")
+    oanim.ops.armature.bone_relations_set(bone="Fore", keep_end_distance="1")
+    doc.frame_current = 10
+    rig_named("Rig").bone_set("Upper", scale=scale)
+    at = next(b for b in rig_named("Rig").bones if b["name"] == "Hand")
+    rig_named("Rig").bone_set("Hand", angle=at["angle"] + .8, position=(at["position"][0] + .3, at["position"][1] + .2))
+    doc.frame_current = 9
+    doc.frame_current = 10
+
+    def hand():
+        found = next(b for b in rig_named("Rig").bones if b["name"] == "Hand")
+        return found["head"], found["tail"]
+
+    was = hand()
+    doc.frame_current = 0
+    oanim.ops.armature.select_none()
+    rig_named("Rig").select_bone("Upper", part="TAIL")
+    assert oanim.ops.armature.translate(move_x=".5", move_y="0", keep_poses="1") == {'FINISHED'}
+    doc.frame_current = 10
+    off = max(math.dist(p, q) for p, q in zip(was, hand()))
+    assert off < 1e-4, (scale, "further down, off by", off)
+
+# --- An action bone whose parent is turned on frame 0: with the parent posed nowhere, what it plays stays on the same frame; with it posed
+# --- on the mainline, its own action's keys take what the mainline's do ------------------------------------------------------------------
+for drive in ("turn", "slide"):
+    for parent_posed in (False, True) if drive == "turn" else (False,):
+        oanim.ops.wm.read_homefile(confirmed="1")
+        doc.frame_current, doc.auto_key, doc.auto_freeze_keys = 0, True, False
+        oanim.ops.layer.new_bone()
+        layers.active.name = "Rig"
+        bone_in("Rig", "Arm", (0, 0), (1, 0))
+        bone_in("Rig", "Dial", (1, 0), (2, 0), "Arm")
+        bone_in("Rig", "Flap", (0, 3), (1, 3))
+        layers.active = rig_named("Rig")
+        layers.active.select_bone("Dial")
+        if drive == "turn":
+            assert oanim.ops.anim.action_new(name="Dial", action_bone="1") == {'FINISHED'}
+        else:
+            assert oanim.ops.armature.bone_drive_action_new(drive="SLIDE_X", side="0") == {'FINISHED'}
+        doc.frame_current = 10
+        rig_named("Rig").bone_set("Dial", **({"angle": 1.0} if drive == "turn" else {"position": (2.0, 0.0)}))
+        rig_named("Rig").bone_set("Flap", angle=.8)
+        doc.frame_current = 0
+        assert oanim.ops.anim.action_set(name="") == {'FINISHED'}
+        doc.frame_current = 10
+        rig_named("Rig").bone_set("Dial", **({"angle": .5} if drive == "turn" else {"position": (1.5, 0.0)}))
+        if parent_posed:
+            rig_named("Rig").bone_set("Arm", angle=.2)
+        doc.frame_current = 9
+        doc.frame_current = 10
+
+        def flap():
+            return next(b for b in rig_named("Rig").bones if b["name"] == "Flap")["tail"]
+
+        was = flap()
+        assert was[1] > 3.1, (drive, "the action plays", was)
+        doc.frame_current = 0
+        layers.active = rig_named("Rig")
+        oanim.ops.armature.select_none()
+        rig_named("Rig").select_bone("Arm")
+        assert oanim.ops.armature.rotate(angle="40", keep_poses="1") == {'FINISHED'}
+        doc.frame_current = 10
+        turned = math.radians(40)
+        share = .8 * (.5 + turned) / (1 + turned) if parent_posed else .4 if drive == "turn" else .8 * .5
+        assert math.dist(flap(), (math.cos(share), 3 + math.sin(share))) < 2e-3, (drive, parent_posed, "plays another frame", was, flap())
+
+# --- A chain posed at other sizes, some of its bones with no keys between those that have: what is keyed whole stays, whatever above
+# --- it is turned, moved or made longer on frame 0 ----------------------------------------------------------------------------------
+def tip_of_chain(size, middle, spread, sheds):
+    """Upper sized (and turned) on frame 10, Mid with no keys or a turn, Low and Hand below: Hand keyed whole."""
+    oanim.ops.wm.read_homefile(confirmed="1")
+    doc.frame_current, doc.auto_key, doc.auto_freeze_keys = 0, True, False
+    oanim.ops.layer.new_bone()
+    layers.active.name = "Rig"
+    for name, head, tail, parent in (("Upper", (0, 0), (1, .2), ""), ("Mid", (1, .2), (1.9, -.1), "Upper"),
+                                     ("Low", (1.9, -.1), (2.8, .3), "Mid"), ("Hand", (2.8, .3), (3.5, .3), "Low")):
+        bone_in("Rig", name, head, tail, parent) if parent else bone_in("Rig", name, head, tail)
+    layers.active = rig_named("Rig")
+    if spread:
+        assert oanim.ops.armature.bone_relations_set(bone="Mid", keep_end_distance="0") == {'FINISHED'}
+        assert oanim.ops.armature.bone_relations_set(bone="Low", keep_end_distance="0") == {'FINISHED'}
+    if sheds:
+        assert oanim.ops.armature.bone_relations_set(bone="Low", inherit_scale="NONE") == {'FINISHED'}
+    doc.frame_current = 10
+    rig_named("Rig").bone_set("Upper", angle=.4, scale=size)
+    if middle:
+        rig_named("Rig").bone_set("Mid", angle=.2)
+    rig_named("Rig").bone_set("Hand", angle=.5, position=(1.1, .3))
+    doc.frame_current = 9
+
+
+def hand_ends():
+    doc.frame_current = 9
+    doc.frame_current = 10
+    hand = next(b for b in rig_named("Rig").bones if b["name"] == "Hand")
+    return hand["head"], hand["tail"]
+
+
+for size in ((1.3, 1.3), (1.3, 1.0), (.8, 1.4)):
+    for middle, spread, sheds in ((False, False, False), (True, True, False), (True, False, True)):
+        for what in ("turned", "moved", "longer"):
+            tip_of_chain(size, middle, spread, sheds)
+            was = hand_ends()
+            doc.frame_current = 0
+            layers.active = rig_named("Rig")
+            oanim.ops.armature.select_none()
+            rig_named("Rig").select_bone("Upper")
+            done = (oanim.ops.armature.rotate(angle="40", keep_poses="1") if what == "turned" else
+                    oanim.ops.armature.translate(move_x=".3", move_y=".2", keep_poses="1") if what == "moved" else
+                    oanim.ops.armature.resize(scale="1.4", keep_poses="1"))
+            assert done == {'FINISHED'}, what
+            off = max(math.dist(a[:2], b[:2]) for a, b in zip(was, hand_ends()))
+            assert off < 2e-3, ("a chain posed at another size", size, middle, spread, sheds, what, "off by", off)
+
+# --- A bone made longer, one hanging beside it near its end and not at it: what that one carries stays put, keyed itself or not -----------
+def beside(size, keyed):
+    oanim.ops.wm.read_homefile(confirmed="1")
+    doc.frame_current, doc.auto_key, doc.auto_freeze_keys = 0, True, False
+    oanim.ops.layer.new_bone()
+    layers.active.name = "Rig"
+    bone_in("Rig", "Upper", (0, 0), (1, .2))
+    bone_in("Rig", "Beside", (.8, .5), (1.3, .7), "Upper")
+    bone_in("Rig", "Tip", (1.3, .7), (1.6, .7), "Beside")
+    doc.frame_current = 10
+    rig_named("Rig").bone_set("Upper", angle=.4, scale=size)
+    if keyed:
+        rig_named("Rig").bone_set("Beside", angle=.5, position=(.9, .4))
+    rig_named("Rig").bone_set("Tip", angle=.5, position=(.6, .1))
+
+
+def beside_ends():
+    doc.frame_current = 9
+    doc.frame_current = 10
+    bones = {b["name"]: b for b in rig_named("Rig").bones}
+    return bones["Tip"]["head"], bones["Tip"]["tail"], bones["Beside"]["setup_position"]
+
+
+for size, keyed in (((1.5, 1.5), True), ((1.5, 1.0), True), ((1.5, 1.5), False), ((1.5, 1.0), False)):
+    beside(size, keyed)
+    was = beside_ends()
+    doc.frame_current = 0
+    layers.active = rig_named("Rig")
+    oanim.ops.armature.select_none()
+    rig_named("Rig").select_bone("Upper")
+    assert oanim.ops.armature.resize(scale="1.3", keep_poses="1") == {'FINISHED'}
+    now = beside_ends()
+    assert math.dist(was[2][:2], now[2][:2]) < 1e-6, ("it isn't moved on frame 0", was[2], now[2])
+    off = max(math.dist(a[:2], b[:2]) for a, b in zip(was, now))
+    assert off < 2e-3, ("beside a bone made longer", size, keyed, off)
+
 print("keep_poses: ok")

@@ -60,5 +60,28 @@ for whole in (False, True):
     # Cleared, all is back.
     assert ops.anim.timeline_filter(clear="1") == {"FINISHED"}
     assert 25 in dict(rows())["Layer"] and wm.timeline_hidden() == 0, rows()
+    # Keys picked before a filter or a search hid them are let go of; those it shows stay picked.
+    for hide in (dict(kinds="TRANSFORM"), dict(search="posi")):
+        layer = scene(whole)
+        assert ops.anim.timeline_filter(clear="1") == {"FINISHED"}
+        assert ops.anim.keys_select(frame_start="-10", frame_end="1000") == {"FINISHED"}
+        assert ops.anim.timeline_filter(**hide) == {"FINISHED"}
+        before, moved = opacity(layer), [k["frame"] for k in layer.keyframes("position")]
+        assert ops.anim.keys_offset(frames="3") == {"FINISHED"}
+        assert opacity(layer) == before, (whole, hide, opacity(layer), before)
+        assert [k["frame"] for k in layer.keyframes("position")] != moved, (whole, hide)
+    # A move undone or redone after that brings back the picks it was made with: those not listed are let go of again.
+    for back in ("undone", "redone"):
+        layer = scene(whole)
+        assert ops.anim.timeline_filter(clear="1") == {"FINISHED"}
+        assert ops.anim.keys_select_all() == {"FINISHED"}
+        assert ops.anim.keys_offset(frames="3") == {"FINISHED"}
+        assert back == "undone" or ops.ed.undo() == {"FINISHED"}
+        assert ops.anim.timeline_filter(search="posi") == {"FINISHED"}
+        assert (ops.ed.undo if back == "undone" else ops.ed.redo)() == {"FINISHED"}
+        before, moved = opacity(layer), [k["frame"] for k in layer.keyframes("position")]
+        assert ops.anim.keys_offset(frames="2") == {"FINISHED"}
+        assert opacity(layer) == before, (back, whole, opacity(layer), before)
+        assert [k["frame"] for k in layer.keyframes("position")] != moved, (back, whole)
 
 print("Timeline filter hides tests passed")

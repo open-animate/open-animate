@@ -166,6 +166,25 @@ for points in (line(0.55, 0.45, 0.2, 0.12), line(-0.05, 0.05, 0.08, 0.02), line(
     assert set(layer.point_ids) - set(was)
     check(layer, was, ("bent on frame 12", points[0]), 1)
 
+# --- What an eraser or the Fill Pen puts in is Align where it is smooth, and so one handle dragged turns the other. ----------
+for mode in ("FILL_ERASER", "FILL_PEN"):
+    for keyed in (False, True):
+        layer = fresh(keyed=keyed)
+        was, _ = kinds(layer)
+        stroke(mode, line(0.62, 0.1, 0.3, 0.02), 0.16)
+        kind, handles = kinds(layer)
+        added = [i for i in kind if i not in was]
+        smooth = [i for i in added if in_line(handles[i])]
+        assert smooth, (mode, keyed, "no smooth point put in", handles)
+        assert all(kind[i][0] == "ALIGNED" for i in smooth), (mode, keyed, "smooth but free", [kind[i] for i in smooth])
+        assert all(kind[i][0] == "FREE" for i in added if i not in smooth), (mode, keyed, "a corner held in line")
+        if keyed:
+            # (Turned as a whole on frame 12, they are in line there too.)
+            doc.frame_current = 12
+            handles = kinds(layer)[1]
+            assert all(in_line(handles[i]) for i in smooth), (mode, "out of line on frame 12")
+            doc.frame_current = 0
+
 # --- In Edit Frame 0 on another frame, and in a frame-by-frame drawing. ------------------------------------------------------
 layer = fresh(keyed=True)
 was, _ = kinds(layer)

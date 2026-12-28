@@ -349,7 +349,31 @@ void controller_knob_put(Bone &knob, float2 at)
     controller_box(knob, lo, hi);
     at = {std::clamp(at.x, lo.x, hi.x), std::clamp(at.y, lo.y, hi.y)};
   }
+  const Transform2D &gives = knob.controller_knob_gives;
+  const bool gives_way = gives.a != 1.0f || gives.b != 0.0f || gives.c != 0.0f || gives.d != 1.0f;
+  if (gives_way && std::fabs(gives.a * gives.d - gives.b * gives.c) > 1e-4f) {
+    /* From where it was seen, by as much more as its constraints take back of a move. (Held wholly by them it goes nowhere.) */
+    const float2 from = knob.controller_knob_gives_from, seen = from + knob.controller_knob_pull_now;
+    knob_position_set(knob, knob.controller_frames_to_keys.apply(from + gives.inverted().apply_vector(at - seen)));
+    return;
+  }
   knob_position_set(knob, knob.controller_frames_to_keys.apply(at - knob.controller_knob_pull_now));
+}
+
+void controller_knob_gives_find(Bone &knob, const std::function<float2()> &pull)
+{
+  knob.controller_knob_gives = Transform2D();
+  const float2 was = knob.position, none = pull();
+  const float2 from = knob.controller_frames_to_keys.inverted().apply(controller_knob(knob));
+  const auto by = [&](float2 step) {
+    knob_position_set(knob, knob.controller_frames_to_keys.apply(from + step));
+    const float2 at = step + pull() - none;
+    knob.position = was;
+    return at;
+  };
+  const float2 x = by({1.0f, 0.0f}), y = by({0.0f, 1.0f});
+  knob.controller_knob_gives = {x.x, x.y, y.x, y.y, 0.0f, 0.0f};
+  knob.controller_knob_gives_from = from;
 }
 
 float2 controller_knob_seen(const Bone &knob)

@@ -303,6 +303,8 @@ void viewport_drag_follow_forget();
 float viewport_bone_turn_snap(Document &doc, float degrees, bool rotate_key, std::string *r_what);
 /* Properties editor, in properties.cc. */
 void properties_draw(Area &area, Context &C);
+/* The same for the pose a 2 Axis Controller's spot under the mouse shows. */
+void controller_spots_preview_check();
 /* The Properties editor's tabs for what is active, in order (the labels shown). */
 /* A name in one of Properties' lists (actions, fixes, materials) as last drawn: where it starts, how wide all of it is and
  * where it is cut off. For tests. */
@@ -370,6 +372,10 @@ void ui_layer_kind_icon(ImDrawList *dl, ImVec2 c, float size, const Layer &layer
 void timeline_draw(Area &area, Context &C);
 /* Asset Shelf, in asset_shelf.cc. */
 void asset_shelf_draw(Area &area, Context &C);
+/* The mouse is over a shelf with tiles: the arrow keys go through those, and not from frame to frame too. */
+bool asset_shelf_takes_arrows();
+/* After the areas are drawn: the drawing a tile under the mouse shows is let go of where no shelf is shown any more. */
+void asset_shelf_preview_check(Context &C);
 /* The Asset Shelf's rows: those pinned one by one first, then those that fit (each once). */
 std::vector<uint64_t> shelf_rows_pinned_first(const std::vector<uint64_t> &pins, const std::vector<uint64_t> &fits);
 /* Its Switches rows in Context as they would show now (switch ids): `pins` first, then the switches that fit the

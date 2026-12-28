@@ -120,6 +120,28 @@ def in_a_window():
         key("Escape")
         assert body() == "Hello world" and len(steps()) == n, (body(), steps()[n:])
         go("ops.wm.tool_edit_text()")
+        # What is taken back leaves the caret where it was, and comes again with Ctrl Shift Z.
+        new()
+        click(*type_at)
+        for letter in "abc":
+            type_in(letter)
+        at = body().index("abc")
+        for _ in range(3):
+            key("Z", ctrl=True)
+        type_in("Z")
+        assert body() == "Hello world"[:at] + "Z" + "Hello world"[at:], body()
+        key("Z", ctrl=True)
+        type_in("d")
+        type_in("e")
+        key("Z", ctrl=True)
+        key("Z", ctrl=True, shift=True)
+        type_in("f")
+        assert body() == "Hello world"[:at] + "def" + "Hello world"[at:], body()
+        key("Z", ctrl=True, shift=True)
+        assert body() == "Hello world"[:at] + "def" + "Hello world"[at:], body()
+        key("Escape")
+        new()
+        n = len(steps())
         # Saved while typed: nothing is unsaved after.
         mine, other = os.path.join(work, "mine.oanim"), os.path.join(work, "other.oanim")
         go("ops.wm.save_as_mainfile(filepath=%r)" % mine, 0.3)

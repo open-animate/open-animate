@@ -53,6 +53,7 @@
 #include "assets/brush_pack.hh"
 #include "assets/brush_presets.hh"
 #include "editors/brush_editor.hh"
+#include "editors/color_picker.hh"
 #include "editors/editors.hh"
 #include "editors/operator_search.hh"
 #include "editors/preferences_window.hh"
@@ -64,6 +65,7 @@
 #include "editors/ui.hh"
 #include "gpu/gpu_device.hh"
 #include "ops/builtin_ops.hh"
+#include "anim/edit_frame_zero.hh"
 #include "editors/brush_pack_window.hh"
 #include "ops/brush_pack_ops.hh"
 #include "ops/edit_ops.hh"
@@ -158,7 +160,7 @@ int App::run(const LaunchOptions &options)
     if (std::any_of(layers.begin(), layers.end(), [](const Layer *l) { return l->mirror_x; })) {
       const Document &previous = previous_state();
       document_mirror_layer_names(doc, previous);
-      document_mirror_new_geometry(doc, previous);
+      document_mirror_new_geometry(doc, previous, edits_go_into_setup(doc));
       document_mirror_looks(doc, previous);
       document_mirror_layer_order(doc, previous);
     }
@@ -686,7 +688,9 @@ std::vector<ImGuiInputEvent> App::press_waits_for_typing()
   /* (The script editor is typed in for as long as it is open.) On the canvas too, drawn before its header: a line drawn
    * right after its Size is typed has that size. (It loses nothing: a pen's line has every sample since it touched.) */
   const bool lines = (g.InputTextState.Flags & ImGuiInputTextFlags_Multiline) != 0;
-  const bool typing = g.ActiveId != 0 && g.InputTextState.ID == g.ActiveId && (!lines || properties_words_typed());
+  /* (A number field dragged after it was typed in is not: a right click there gives the drag up.) */
+  const bool typing = g.ActiveId != 0 && g.InputTextState.ID == g.ActiveId && !ui_number_dragged() &&
+                      (!lines || properties_words_typed());
   if (typing_ended_press_ == press || !typing) {
     typing_passed_press_ = press;
     return {};
@@ -1081,14 +1085,27 @@ void App::main_loop()
     /* Tab is the keymap's (the setup frame) wherever the mouse is; only while a field is being typed
      * in do Tab and Shift Tab hop to the next or previous field. Never ImGui's jump into
      * a text field of whichever panel was clicked last. */
-    GImGui->ConfigNavEnableTabbing = ImGui::GetIO().WantTextInput && ctx_.area_type != "Viewport";
+    GImGui->ConfigNavEnableTabbing = ImGui::GetIO().WantTextInput &&
+                                     (ctx_.area_type != "Viewport" || ui_action_panel_typing());
     const std::vector<ImGuiInputEvent> pressed = press_waits_for_typing();
     ImGui::NewFrame();
+    /* While something is moved with the mouse, one ImGui no longer knows the place of (the window has lost the focus) is
+     * where it last was, not at the end of the world. */
+    {
+      static ImVec2 known;
+      if (ImGui::IsMousePosValid()) {
+        known = ImGui::GetIO().MousePos;
+      }
+      else if (wm_.modal_running) {
+        ImGui::GetIO().MousePos = known;
+      }
+    }
     for (const ImGuiInputEvent &e : pressed) {
       GImGui->InputEventsQueue.push_back(e);
     }
     trackpad_frame_begin();
     ui_right_click_frame_begin();
+    ui_drags_frame_begin(ctx_);
     /* Esc with a menu or popover up, and nothing in it being dragged or typed: closed after it is drawn, unless it took
      * the key itself (the colour picker puts its colour back). */
     const ImGuiID esc_popup = ImGui::IsKeyPressed(ImGuiKey_Escape, false) && GImGui->ActiveId == 0 &&
@@ -1362,6 +1379,10 @@ void App::handle_event(const SDL_Event &event)
       if (key.type == "ESC" && !GImGui->OpenPopupStack.empty()) {
         break;
       }
+      /* With a menu open a shortcut waits: the menu lies over what it would change (a Delete behind it went unseen). */
+      if (ui_menu_open()) {
+        break;
+      }
       /* With the button held, whatever is dragged keeps the document as it was: an undo, a delete or a change of frame
        * under it would be written over as it ends (and an undo's Redo lost). Not while the playhead is dragged (keys go
        * in as it goes), and Space still stops what plays. */
@@ -1377,8 +1398,9 @@ void App::handle_event(const SDL_Event &event)
         text_tool_record(ctx_);
       }
       /* Tab with the mouse over the viewport toggles the setup frame even while a text field
-       * elsewhere is being edited: that field lets go (its edit stays). */
-      if (key.type == "TAB" && ctx_.area_type == "Viewport") {
+       * elsewhere is being edited: that field lets go (its edit stays). In the viewport's own panel it goes to the next
+       * field. */
+      if (key.type == "TAB" && ctx_.area_type == "Viewport" && !ui_action_panel_typing()) {
         if (ImGui::GetActiveID() != 0) {
           ImGui::ClearActiveID();
         }
@@ -1389,6 +1411,10 @@ void App::handle_event(const SDL_Event &event)
           (((key.type == "C" || key.type == "V") && key.ctrl) || key.type == "-" || key.type == "KEYPAD_-" ||
            key.type == "BACK_SPACE"))
       {
+        break;
+      }
+      /* Over the Asset Shelf the arrows go through its tiles. */
+      if (!typing && asset_shelf_takes_arrows() && key.type.ends_with("_ARROW")) {
         break;
       }
       /* Over the Brush Settings' Hardness curve, X and V are the curve's. */
@@ -2477,6 +2503,38 @@ void App::draw_file_menu()
   ImGui::EndMenu();
 }
 
+/* The same window's other question: the file being saved was saved over since it was opened (by another window). */
+void App::draw_saved_over_prompt()
+{
+  const size_t slash = wm_.filepath.find_last_of("/\\");
+  const std::string name = slash == std::string::npos ? wm_.filepath : wm_.filepath.substr(slash + 1);
+  ImGui::Text("\"%s\" has been saved by another window or program since you opened it here.", name.c_str());
+  ImGui::TextUnformatted("Saving now replaces what it saved.");
+  ImGui::Spacing();
+  enum { None, Over, As, Cancel } choice = None;
+  if (ImGui::Button("Save Anyway")) {
+    choice = Over;
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Save As...")) {
+    choice = As;
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    choice = Cancel;
+  }
+  if (choice == None) {
+    return;
+  }
+  wm_.confirm_operator.clear();
+  wm_.confirm_args.clear();
+  const std::function<void()> then = std::exchange(wm_.confirm_then, {});
+  ImGui::CloseCurrentPopup();
+  if (choice != Cancel) {
+    document_save_confirmed(ctx_, choice == As, then);
+  }
+}
+
 /* Asks before New, Open, Recover or Quit throw away unsaved changes. */
 void App::draw_unsaved_changes_prompt()
 {
@@ -2491,6 +2549,11 @@ void App::draw_unsaved_changes_prompt()
   OpArgs args = wm_.confirm_args;
   args["confirmed"] = "1";
   const bool revert = idname == "wm.revert_mainfile";
+  if (idname == "wm.save_mainfile") {
+    draw_saved_over_prompt();
+    ImGui::EndPopup();
+    return;
+  }
   const char *when = idname == "wm.quit"            ? "quitting"
                      : idname == "wm.read_homefile" ? "starting a new document"
                      : idname == "wm.open_mainfile" ? "opening another file"
@@ -2946,6 +3009,15 @@ void App::draw_ui()
   ctx_.area_type = hovered_area;
   /* A G/R/S/E request no viewport picked up (the mouse wasn't over one) expires. */
   wm_.transform_request = 0;
+  /* So do the Motion Path tool's: pressed over its shelf or the toolbar, or over a timeline with no timing chart. */
+  wm_.path_keys_request = 0;
+  wm_.path_scale_request = wm_.path_chart_scale_request = wm_.path_dots_request = false;
+  if (wm_.menu_request == "motion_path_handles") {
+    wm_.menu_request.clear();
+  }
+  /* What a drawing's tile or a controller's spot under the mouse shows in the viewports goes with its panel. */
+  asset_shelf_preview_check(ctx_);
+  controller_spots_preview_check();
 
   operator_search_draw(ctx_);
   draw_unsaved_changes_prompt();
@@ -2965,11 +3037,18 @@ void App::draw_ui()
     splash_draw(ctx_, app_version(), show_preferences_);
   }
   ui_eyedropper_overlay();
+  if (color_picker_step_take() && ctx_.undo && ctx_.document) {
+    ctx_.undo->push("Color", *ctx_.document);
+  }
   ui_layer_eyedropper_overlay();
   if (!show_preferences_) {
     colour_sample_cancel();
   }
+  const bool finding = colour_sample_on();
   colour_sample_overlay();
+  if (finding && !colour_sample_on() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+    ui_right_click_spend(); /* (Its release would open the menu of what is under it.) */
+  }
   ui_flash_update(wm_);
 
   ipad_window_draw(ctx_);

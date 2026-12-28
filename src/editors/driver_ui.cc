@@ -613,7 +613,8 @@ static std::vector<std::string> source_paths(Layer &layer)
 {
   std::vector<std::string> paths;
   for (const ChannelRef &ref : layer_channels(layer, true)) {
-    if (ref.path.rfind("points[", 0) != 0 && ref.path.rfind("curves[", 0) != 0) {
+    /* (A shape's colour is read by the shape's id, not its place: Copy As New Driver on its field.) */
+    if (ref.path.rfind("points[", 0) != 0 && ref.path.rfind("curves[", 0) != 0 && !channel_path_is_color(ref.path)) {
       paths.push_back(ref.path);
     }
   }
@@ -744,7 +745,7 @@ void ui_driver_window_draw(Context &C)
       if (on) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
       }
-      if (ImGui::Button((std::string(refs.size() == 4 ? names4[i] : names2[i]) + (has ? "" : " (none)")).c_str())) {
+      if (ui_button((std::string(refs.size() == 4 ? names4[i] : names2[i]) + (has ? "" : " (none)")).c_str())) {
         e.part = i;
       }
       if (on) {
@@ -803,6 +804,7 @@ void ui_driver_window_draw(Context &C)
                                   : why.c_str());
     }
     if (ImGui::BeginPopup("##keep_keys")) {
+      ui_popup_is_menu();
       /* Both animated: whose keys stay (the others go). */
       Driver *now = driver_find(doc, target);
       if (now && now->vars.size() == 1) {

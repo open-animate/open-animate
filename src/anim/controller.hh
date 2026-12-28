@@ -13,6 +13,7 @@
  * A side plays an ordinary action. A bone's own action (an action bone action) plays as that bone turns, so a knob
  * drives one through an ordinary action keying the bone's turn. */
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -143,6 +144,9 @@ void controller_knob_set(Bone &knob, float2 frames);
 /* The knob to where it is seen at `at` in its box (kept in it when contained): its keys worked out from its Knob
  * Parent and constraints as they are now. Spots, typed frames, the knob pad and snapping put it so. */
 void controller_knob_put(Bone &knob, float2 at);
+/* Bone::controller_knob_gives, by moving the knob a frame each way (put back): `pull` is what its constraints add to it as it
+ * is (BonePose::knob_pull). */
+void controller_knob_gives_find(Bone &knob, const std::function<float2()> &pull);
 /* Where the knob is seen in its box now, from its keys (as controller_knob_put puts it). */
 float2 controller_knob_seen(const Bone &knob);
 /* Frames from the rest point to the bone layer's space, the box riding on the bone's parent, lying at its angle. */

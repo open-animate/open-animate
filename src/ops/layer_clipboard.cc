@@ -7,6 +7,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -28,6 +29,7 @@
 #include "data/material.hh"
 #include "data/media_layer.hh"
 #include "io/oanim_file.hh"
+#include "anim/edit_frame_zero.hh"
 #include "ops/edit_ops.hh"
 #include "ops/operator.hh"
 #include "wm/context.hh"
@@ -141,7 +143,21 @@ static json layers_copy_json(Document &doc, const std::vector<uint64_t> &ids,
   /* Switches linked by name go with the picks they show, and what they were linked with (`doc` is a copy). */
   json links = json::object();
   if (!pieces) {
-    for (const auto &[id, was] : switches_leave_links(doc, inside)) {
+    /* (All of a group in one of the layers, a character with its views' mouths: they go linked as they are.) */
+    std::set<uint64_t> leaving = inside;
+    for (const SwitchLink &link : doc.switch_links) {
+      const std::vector<Layer *> members = switch_link_members(doc, link.id);
+      if (members.size() > 1 && std::any_of(ids.begin(), ids.end(), [&](uint64_t root) {
+            return std::all_of(members.begin(), members.end(), [&](const Layer *m) { return layer_inside(doc, m->id, root); });
+          }))
+      {
+        mini.switch_links.push_back(link);
+        for (const Layer *m : members) {
+          leaving.erase(m->id);
+        }
+      }
+    }
+    for (const auto &[id, was] : switches_leave_links(doc, leaving)) {
       json members = json::object();
       for (const auto &[member, name] : was.members) {
         members[std::to_string(member)] = name;
@@ -150,7 +166,22 @@ static json layers_copy_json(Document &doc, const std::vector<uint64_t> &ids,
       for (const auto &[number, name] : was.names) {
         names[std::to_string(number)] = name;
       }
-      links[std::to_string(id)] = {{"link", was.link}, {"members", members}, {"names", names}};
+      links[std::to_string(id)] = {{"link", was.link}, {"members", members}, {"names", names}, {"lead", was.lead}};
+    }
+  }
+  /* A reference whose original stays behind pastes as what it shows: broken where it is, as Break Reference does. */
+  if (!pieces) {
+    std::vector<uint64_t> left;
+    for (const Layer *l : document_layers_flat(doc)) {
+      if (l->is_reference() && inside.count(l->id) && !inside.count(l->reference_source)) {
+        left.push_back(l->id);
+      }
+    }
+    if (!left.empty()) {
+      references_break(doc, left);
+      animation_strip_action_bones(doc);
+      /* (What no bones moved goes as that, as it is once broken in the document: pasted, it would be weighed as new.) */
+      document_weight_new_points(doc);
     }
   }
   json wrapped = json::array(), external = json::object();
@@ -166,10 +197,6 @@ static json layers_copy_json(Document &doc, const std::vector<uint64_t> &ids,
       copy.reference = {};
     }
     tree_walk(copy, [&](Layer &l) {
-      /* A reference whose original stays behind pastes as what it shows. */
-      if (l.is_reference() && !inside.count(l.reference_source)) {
-        reference_break(doc, l, l.id != copy.id);
-      }
       l.selected = false;
       const auto note = [&](uint64_t other) {
         if (other && !inside.count(other)) {
@@ -263,7 +290,7 @@ static bool clipboard_document(const json &root, Document &mini)
     return false;
   }
   std::string error;
-  if (!oanim_document_from_json(root["document"].dump(), mini, &error)) {
+  if (!oanim_document_from_json(root["document"].dump(-1, ' ', false, json::error_handler_t::replace), mini, &error)) {
     report(ReportType::Error, "Paste: " + error);
     return false;
   }
@@ -588,6 +615,17 @@ static std::vector<uint64_t> layers_paste_text(Document &doc, const std::string 
   Layer bundle;
   bundle.type = LayerType::Group;
   bundle.children = std::move(items);
+  /* Those linked by name all together have a group of their own here, numbered as this document's go on. */
+  std::vector<SwitchLink> groups = std::move(mini.switch_links);
+  for (SwitchLink &group : groups) {
+    const uint64_t was = group.id;
+    group.id = doc.next_switch_link++;
+    tree_walk(bundle, [&](Layer &l) {
+      if (l.is_switch() && l.switch_link == was) {
+        l.switch_link = group.id;
+      }
+    });
+  }
   Layer copies = layer_copy_with_new_ids(doc, bundle, &remap);
   tree_walk(copies, [&](Layer &l) { switch_remap(l, gone_now); });
   /* What switches among them were linked by name with, by their new ids. */
@@ -611,6 +649,9 @@ static std::vector<uint64_t> layers_paste_text(Document &doc, const std::string 
       };
       by_id(was["members"], link.members);
       by_id(was.value("names", json::object()), link.names);
+      if (const auto lead = was.find("lead"); lead != was.end() && lead->is_number_unsigned()) {
+        link.lead = lead->get<uint64_t>();
+      }
     }
   }
   for (Layer &copy : copies.children) {
@@ -618,13 +659,11 @@ static std::vector<uint64_t> layers_paste_text(Document &doc, const std::string 
      * told from the one it is a copy of.) */
     std::set<uint64_t> linked;
     tree_walk(copy, [&](Layer &l) {
-      if (links.count(l.id)) {
+      if (links.count(l.id) || (l.is_switch() && l.switch_link)) {
         if (l.id != copy.id) {
           linked.insert(l.id);
         }
-        for (const Layer &child : l.children) {
-          linked.insert(child.id);
-        }
+        switch_link_named(l, linked);
       }
     });
     tree_walk(copy, [&](Layer &l) {
@@ -636,10 +675,26 @@ static std::vector<uint64_t> layers_paste_text(Document &doc, const std::string 
     pasted.push_back(copy.id);
     container->insert(container->begin() + index++, std::move(copy));
   }
+  /* Those linked with each other where they come from, with none of their group here: linked with each other again. */
+  std::map<uint64_t, std::vector<Layer *>> alone;
   for (const auto &[id, was] : links) {
-    if (Layer *sw = layer_find(doc, id)) {
-      switch_link_rejoin(doc, *sw, was);
+    Layer *sw = layer_find(doc, id);
+    if (sw && !switch_link_rejoin(doc, *sw, was)) {
+      alone[was.link].push_back(sw);
     }
+  }
+  for (auto &[link, members] : alone) {
+    /* The one that held their keys first, to hold them again: old picks of another's own in an action rest, as they did. */
+    std::stable_partition(members.begin(), members.end(), [&](const Layer *m) {
+      const auto lead = remap.find(links[m->id].lead);
+      return lead != remap.end() && lead->second == m->id;
+    });
+    switch_link_create(doc, members, nullptr, nullptr);
+  }
+  for (SwitchLink &group : groups) {
+    const auto lead = remap.find(group.lead);
+    group.lead = lead != remap.end() ? lead->second : 0;
+    doc.switch_links.push_back(std::move(group));
   }
 
   /* Links naming layers left behind: by name, where this document has them. */
@@ -750,6 +805,9 @@ template<typename F> static void drawing_channels(VectorDrawing &drawing, F &&f)
   }
   for (Shape &shape : drawing.shapes) {
     f(shape.smoothing_keys);
+    shape_each_color(shape, [&](ColorKeys &keys, Color & /*color*/, bool /*fill*/) {
+      std::for_each(keys.begin(), keys.end(), f);
+    });
   }
 }
 
@@ -779,6 +837,39 @@ static uint64_t whole_bone(const Document &doc, const Layer &l)
   return l.parent_bone && !(l.is_reference() && l.reference.match_original) ? l.parent_bone : 0;
 }
 
+/* Whether what `t` moves is squashed flat by it: it can't be undone. */
+static bool flat(const Transform2D &t)
+{
+  return std::fabs(t.a * t.d - t.b * t.c) < 1e-9f;
+}
+
+/* How the one bone a drawing hangs from moves what is in it (`piece`, in its space), where that isn't in the drawing's place in
+ * the scene (layer_world_transform). None for one its points' weights or a bone's curve bend, or that is squashed flat. */
+static std::optional<Transform2D> moved_whole_by(const Document &doc, const Layer &layer, const VectorDrawing &piece)
+{
+  const Layer &by_bone = layer_bone_binder(doc, layer);
+  if (piece.points.empty() || by_bone.parent_bone == 0 || by_bone.parent_bone_curve) {
+    return std::nullopt;
+  }
+  Layer holds = layer;
+  holds.drawing = piece;
+  const Transform2D by = layer_point_skins_bones_some(doc, holds, {0}).front();
+  return flat(by) ? std::nullopt : std::optional<Transform2D>(by);
+}
+
+/* Artwork can't go into or out of a layer squashed flat as it shows (a card seen edge-on): it would all end in one line. */
+static bool flat_refused(const Document &doc, const Layer &layer)
+{
+  const Transform2D world = layer_world_transform(doc, layer.id);
+  /* (Set against its longer side: a small layer isn't a flat one.) */
+  const float size = world.a * world.a + world.b * world.b + world.c * world.c + world.d * world.d;
+  if (std::fabs(world.a * world.d - world.b * world.c) > 1e-6f * size) {
+    return false;
+  }
+  report_banner(ReportType::Warning, layer.name + " is squashed flat on this frame: go to one where it shows its face, or to frame 0");
+  return true;
+}
+
 /* `r_points`: how many points went, for a report that names points where no shape went (points copied on their own). */
 static int shapes_copy(Context &C, int *r_points = nullptr)
 {
@@ -799,25 +890,28 @@ static int shapes_copy(Context &C, int *r_points = nullptr)
       continue;
     }
     VectorDrawing piece = layer_drawing(plain, *layer_find(plain, layer->id));
-    VectorDrawing flat = layer_drawing(doc, *layer);
-    const std::vector<Transform2D> skins = layer_point_skins(doc, *layer);
-    for (size_t i = 0; i < flat.points.size() && i < skins.size(); i++) {
-      flat.points[i].pos = skins[i].apply(flat.points[i].pos);
-    }
-    for (Curve &curve : flat.curves) {
-      for (CurvePoint &cp : curve.points) {
-        if (size_t(cp.point) < skins.size()) {
-          cp.handle_in = skins[size_t(cp.point)].apply_vector(cp.handle_in);
-          cp.handle_out = skins[size_t(cp.point)].apply_vector(cp.handle_out);
-        }
-      }
-    }
     if (!drawing_duplicate_selected(piece)) {
       continue;
     }
-    drawing_duplicate_selected(flat);
     only_the_copy(piece);
+    VectorDrawing flat = drawing_drawn(doc, *layer);
+    drawing_duplicate_selected(flat);
     only_the_copy(flat);
+    for (Curve &curve : flat.curves) {
+      if (!curve.closed) {
+        /* (Past a line's open end there is nothing to fit.) */
+        curve.points.front().wire_fit_in = curve.points.back().wire_fit_out = {};
+      }
+      for (CurvePoint &cp : curve.points) {
+        cp.handle_in = cp.handle_in + cp.wire_fit_in;
+        cp.handle_out = cp.handle_out + cp.wire_fit_out;
+      }
+    }
+    /* Whether nothing moved its points from where they are stored. */
+    bool as_stored = true;
+    for (size_t i = 0; i < piece.points.size() && i < flat.points.size(); i++) {
+      as_stored = as_stored && distance(piece.points[i].pos, flat.points[i].pos) < 1e-5f;
+    }
     const bool in_action = !doc.action.empty() &&
                            (layer->id == doc.action_layer || layer_inside(doc, layer->id, doc.action_layer));
     if (in_action) {
@@ -838,13 +932,39 @@ static int shapes_copy(Context &C, int *r_points = nullptr)
     /* How its bones move it, for a paste with keys into a drawing they move another way (move_to_layer's `rests`). */
     const Layer *armature = layer_armature(doc, layer->id);
     const Bone *by = armature ? bone_find(*armature, whole_bone(doc, *layer)) : nullptr;
+    const std::optional<Transform2D> whole = moved_whole_by(doc, *layer, piece);
     shown.push_back({{"world", {world.a, world.b, world.c, world.d, world.tx, world.ty}},
                      {"rest_world", {rest.a, rest.b, rest.c, rest.d, rest.tx, rest.ty}},
                      {"armature", armature ? armature->name : std::string()},
                      {"moved_whole", layer_moved_whole(doc, *layer)},
+                     {"as_stored", as_stored},
                      {"whole_bone", by ? by->name : std::string()},
                      {"points", std::move(points)},
                      {"curves", std::move(curves)}});
+    if (layer_is_deformed(doc, *layer)) {
+      /* How it is stored there on this frame: bent the same where it is pasted, it is stored so again. */
+      VectorDrawing stored = layer_drawing(doc, *layer);
+      drawing_duplicate_selected(stored);
+      only_the_copy(stored);
+      json places = json::array(), handles = json::array();
+      for (const MeshPoint &p : stored.points) {
+        places.push_back({p.pos.x, p.pos.y});
+      }
+      for (size_t c = 0; c < stored.curves.size(); c++) {
+        json row = json::array();
+        for (size_t k = 0; k < stored.curves[c].points.size(); k++) {
+          const CurvePoint &cp = stored.curves[c].points[k], &fit = flat.curves[c].points[k];
+          row.push_back({cp.handle_in.x, cp.handle_in.y, cp.handle_out.x, cp.handle_out.y, fit.wire_fit_in.x, fit.wire_fit_in.y,
+                         fit.wire_fit_out.x, fit.wire_fit_out.y});
+        }
+        handles.push_back(std::move(row));
+      }
+      shown.back()["stored_points"] = std::move(places);
+      shown.back()["stored_curves"] = std::move(handles);
+    }
+    if (whole) {
+      shown.back()["whole"] = {whole->a, whole->b, whole->c, whole->d, whole->tx, whole->ty};
+    }
     shapes += int(piece.shapes.size());
     points_copied += int(piece.points.size());
     ids.push_back(layer->id);
@@ -855,7 +975,7 @@ static int shapes_copy(Context &C, int *r_points = nullptr)
   }
   json root = layers_copy_json(plain, ids, &pieces);
   root["shapes"] = std::move(shown);
-  clipboard_set(root.dump());
+  clipboard_set(root.dump(-1, ' ', false, json::error_handler_t::replace));
   if (r_points) {
     *r_points = shapes == 0 ? points_copied : 0;
   }
@@ -889,6 +1009,28 @@ static void piece_as_shown(VectorDrawing &piece, const json &shown)
       cp.curvature = row[4].get<float>();
     }
   }
+}
+
+/* `piece`, as piece_as_shown has it, stored as it was where it was copied, with what fitted its lines to their bend there; as
+ * it is where the clipboard doesn't say. */
+static VectorDrawing piece_as_stored(const VectorDrawing &piece, const json &shown)
+{
+  VectorDrawing stored = piece;
+  const json points = shown.value("stored_points", json::array()), curves = shown.value("stored_curves", json::array());
+  for (size_t i = 0; i < stored.points.size() && i < points.size(); i++) {
+    stored.points[i].pos = {points[i][0].get<float>(), points[i][1].get<float>()};
+  }
+  for (size_t c = 0; c < stored.curves.size() && c < curves.size(); c++) {
+    for (size_t k = 0; k < stored.curves[c].points.size() && k < curves[c].size(); k++) {
+      const json &row = curves[c][k];
+      CurvePoint &cp = stored.curves[c].points[k];
+      cp.handle_in = {row[0].get<float>(), row[1].get<float>()};
+      cp.handle_out = {row[2].get<float>(), row[3].get<float>()};
+      cp.wire_fit_in = {row[4].get<float>(), row[5].get<float>()};
+      cp.wire_fit_out = {row[6].get<float>(), row[7].get<float>()};
+    }
+  }
+  return stored;
 }
 
 /* `piece` carried by `to`, keys and all: a key holds a change from setup, so it takes the turn and scale only. A
@@ -926,6 +1068,22 @@ void piece_transform(VectorDrawing &piece, const Transform2D &to)
       h.out = to.apply_vector(h.out);
     }
   };
+  /* (Smoothing is a length in the drawing's space, as the points are.) */
+  for (Shape &shape : piece.shapes) {
+    const auto carried = [&](float value) { return std::min(value * scale, SHAPE_SMOOTHING_MAX); };
+    shape.smoothing = carried(shape.smoothing);
+    Channel<float> &ch = shape.smoothing_keys;
+    for (Key<float> &k : ch.keys) {
+      k.value = carried(k.value);
+      k.rest = carried(k.rest);
+    }
+    for (auto &[name, keys] : ch.actions.writable()) {
+      for (Key<float> &k : keys) {
+        k.value = carried(k.value);
+        k.rest = carried(k.rest);
+      }
+    }
+  }
   for (MeshPoint &p : piece.points) {
     p.pos = to.apply(p.pos);
     p.setup_pos = to.apply(p.setup_pos);
@@ -955,6 +1113,49 @@ void piece_transform(VectorDrawing &piece, const Transform2D &to)
       }
     }
   }
+}
+
+/* What was done to the lines of pieces put into a layer of another Scale, for the status bar. */
+struct LinesCarried {
+  float by = 1.0f;
+  std::set<std::string> materials;
+};
+
+/* A piece's lines as wide as they showed, in a layer whose place is `to` from its own: each line's width and what else of its
+ * brush is a length of its own go by how much bigger or smaller the drawing is there. A material's width is every line's
+ * that has it, so it stays. */
+static void piece_lines_carry(const Document &doc, VectorDrawing &piece, const Transform2D &to, LinesCarried &r_said)
+{
+  const float by = std::sqrt(std::fabs(to.a * to.d - to.b * to.c));
+  if (!(by > 1e-6f) || !std::isfinite(by) || std::fabs(by - 1.0f) < 1e-4f) {
+    return;
+  }
+  for (Shape &shape : piece.shapes) {
+    if (const Material *m = shape.material ? material_find(doc, shape.material) : nullptr) {
+      if (shape.has_outline) {
+        r_said.materials.insert(m->name);
+      }
+      continue;
+    }
+    /* (Its Outline off too, unsaid: turned on there, it is as wide as it would have been.) */
+    style_lengths_scale(shape.style, by);
+    r_said.by = shape.has_outline ? by : r_said.by;
+  }
+}
+
+static std::string lines_carried_text(const LinesCarried &said)
+{
+  std::string text;
+  if (said.by != 1.0f) {
+    char number[48];
+    std::snprintf(number, sizeof(number), "%.3g", double(said.by));
+    text = std::string(". Line widths x") + number + ", so the lines look as they did in this layer's scale";
+  }
+  if (!said.materials.empty()) {
+    text += ". Lines with the material \"" + *said.materials.begin() + "\"" + (said.materials.size() > 1 ? " and others" : "") +
+            " keep its width, so they look thicker or thinner here";
+  }
+  return text;
 }
 
 /* `piece` added to `drawing` on top, selected (its shapes named as they were, numbered only where `drawing` has the name
@@ -1166,6 +1367,11 @@ static OpStatus move_to_layer(Context &C)
                                 "move into " + target->name);
     return OpStatus::Cancelled;
   }
+  if (flat_refused(doc, *target) ||
+      std::any_of(pieces.begin(), pieces.end(), [&](const auto &piece) { return flat_refused(doc, *layer_find(doc, piece.first)); }))
+  {
+    return OpStatus::Cancelled;
+  }
   animation_record(doc);
   std::string target_action;
   const std::set<std::string> target_actions = layer_action_lines(doc, target->id, &target_action);
@@ -1174,6 +1380,7 @@ static OpStatus move_to_layer(Context &C)
   VectorDrawing &drawing = target->drawing;
   const size_t had_points = drawing.points.size();
   std::set<std::string> skipped;
+  LinesCarried lines;
   int shapes = 0;
   /* Whether how a piece shows is its own keys' on both sides (not another timeline's, nor what action bones add). */
   bool same_timeline = !doc.action_bones_applied;
@@ -1219,11 +1426,14 @@ static OpStatus move_to_layer(Context &C)
     }
     /* A drawing following a bone as a whole has the bone's move in its place, one bent by its points has it in its points:
      * from one to the other they are carried as the places are with the bones at rest, or the move would be there twice, or
-     * not at all. */
-    const bool rests = target_bones && layer_armature(doc, id) == target_bones &&
+     * not at all. (In Edit Frame 0 both are as they show.) */
+    const bool rests = !doc.placed_from && target_bones && layer_armature(doc, id) == target_bones &&
                        layer_moved_whole(doc, *source) != layer_moved_whole(doc, *target);
-    piece_transform(piece, rests ? layer_setup_world_transform(doc, target->id).inverted() * layer_setup_world_transform(doc, id)
-                                 : here * layer_world_transform(doc, id));
+    const Transform2D to = rests ? place_to_place(layer_setup_world_transform(doc, target->id).inverted(),
+                                                  layer_setup_world_transform(doc, id))
+                                 : place_to_place(here, layer_world_transform(doc, id));
+    piece_transform(piece, to);
+    piece_lines_carry(doc, piece, to, lines);
     piece_append(drawing, piece);
     shapes += int(piece.shapes.size());
   }
@@ -1247,7 +1457,7 @@ static OpStatus move_to_layer(Context &C)
   const size_t moved_points = drawing.points.size() - had_points;
   const std::string what = shapes > 0 ? std::to_string(shapes) + (shapes == 1 ? " shape" : " shapes")
                                       : std::to_string(moved_points) + (moved_points == 1 ? " point" : " points");
-  report(ReportType::Info, "Moved " + what + " into " + target->name + skipped_keys_text(skipped));
+  report(ReportType::Info, "Moved " + what + " into " + target->name + skipped_keys_text(skipped) + lines_carried_text(lines));
   if (C.wm) {
     std::vector<uint64_t> &recent = C.wm->move_to_layer_recent;
     std::erase(recent, target->id);
@@ -1257,8 +1467,94 @@ static OpStatus move_to_layer(Context &C)
   return OpStatus::Finished;
 }
 
-/* Pastes copied shapes into the active drawing, on top, and selects them. */
-static OpStatus shapes_paste(Context &C, const json &root)
+/* Stores the points of `target` from `first` on so that they show, on this frame, where they are stored now, as near as what
+ * moves them lets them; returns every point's skin there. */
+static std::vector<Transform2D> points_put_where_shown(const Document &doc, Layer &target, size_t first)
+{
+  VectorDrawing &drawing = target.drawing;
+  std::vector<Transform2D> skins = layer_point_skins(doc, target);
+  std::vector<float2> want;
+  for (size_t i = first; i < drawing.points.size(); i++) {
+    want.push_back(drawing.points[i].pos);
+  }
+  /* (Bent along bones' curves, how a point is moved goes by where it is stored: a few steps, the nearest kept.) */
+  std::vector<float2> best = want;
+  std::vector<float> off(want.size(), FLT_MAX);
+  for (int pass = 0; pass < 12; pass++) {
+    bool done = true;
+    for (size_t k = 0; k < want.size() && first + k < skins.size(); k++) {
+      const Transform2D &skin = skins[first + k];
+      if (flat(skin)) {
+        /* (No place would show there.) */
+        continue;
+      }
+      float2 &pos = drawing.points[first + k].pos;
+      const float now = distance(skin.apply(pos), want[k]);
+      if (pass > 0 && now < off[k]) {
+        off[k] = now;
+        best[k] = pos;
+      }
+      if (pass == 0) {
+        pos = skin.inverted().apply(want[k]);
+        done = false;
+      }
+      else if (now > 1e-6f) {
+        pos = pos + skin.inverted().apply_vector(want[k] - skin.apply(pos));
+        done = false;
+      }
+    }
+    if (done) {
+      break;
+    }
+    layer_touch(target);
+    skins = layer_point_skins(doc, target);
+  }
+  for (size_t k = 0; k < want.size(); k++) {
+    drawing.points[first + k].pos = best[k];
+  }
+  layer_touch(target);
+  return layer_point_skins(doc, target);
+}
+
+/* Points just put into `target` (from `first` on) with their keys, as they are to show on this frame: each carried back through
+ * the bend of the bones' curve there, its handles and its keys' changes with it. */
+static void points_keyed_unbend(const Document &doc, Layer &target, size_t first)
+{
+  Layer placed = target;
+  const std::vector<Transform2D> skins = points_put_where_shown(doc, placed, first);
+  VectorDrawing &drawing = target.drawing;
+  for (size_t i = first; i < drawing.points.size() && i < skins.size(); i++) {
+    if (flat(skins[i])) {
+      continue;
+    }
+    Transform2D back = skins[i].inverted();
+    const float2 moved = placed.drawing.points[i].pos - back.apply(drawing.points[i].pos);
+    back.tx += moved.x;
+    back.ty += moved.y;
+    VectorDrawing one;
+    one.points = {drawing.points[i]};
+    one.curves.resize(1);
+    std::vector<CurvePoint *> here;
+    for (Curve &curve : drawing.curves) {
+      for (CurvePoint &cp : curve.points) {
+        if (size_t(cp.point) == i) {
+          here.push_back(&cp);
+          one.curves[0].points.push_back(cp);
+          one.curves[0].points.back().point = 0;
+        }
+      }
+    }
+    piece_transform(one, back);
+    drawing.points[i] = std::move(one.points[0]);
+    for (size_t k = 0; k < here.size(); k++) {
+      *here[k] = std::move(one.curves[0].points[k]);
+      here[k]->point = int(i);
+    }
+  }
+}
+
+/* Pastes copied shapes into the active drawing, on top, and selects them. `zero`: what it is done in, if it is on. */
+static OpStatus shapes_paste(Context &C, const json &root, FrameZeroEdit &zero)
 {
   Document &doc = *C.document;
   Layer *target = document_active_layer(doc);
@@ -1281,6 +1577,9 @@ static OpStatus shapes_paste(Context &C, const json &root)
   }
   const bool keyframes = op_arg_bool(C, "keyframes") && !target->frame_by_frame;
   const bool keep_place = !op_has_arg(C, "keep_look") || op_arg_bool(C, "keep_look");
+  if (keep_place && flat_refused(doc, *target)) {
+    return OpStatus::Cancelled;
+  }
   op_arg_used(C, "keyframes", keyframes ? "1" : "0");
   op_arg_used(C, "keep_look", keep_place ? "1" : "0");
   animation_record(doc);
@@ -1299,8 +1598,11 @@ static OpStatus shapes_paste(Context &C, const json &root)
   const json &shown = root["shapes"];
   const Transform2D here = layer_world_transform(doc, target->id).inverted();
   std::set<std::string> skipped;
+  LinesCarried lines;
   const size_t had_points = target->drawing.points.size();
   int shapes = 0;
+  /* What went in without keys, and how it was stored where it was copied. */
+  std::vector<ArtworkMade> made;
 
   for (size_t i = 0; i < mini.layers.size() && i < shown.size(); i++) {
     Layer &top = mini.layers[i];
@@ -1321,8 +1623,30 @@ static OpStatus shapes_paste(Context &C, const json &root)
     };
     const bool same_bones = target_bones && !text("armature").empty() && text("armature") == target_bones->name;
     const auto moved = shown[i].find("moved_whole");
-    const bool rests = keyframes && same_bones && shown[i].contains("rest_world") && moved != shown[i].end() &&
-                       moved->is_boolean() && moved->get<bool>() != layer_moved_whole(doc, *target);
+    const auto stored = shown[i].find("as_stored");
+    const bool still = stored != shown[i].end() && stored->is_boolean() && stored->get<bool>();
+    const bool whole_there = moved != shown[i].end() && moved->is_boolean() && moved->get<bool>();
+    const bool rests = keyframes && (whole_there || !still) && same_bones && shown[i].contains("rest_world") && moved != shown[i].end() &&
+                       moved->is_boolean() && whole_there != layer_moved_whole(doc, *target);
+    /* (In a drawing that hangs from no bone it goes on with the one it hung from: all its weight on that.) */
+    const auto one = dest_bones.find(text("whole_bone"));
+    const uint64_t all_on = keyframes && same_bones && one != dest_bones.end() && !whole_bone(doc, *target) ? one->second : 0;
+    /* With its keys, how it was moved there is known where nothing did, or one bone it hung from. (Bent there, it goes on as it is
+     * stored: the same bend, most often.) */
+    Transform2D whole;
+    const auto by = shown[i].find("whole");
+    if (by != shown[i].end() && by->is_array() && by->size() == 6) {
+      const json &b = *by;
+      whole = {b[0].get<float>(), b[1].get<float>(), b[2].get<float>(), b[3].get<float>(), b[4].get<float>(), b[5].get<float>()};
+    }
+    const bool known = keyframes && keep_place && !rests && doc.frame_current != 0 && all_on == 0 &&
+                       (by != shown[i].end() || still);
+    VectorDrawing rested;
+    if (!keyframes) {
+      rested = piece_as_stored(piece, shown[i]);
+    }
+    Transform2D lines_to;
+    const bool unbend = known && layer_bone_binder(doc, *target).parent_bone_curve;
     if (keep_place) {
       const json &w = shown[i][rests ? "rest_world" : "world"];
       Transform2D world;
@@ -1332,7 +1656,24 @@ static OpStatus shapes_paste(Context &C, const json &root)
       world.d = w[3].get<float>();
       world.tx = w[4].get<float>();
       world.ty = w[5].get<float>();
-      piece_transform(piece, (rests ? layer_setup_world_transform(doc, target->id).inverted() : here) * world);
+      Transform2D to = place_to_place(rests ? layer_setup_world_transform(doc, target->id).inverted() : here, world);
+      /* (Once its materials are this document's, below.) */
+      lines_to = to;
+      if (known) {
+        /* With its keys it is moved by what moves this drawing, not by what moved it there. */
+        to = to * whole;
+        if (const std::optional<Transform2D> on = unbend ? std::nullopt : moved_whole_by(doc, *target, piece)) {
+          to = on->inverted() * to;
+        }
+      }
+      piece_transform(piece, to);
+      piece_transform(rested, to);
+      for (Curve &curve : rested.curves) {
+        for (CurvePoint &cp : curve.points) {
+          cp.wire_fit_in = to.apply_vector(cp.wire_fit_in);
+          cp.wire_fit_out = to.apply_vector(cp.wire_fit_out);
+        }
+      }
     }
     /* Weights find this layer's bones by name, as a pasted layer's do; a point left with none is a new point. */
     std::map<uint64_t, uint64_t> bone_map;
@@ -1342,8 +1683,6 @@ static OpStatus shapes_paste(Context &C, const json &root)
         bone_map[b.id] = it != dest_bones.end() ? it->second : 0;
       }
     }
-    const auto whole = dest_bones.find(text("whole_bone"));
-    const uint64_t all_on = keyframes && same_bones && whole != dest_bones.end() && !whole_bone(doc, *target) ? whole->second : 0;
     for (MeshPoint &p : piece.points) {
       std::vector<BoneWeight> kept;
       for (BoneWeight w : p.weights) {
@@ -1361,8 +1700,17 @@ static OpStatus shapes_paste(Context &C, const json &root)
       const auto it = material_map.find(s.material);
       s.material = s.material && it != material_map.end() ? it->second : 0;
     }
+    piece_lines_carry(doc, piece, lines_to, lines);
+    const size_t first = target->drawing.points.size();
+    if (!keyframes) {
+      made.push_back({first, target->drawing.curves.size(), std::move(rested)});
+    }
     piece_append(target->drawing, piece);
     shapes += int(piece.shapes.size());
+    if (unbend) {
+      points_keyed_unbend(doc, *target, first);
+      layer_touch(*target);
+    }
   }
   VectorDrawing &drawing = target->drawing;
   if (drawing.points.size() == had_points) {
@@ -1370,17 +1718,39 @@ static OpStatus shapes_paste(Context &C, const json &root)
     return OpStatus::Cancelled;
   }
   layer_touch(*target);
+  /* (Weights it brings make its bones move it from here on.) */
+  document_sync_armature_modifiers(doc);
   /* Off the setup frame, under what moves the layer there: stored so that it shows where it was copied from. */
-  if (keep_place && !keyframes && doc.frame_current != 0) {
-    const std::vector<Transform2D> skins = layer_point_skins(doc, *target);
-    for (size_t i = had_points; i < drawing.points.size() && i < skins.size(); i++) {
-      MeshPoint &p = drawing.points[i];
-      p.pos = p.setup_pos = skins[i].inverted().apply(p.pos);
+  if (!keyframes && zero.on()) {
+    zero.made_from(target->id, std::move(made));
+  }
+  else if (keep_place && !keyframes && doc.frame_current != 0 && layer_is_deformed(doc, *target)) {
+    artwork_put_where_shown(doc, *target, made);
+    for (size_t i = had_points; i < drawing.points.size(); i++) {
+      drawing.points[i].setup_pos = drawing.points[i].pos;
+    }
+    for (Curve &curve : drawing.curves) {
+      for (CurvePoint &cp : curve.points) {
+        if (size_t(cp.point) >= had_points) {
+          cp.setup_in = cp.handle_in;
+          cp.setup_out = cp.handle_out;
+        }
+      }
+    }
+  }
+  else if (keep_place && !keyframes && doc.frame_current != 0) {
+    const std::vector<Transform2D> skins = points_put_where_shown(doc, *target, had_points);
+    for (size_t i = had_points; i < drawing.points.size(); i++) {
+      drawing.points[i].setup_pos = drawing.points[i].pos;
     }
     for (Curve &curve : drawing.curves) {
       for (CurvePoint &cp : curve.points) {
         if (size_t(cp.point) >= had_points && size_t(cp.point) < skins.size()) {
-          const Transform2D back = skins[size_t(cp.point)].inverted();
+          const Transform2D &skin = skins[size_t(cp.point)];
+          if (flat(skin)) {
+            continue;
+          }
+          const Transform2D back = skin.inverted();
           cp.handle_in = cp.setup_in = back.apply_vector(cp.handle_in);
           cp.handle_out = cp.setup_out = back.apply_vector(cp.handle_out);
         }
@@ -1397,7 +1767,7 @@ static OpStatus shapes_paste(Context &C, const json &root)
     came_in_hold(doc, *target, had_points, Layer(*target));
   }
   report(ReportType::Info, "Pasted " + std::to_string(std::max(shapes, 1)) + (shapes == 1 ? " shape" : " shapes") +
-                               " into " + target->name + skipped_keys_text(skipped));
+                               " into " + target->name + skipped_keys_text(skipped) + lines_carried_text(lines));
   C.undo_name = "Paste Shapes";
   return OpStatus::Finished;
 }
@@ -1408,7 +1778,7 @@ void layer_clipboard_operators_register()
     OperatorType ot;
     ot.idname = "mesh.move_to_layer";
     ot.name = "Move to Layer";
-    ot.description = "Move the selected points and shapes into another drawing (P)";
+    ot.description = "Move the selected points and shapes into another drawing, looking as they did (P)";
     ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO;
     ot.poll = [](Context &C) {
       if (!C.document) {
@@ -1469,7 +1839,7 @@ void layer_clipboard_operators_register()
     };
     OpProperty keep_place = op_bool_property(
         "keep_look", "Keep Look",
-        "Keep where they looked when copied; off: same numbers in this layer",
+        "Keep where they looked and how wide their lines did when copied; off: same numbers in this layer",
         "1");
     OpProperty keyframes = op_bool_property(
         "keyframes", "Keyframes",
@@ -1482,7 +1852,18 @@ void layer_clipboard_operators_register()
       const json root = json::parse(clipboard_get(), nullptr, false);
       if (!root.is_discarded() && root.is_object() && root.contains("shapes")) {
         op_arg_used(C, "shapes", "1");
-        return shapes_paste(C, root);
+        /* In Edit Frame 0 they go in as they look there. With their keys they say themselves where they are on every frame. */
+        FrameZeroEdit zero;
+        const Layer *target = document_active_layer(*C.document);
+        if (!op_arg_bool(C, "keyframes") || (target && target->frame_by_frame)) {
+          zero.begin(*C.document);
+        }
+        const OpStatus status = shapes_paste(C, root, zero);
+        if (status != OpStatus::Finished) {
+          zero.cancel();
+          return status;
+        }
+        return zero.finish() ? status : OpStatus::Cancelled;
       }
       /* A pose copied off the setup frame with no shapes pastes as one (Paste Pose says why it can't on frame 0). */
       if (!root.is_discarded() && root.is_object() && root.contains(POSE_CLIPBOARD_KEY)) {
@@ -1513,9 +1894,10 @@ void layer_clipboard_operators_register()
       }
       references_capture(mainline);
       animation_strip_action_bones(mainline);
-      clipboard_set(layers_copy_json(mainline, ids).dump());
+      /* (Said first: what a live copy copied without its original can't keep is said as it is copied, and stays.) */
       report(ReportType::Info, ids.size() == 1 ? "Copied " + layer_find(doc, ids.front())->name
                                                : "Copied " + std::to_string(ids.size()) + " layers");
+      clipboard_set(layers_copy_json(mainline, ids).dump(-1, ' ', false, json::error_handler_t::replace));
       return OpStatus::Finished;
     };
     operators().add(std::move(ot));

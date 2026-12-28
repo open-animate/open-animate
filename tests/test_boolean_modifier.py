@@ -342,4 +342,232 @@ assert oanim.ops.object.modifier_move_to(index="1", to="0") == {'FINISHED'}
 points, _, shapes = own.evaluated()
 assert len(points) != 2 * joined and abs(shapes[0][4] - below) > 1e-3, (len(points), shapes[0][4], below)
 
+# --- A Boolean that leaves nothing isn't applied, and changes nothing -------------------------------
+for operation, place in (("SUBTRACT", (-1, -1, 1, 1)), ("INTERSECT", (3, 3, 4, 4))):
+    oanim.ops.wm.read_homefile(confirmed="1")
+    layers = oanim.data.layers
+    own = layers.active
+    add_square(own, -.5, -.5, .5, .5)
+    oanim.ops.layer.new()
+    layers.active.name = "cutter"
+    add_square(layers.active, *place)
+    layers.active = own
+    assert oanim.ops.object.modifier_add(type="BOOLEAN", targets="cutter") == {'FINISHED'}
+    assert oanim.ops.object.modifier_boolean_set(index="0", target="cutter", operation=operation) == {'FINISHED'}
+    was = (own.shape_count, own.curve_count, own.point_count, len(own.modifiers))
+    assert oanim.ops.object.modifier_apply(index="0") == {'CANCELLED'}
+    now = (own.shape_count, own.curve_count, own.point_count, len(own.modifiers))
+    assert now == was, ("a Boolean not applied changed the drawing", operation, was, now)
+    assert "leaves nothing" in oanim.wm.banner_report()[3], oanim.wm.banner_report()
+
+# --- Shapes with sub shapes of their own: the target's go in with it as the Boolean is applied, and leave with it; the layer's own
+# second shape keeps its, before and after
+for sub in ("UNION", "SUBTRACT", "EXCLUDE"):
+    for operation in ("UNION", "SUBTRACT", "INTERSECT", "EXCLUDE"):
+        for whose in ("target", "own"):
+            lives = []
+            for applied_first in (True, False):
+                oanim.ops.wm.read_homefile(confirmed="1")
+                layers = oanim.data.layers
+                own = layers.active
+                add_square(own, -.6, -.5, .1, .5)
+                if whose == "own":
+                    add_square(own, .0, -.9, .6, -.2)
+                    add_square(own, .5, -.6, .9, -.4)
+                oanim.ops.layer.new()
+                other = layers.active
+                other.name = "Ear"
+                add_square(other, -.2, -.3, .43, .27)
+                if whose == "target":
+                    add_square(other, .03, .11, .61, .41)
+                tree = own if whose == "own" else other
+                layers.active = tree
+                ids = [str(s[0]) for s in tree.shapes][-2:]
+                assert oanim.ops.mesh.shape_parent_set(shape=ids[1], parent=ids[0]) == {'FINISHED'}
+                if sub != "UNION":
+                    assert oanim.ops.mesh.shape_op_set(shape=ids[1], op=sub) == {'FINISHED'}
+                if applied_first:
+                    assert oanim.ops.mesh.shape_apply(shape=ids[1]) == {'FINISHED'}
+                layers.active = own
+                assert oanim.ops.object.modifier_add(type="BOOLEAN", targets="Ear") == {'FINISHED'}
+                if operation != "UNION":
+                    assert oanim.ops.object.modifier_boolean_set(index="0", target="Ear", operation=operation) == {'FINISHED'}
+                lives.append(sum(s[4] for s in own.evaluated()[2] if not s[3]))
+            what = (sub, operation, whose, lives)
+            assert abs(lives[0] - lives[1]) < 1e-3, (what, "as with the sub shape applied first")
+            assert oanim.ops.object.modifier_apply(index="0") == {'FINISHED'}, what
+            now = sum(s[4] for s in own.evaluated()[2] if not s[3])
+            assert abs(now - lives[1]) < 1e-3, (what, "applied", now)
+            assert len(other.shapes) == 0, (what, "left in Ear", other.shapes)
+
+
+
+def drawing(name, *boxes, scale=1.0):
+    """A layer of boxes, the second a sub shape of the first."""
+    if name != "Head":
+        oanim.ops.layer.select_none()
+        assert oanim.ops.layer.new() == {'FINISHED'}
+    layer = oanim.data.layers.active
+    layer.name = name
+    for x0, y0, x1, y1 in boxes:
+        add_square(layer, x0 / scale, y0 / scale, x1 / scale, y1 / scale)
+    if len(boxes) > 1:
+        a, b = [str(s[0]) for s in layer.shapes]
+        assert oanim.ops.mesh.shape_parent_set(shape=b, parent=a) == {'FINISHED'}
+    layer.scale_x = layer.scale_y = scale
+    return layer
+
+
+def area(layer):
+    return sum(s[4] for s in layer.evaluated()[2] if not s[3]) * layer.scale_x * layer.scale_y
+
+
+def boolean(own, targets, operation):
+    oanim.ops.layer.select_none()
+    oanim.data.layers.active = own
+    assert oanim.ops.object.modifier_add(type="BOOLEAN", targets=targets) == {'FINISHED'}
+    index = [i for i, m in enumerate(own.modifiers) if m["type"] == "BOOLEAN"][-1]
+    if operation != "UNION":
+        assert oanim.ops.object.modifier_boolean_set(index=str(index), operation=operation) == {'FINISHED'}
+    return str(index)
+
+
+# --- A target whose own sub shape leaves nothing of it on some frame: kept where both are, nothing is left then, not all of it
+for sub in ("INTERSECT", "SUBTRACT"):
+    oanim.ops.wm.read_homefile(confirmed="1")
+    doc = oanim.data.document
+    doc.auto_key = True
+    head = drawing("Head", (-.8, -.5, .8, .5))
+    ear = drawing("Ear", (-.3, -.3, .3, .3), (.0, -.35, .7, .35) if sub == "INTERSECT" else (.1, -.35, 1.0, .35))
+    assert oanim.ops.mesh.shape_op_set(shape=str(ear.shapes[1][0]), op=sub) == {'FINISHED'}
+    doc.frame_current = 21
+    ear.select_points(ear.curve_points(1))
+    oanim.ops.mesh.translate(move_x="1" if sub == "INTERSECT" else "-.5", move_y="0")
+    oanim.ops.mesh.select_none()
+    boolean(head, "Ear", "INTERSECT")
+    left = []
+    for f in range(0, 31):
+        doc.frame_current = f
+        left.append(area(head))
+    assert left[0] > .1 and left[-1] < 1e-6 and all(b < a + 1e-6 for a, b in zip(left[1:], left[2:])), (sub, left)
+
+# --- Applied, a target goes in as it shows: with its own Boolean, and its sub shape's Smoothing at the size it has there
+for inner in ("UNION", "SUBTRACT", "INTERSECT"):
+    for outer in ("UNION", "SUBTRACT"):
+        oanim.ops.wm.read_homefile(confirmed="1")
+        head = drawing("Head", (-.6, -.5, .11, .5))
+        ear = drawing("Ear", (-.1, -.3, .3, .27))
+        tip = drawing("Tip", (.05, -.1, .5, .13))
+        boolean(ear, "Tip", inner)
+        index = boolean(head, "Ear", outer)
+        was = area(head)
+        assert oanim.ops.object.modifier_apply(index=index) == {'FINISHED'}, (inner, outer)
+        assert abs(area(head) - was) < 1e-4, (inner, outer, was, area(head))
+for own, other in ((1.0, 2.0), (1.0, .5), (2.0, .5)):
+    oanim.ops.wm.read_homefile(confirmed="1")
+    head = drawing("Head", (-.9, -.6, .9, .6), scale=own)
+    ear = drawing("Ear", (-.5, -.3, .5, .3), (-.2, -.05, .23, .5), scale=other)
+    hole = str(ear.shapes[1][0])
+    assert oanim.ops.mesh.shape_op_set(shape=hole, op="SUBTRACT") == {'FINISHED'}
+    assert oanim.ops.mesh.shape_smoothing_set(shape=hole, value=str(.1 / other)) == {'FINISHED'}
+    index = boolean(head, "Ear", "INTERSECT")
+    was = area(head)
+    assert .4 < was < .6, was
+    assert oanim.ops.object.modifier_apply(index=index) == {'FINISHED'}, (own, other)
+    assert abs(area(head) - was) < 1e-4, (own, other, was, area(head))
+
+# --- A target used twice: by the Boolean applied and by another target's own, it still goes in; one a hidden target alone uses shows
+# by itself, and stays
+def covered(layer):
+    """The places of a grid the layer's fills cover, as they show."""
+    looks = range(len(layer.evaluated()[2]))
+    return {(x, y) for x in range(-14, 15) for y in range(-12, 13)
+            if any(layer.evaluated_shape(i, (x / 20 + .013, y / 20 + .017))["contains"] for i in looks)}
+
+
+for op, inner, outer, hide in (("SUBTRACT", "SUBTRACT", "SUBTRACT", False), ("UNION", "SUBTRACT", "SUBTRACT", False),
+                               (None, "UNION", "SUBTRACT", True), (None, "SUBTRACT", "SUBTRACT", True)):
+    oanim.ops.wm.read_homefile(confirmed="1")
+    head = drawing("Head", (-.6, -.5, .21, .5))
+    ear = drawing("Ear", (-.1, -.3, .3, .27))
+    tip = drawing("Tip", (.1, -.1, .5, .13))
+    boolean(ear, "Tip", inner)
+    index = boolean(head, "Tip|Ear" if op else "Ear", outer)
+    if op:
+        assert oanim.ops.object.modifier_boolean_set(index=index, target="Tip", operation=op) == {'FINISHED'}
+    ear.visible = not hide
+    was = covered(head)
+    assert oanim.ops.object.modifier_apply(index=index) == {'FINISHED'}, (op, inner, hide)
+    assert covered(head) == was, (op, inner, hide, len(was), len(covered(head)))
+    assert len(tip.shapes) == (1 if hide else 0) and len(ear.shapes) == 0, (op, inner, hide, tip.shapes, ear.shapes)
+    oanim.ops.ed.undo()
+    assert len(tip.shapes) == len(ear.shapes) == 1 and covered(head) == was, (op, inner, hide, "undone")
+
+# --- And its shape, in a layer sized unevenly: applied, the picture is the one before
+oanim.ops.wm.read_homefile(confirmed="1")
+head = drawing("Head", (-.9, -.6, .9, .6))
+ear = drawing("Ear", (-.5, -.3, .5, .3), (-.2, -.05, .23, .5))
+hole = str(ear.shapes[1][0])
+assert oanim.ops.mesh.shape_op_set(shape=hole, op="SUBTRACT") == {'FINISHED'}
+assert oanim.ops.mesh.shape_smoothing_set(shape=hole, value=".1") == {'FINISHED'}
+head.scale_y = 2.0
+index = boolean(head, "Ear", "INTERSECT")
+
+
+def near_hole():
+    return {(x, y) for x in range(-60, 61) for y in range(-10, 26)
+            if head.evaluated_shape(0, (x / 100 + .003, y / 100 + .003))["contains"]}
+
+
+was = near_hole()
+assert 1500 < len(was) < 3500, len(was)
+assert oanim.ops.object.modifier_apply(index=index) == {'FINISHED'}
+assert len(near_hole() ^ was) <= 2, sorted(near_hole() ^ was)
+
+# --- On the frames where a frame-by-frame layer is blank, or has only an open line, it is nothing: Intersect with it leaves nothing,
+# and a cutter isn't drawn where there is nothing for it to cut (what would join it is). A live copy of such a layer the same.
+def drawn(layer):
+    """The fills of the layer that draw, as places of a grid."""
+    looks = [i for i in range(len(layer.evaluated()[2]))
+             if not any(layer.evaluated_shape(i, (0, 0))[off] for off in ("hidden", "merged", "tree_empty"))]
+    return sum(any(layer.evaluated_shape(i, (x / 20 + .013, y / 20 + .017))["contains"] for i in looks)
+               for x in range(-14, 15) for y in range(-12, 13))
+
+
+BLANKS = (("Ear", "INTERSECT", False), ("Ear", "INTERSECT", True), ("Ear", "SUBTRACT", False), ("Head", "SUBTRACT", False),
+          ("Head", "INTERSECT", True), ("Head", "UNION", False))
+for blank, op, line, copied in [(*case, copied) for copied in (False, True) for case in BLANKS]:
+    oanim.ops.wm.read_homefile(confirmed="1")
+    boxes = {"Head": (-.6, -.5, .21, .5), "Ear": (-.1, -.3, .5, .27)}
+    made = {}
+    for name, (x0, y0, x1, y1) in boxes.items():
+        oanim.ops.layer.select_none()
+        assert (oanim.ops.layer.new_fbf_vector if name == blank else oanim.ops.layer.new)() == {'FINISHED'}
+        made[name] = layers.active
+        made[name].name = name
+        made[name].add_primitive("BOX", [(x0, y0), (x1, y1)], fill=True)
+    head, ear = made["Head"], made["Ear"]
+    doc.frame_current = 10
+    layers.active = made[blank]
+    assert oanim.ops.fbf.drawing_new(mode="BLANK") == {'FINISHED'}
+    if line:
+        made[blank].add_curve([(-.3, .1), (.1, .2)])
+    doc.frame_current = 0
+    if copied:
+        original = made[blank].id
+        assert oanim.ops.layer.make_reference() == {'FINISHED'}
+        made[blank] = layers.active
+        assert made[blank].id != original
+        next(l for l in layers if l.id == original).visible = False
+        head, ear = made["Head"], made["Ear"]
+    boolean(head, "Ear", op)
+    before = drawn(head)
+    assert before > 0 and drawn(ear) == 0, (blank, op, line, copied, before, drawn(ear))
+    doc.frame_current = 10
+    whole = {"Ear": 0 if op == "INTERSECT" else 320, "Head": 0}[blank]
+    assert abs(drawn(head) - whole) < 40, (blank, op, line, copied, before, drawn(head))
+    assert (drawn(ear) > 0) == (blank == "Head" and op == "UNION"), (blank, op, line, copied, drawn(ear))
+    doc.frame_current = 5
+    assert drawn(head) == before, (blank, op, line, copied, before, drawn(head))
+
 print("boolean_modifier: ok")

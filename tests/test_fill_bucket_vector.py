@@ -145,6 +145,16 @@ f = fill_index(layer)
 assert layer.shape_contains(f, (0.0, 0.0)) and layer.shape_contains(f, (0.0, 0.28))
 assert not layer.shape_contains(f, (0.0, 0.35)) and not layer.shape_contains(f, (0.4, 0.0))
 
+# --- A line beginning on the inside edge of a closed one, their ink touching: the area is closed ------------------------
+for k in range(12):
+    for x in (0.0, 0.05, 0.12):
+        art = fresh()
+        oanim.wm.set_draw(line_width=0.03)
+        art.add_primitive("CIRCLE", [(-0.4, -0.4), (0.4, 0.4)], fill=False)
+        top = (0.16 - x * x) ** 0.5
+        art.add_curve([(x, top - 0.03 * (0.55 + 0.45 * k / 12)), (x - 0.1, -0.6)], closed=False, fill=False)
+        assert bucket(0.25, 0.0, sample="ACTIVE", close_gaps=0) == {"FINISHED"}, (k, x)
+
 # --- A line closed inside the area is a hole ------------------------------------------------------------------------
 layer = fresh()
 square(layer, -0.4, -0.4, 0.4, 0.4)

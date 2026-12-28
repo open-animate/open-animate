@@ -2,9 +2,11 @@
 private copy): text under full opacity, a Boolean's cutter made a raster says so, settings saved with no room on the disk.
 Run: OpenAnimate --background --python tests/test_window_put_back.py
 """
+import base64
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -109,6 +111,61 @@ def in_a_window():
         view = {"id": 1, "type": "VIEWPORT", "center": [0.0, 0.0], "zoom": 120.0}
         menu = lambda: get("_oanim.menu_open()")
 
+        # --- The Draw header's pressure curve (the arrow beside Use Pressure): a drag given up leaves it as it was
+        go("ops.wm.read_homefile(confirmed='1')\nops.wm.tool_draw(mode='FREEHAND')\n"
+           "wm.set_draw(tool_pressure_curve=(1/3, 1/3, 2/3, 2/3))", 0.6)
+        bend = lambda: get("list(wm.draw_settings()['tool_pressure_curve'])")
+        click(1215, 68)
+        time.sleep(0.4)
+        at, kept = menu(), bend()
+        assert at, "the popover is open"
+        for end in ("Escape", "right", ""):
+            drag((at[0] + 104, at[1] + 73), (-40, 16), end)
+            assert (bend() == kept) == bool(end) and menu(), (end, kept, bend(), menu())
+        key("Escape")
+
+        # --- Windows larger than the app's open within it, their title bars showing
+        go("for i in range(9): ops.wm.ui_scale_increase()", 0.6)
+        go("_oanim.preferences_window_open('', '')", 0.8)
+        at = get("_oanim.ui_window_rect('Preferences')")
+        assert at[0] >= 0 and at[1] >= 0 and at[2] > at[0] + 900, at
+        go("_oanim.preferences_window_close()\nops.wm.ui_scale_reset()", 0.6)
+        go("_oanim.ui_window_forget('Preferences')", 0.2)
+        key("Escape")
+
+        # --- Brush Settings grows for the Animation section's preview, by the bottom of the app's window too: its buttons stay in it
+        window = lambda: get("_oanim.brush_window_places()")["window"]
+        go("ops.wm.tool_draw(mode='FREEHAND')\n_oanim.brush_settings_open(True, False, 6)", 0.8)
+        shot = base64.b64decode(oa_remote.call(session, "screenshot", max_size=8192)["result"]["png"])
+        at, app = window(), struct.unpack(">II", shot[16:24])
+        drag((at[0] + 150, at[1] + 8), (0, app[1] - at[3] - 4), "")
+        low = window()
+        assert abs(low[3] - (app[1] - 4)) < 3, (at, low, app)
+        go("_oanim.brush_settings_open(True, False, 11)", 0.8)
+        grown = window()
+        assert grown[3] - grown[1] > low[3] - low[1] + 20 and grown[3] <= app[1] + 1, (low, grown, app)
+        go("_oanim.brush_settings_open(True, False, 6)", 0.8)
+        assert max(abs(a - b) for a, b in zip(window(), low)) < 1.5, (low, window())
+        key("Escape")
+
+        # --- Two shapes of different colours picked: Alpha alone, dragged or put back, leaves each its colour
+        for end in ("", "Escape"):
+            go("ops.wm.read_homefile(confirmed='1')\nops.layer.new()\nl = L.active\nfor x in (-.6, .3):\n"
+               "    l.add_curve([(x, -.3), (x + .4, -.3), (x + .4, .3), (x, .3)], closed=True, fill=True)\n"
+               "l.set_shape_style(0, fill=(.2, .4, .9, 1))\nl.set_shape_style(1, fill=(.9, .9, .1, 1))\n"
+               "wm.properties_tab('SHAPE')\nops.mesh.select_all()", 0.6)
+            fills = lambda: get("[[round(v, 3) for v in L.active.shape_style(i)['fill']] for i in (0, 1)]")
+            place = lambda name: next(p for k, p in get("_oanim.color_picker()")["places"].items() if k.startswith(name))
+            box = place("swatch")
+            click((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+            time.sleep(0.3)
+            box = place("track:Alpha")
+            drag((box[2] - 4, (box[1] + box[3]) / 2), ((box[0] - box[2]) / 2, 0), end)
+            now = fills()
+            assert [f[:3] for f in now] == [[.2, .4, .9], [.9, .9, .1]], (end, now)
+            assert end or now[0][3] == now[1][3] < .8, now
+            key("Escape")
+
         # --- Text shows at any opacity
         go("ops.wm.read_homefile(confirmed='1')\nops.layer.select_none()\n"
            "ops.layer.new_text(text='Hello', size='0.8', x='-0.9', y='0.4')", 0.3)
@@ -128,6 +185,16 @@ def in_a_window():
            "for l in L.all(): l.selected = l.name == 'Cutter'\nL.active = L['Cutter']\nops.layer.convert_to_raster()", 0.6)
         assert get("L.active.type") == "RASTER" and "Plate's Boolean" in get("_oanim.banner_report()[3]"), \
             get("_oanim.banner_report()[3]")
+
+        # --- Preferences' Pressure Curve: a drag given up leaves it not set at all, as it was
+        go("_oanim.preferences_window_open('input', '')", 0.8)
+        curve = lambda: json.loads(go("print(_oanim.preferences_json())"))["pen_pressure_curve"]
+        kept = curve()
+        for end in ("Escape", ""):
+            drag((955, 514), (30, -25), end)
+            assert (curve() == kept) == bool(end), (end, kept, curve())
+        go("_oanim.preferences_factory()")
+        key("Escape")
 
         # --- Settings saved with no room on the disk: the file stays as it was
         if sys.platform != "win32":

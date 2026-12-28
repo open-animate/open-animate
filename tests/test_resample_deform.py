@@ -240,4 +240,27 @@ for sub in ({"split": "COUNT", "pieces": 4}, {"split": "LENGTH", "spacing": 0.07
     err = max(max(to_line(q, b, c) for q in a) for a, b, c in zip(after, before, cl))
     assert err < 5e-4, (sub, err)
 
+# On a drawing a flipped bone carries whole: as it was too (its handles went the other way round, which put corners in it).
+for scale in ((-1, 1), (1, -1), (-1, -1)):
+    ops.wm.read_homefile(confirmed="1")
+    ops.layer.new_bone()
+    rig = layers.active
+    ops.armature.bone_add(name="B", head_x="0", head_y="0", tail_x=".6", tail_y="0")
+    ops.layer.new()
+    art = layers.active
+    if art.parent is None:
+        ops.layer.move_to_group(group=str(rig.id))
+    ops.layer.parent_bone_set(bone="B")
+    art.add_curve([(-.5, -.45), (.1, -.3), (.6, .5), (.05, .35)], closed=True, fill=True)
+    ops.mesh.select_none()
+    doc = oanim.data.document
+    doc.frame_current = 10
+    rig.bone_set("B", angle=.5, scale=scale)
+    before = outlines(art, 64)
+    layers.active = art
+    ops.object.modifier_add(type="RESAMPLE")
+    after = outlines(art, 4)
+    err = max(max(to_line(q, b, True) for q in a) for a, b in zip(after, before))
+    assert err < 5e-4, (scale, err)
+
 print("Resample with deform tests passed")

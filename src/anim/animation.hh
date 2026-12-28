@@ -41,6 +41,7 @@ class FixMains;
 
 struct Document;
 struct Layer;
+struct Shape;
 struct BrushSettings;
 
 /* Turns edits since the last evaluation into keys at the evaluated frame. */
@@ -105,6 +106,8 @@ struct VectorDrawing;
 /* Puts `drawing`'s keys being edited away under timeline `from` and brings out `to` ("": the mainline), for a drawing
  * not in the document, as document_set_action does for those that are. */
 void drawing_timeline_swap(VectorDrawing &drawing, const std::string &from, const std::string &to);
+/* The same for one channel; `value` its value at the setup. */
+void channel_timeline_swap(Channel<float> &ch, float &value, const std::string &from, const std::string &to);
 /* While an action is edited, marks the IK Ends of its rig as being in it (an empty mainline among their Pinned To's other
  * timelines): the path each keeps is the mainline's, which with no keys on the mainline nothing else would tell. */
 void action_ik_ends_mark(Document &doc);
@@ -255,13 +258,21 @@ int controller_links_undo(Document &doc);
  * names it: once a side's action changes, or on opening a file saved with one out of date; of `owner_id`'s fixes, 0
  * every bone layer's. The fix being edited waits until it is left. Returns how many were renamed. */
 int bone_fix_names_follow(Document &doc, uint64_t owner_id = 0);
+/* A layer the actions of a bone layer around it (or its own) move, as it is worked out: its bones, or where it is itself
+ * (`place`: its position, turn, scale and shear). */
+struct ActionBonesInside {
+  const Layer *layer;
+  std::vector<Bone> *bones = nullptr;
+  Layer *place = nullptr;
+};
 /* What the action bone actions of bone layer `owner` add to its bones on `frame`, as apply_action_bone_actions plays
  * them on the frame shown: `bones` (owner's, in its order) hold the keyed values there, without action bone
  * actions, and get the action bone actions' amounts added. For working out other frames than the one shown
  * (dynamics simulate every frame up to it). `on_path`: nothing to a position On Path between its keys (Channel::on_path),
- * as it is played; off while an action of the layer's is edited (`edited`), whose keys these are then. */
+ * as it is played; off while an action of the layer's is edited (`edited`), whose keys these are then. `inside`: the
+ * layers it moves with its own bones (what their own actions do apart). */
 void action_bone_actions_add_at(const Layer &owner, int frame, std::vector<Bone> &bones, bool on_path,
-                                const std::string &edited = {});
+                                const std::vector<ActionBonesInside> &inside = {}, const std::string &edited = {});
 /* What they add to the position (its Transform) of `owner`'s bone `i` on `frame`, from its layer's keys there. */
 float2 bone_actions_move_at(const Layer &owner, size_t i, int frame);
 /* --- Fix actions that follow bones (BoneFix, data/layer.hh: the Bone Actions tab's Fix Actions). One is an ordinary action
@@ -283,6 +294,8 @@ struct BoneFixPlay {
   float start = 1.0f, end = 1.0f, frame = 1.0f, strength = 0.0f;
 };
 BoneFixPlay bone_fix_play(const Layer &owner, const BoneFix &fix, bool edited = false);
+/* Whether `fix`'s bones are anywhere but at rest on its line: at rest all along, it never plays. */
+bool bone_fix_has_line(const Layer &owner, const BoneFix &fix, bool edited = false);
 /* Why the points of the drawings in the fix being edited can't be edited on the frame shown ("" when they can): it would
  * blend nothing there (it would play 0% with its bones where they are, or they are all at rest), so an edit could never
  * show on the mainline. Frame 0, the setup, never; nor anything outside an edited fix. */
@@ -359,6 +372,8 @@ float action_length(const Layer &owner, const std::string &name, bool edited = f
 /* The frame it is at, as the panel shows it: its own Frame, or where its bone or knob has it (0: not playing). A fix
  * shows how much of it plays (0 to 1). */
 float action_frame_shown(const Layer &owner, const std::string &name);
+/* The actions playing by their own Frame now, each with the frame it is at, in the order they play. */
+std::vector<std::pair<std::string, float>> action_own_frames_playing(const Layer &owner);
 /* Puts it at `frame` (0: not playing): its own Frame, or its bone turned or knob moved to there (keyed as edits are).
  * False for a fix, or a bone with no keys yet to say how far. */
 bool action_frame_set(Layer &owner, const std::string &name, float frame);
@@ -367,9 +382,14 @@ std::string action_frame_text(float frame);
 /* Whether action `name` adds onto the pose rather than being a timeline of its own (an action bone action):
  * its keys are offsets that pose changes elsewhere leave as they are. */
 bool action_adds(const Layer &owner, const std::string &name);
+/* Or it is played by its own Frame (set, keyed or driven), its keys added to what the timeline shows as a bone's are. */
+bool action_adds_or_plays(const Document &doc, const Layer &owner, const std::string &name);
 /* After every change (each undo step): a fix that follows a bone deleted follows the rest, and fixes named after
  * their bones' actions take their names as they are now (bone_fix_names_follow). */
 void bone_fixes_tidy(Document &doc);
+/* A path On Path whose last key went in a step, so that a Cycle is last now: that key made Smooth, and said so, as past the
+ * path the action moves the bone and nothing would loop. `was`: the document at the last step. Returns how many. */
+int paths_on_path_end(Document &doc, const std::function<const Document &()> &was);
 /* Fixes keep their poses: when the keys of a bone layer's main actions (any not a fix) change in a step, each fix keyframe
  * past its start (frame 1) takes the difference the actions playing under it make there out of its own keys, so the pose
  * made there stays where it was put. On every undo step; `was`: the document at the last one. Returns the keys changed. */
@@ -381,6 +401,9 @@ int bone_fixes_follow_sides(Document &doc, const std::function<const Document &(
 /* A 2 Axis Controller's spots outside its box (a side's action made shorter, or taken off) are deleted, on every undo
  * step and on opening a file. Returns how many went. */
 int controller_spots_tidy(Document &doc);
+/* A copy of a bone of `owner` (still by its id and name) isn't what plays its actions, nor what its fixes follow: its keys in
+ * them were their timing, and kept they'd play as moves. */
+void bone_action_timing_drop(const Layer &owner, Bone &copy);
 /* The actions bones `bones` of `owner` have of their own: a 2 Axis Controller's sides, a bone's turn actions (named
  * after it) and the fixes following any of them, in the order `owner` lists them. */
 std::vector<std::string> bones_own_actions(const Layer &owner, const std::set<uint64_t> &bones);
@@ -391,10 +414,12 @@ Layer bones_actions_source(const Document &doc, const Layer &owner, const std::v
  * (`copies`: a source bone's id, its copy's here). A copy is named after the copy of the bone it is named after
  * ("JawDown Down" for JawDown.001 is "JawDown.001 Down"), else numbered; the keys a copied bone has in it go on its copy,
  * every other bone's and layer's on the bone or layer of its name here (by id first for layers, and only one drawn
- * alike). A copied knob's sides are the copies; a fix follows the copies in place of the bones copied, and is left out
+ * alike), but for an action that moves copied bones besides those that play it: its copy moves the copies alone. The copies
+ * are let go of by the originals' actions. `inside`: by bone layer, the bones copied with them in those inside `target`. A copied knob's sides are the copies; a fix follows the copies in place of the bones copied, and is left out
  * where it follows a bone this bone layer hasn't. Returns how many were made. */
 int bones_actions_copy(Document &doc, Layer &target, Layer &source, const std::map<uint64_t, uint64_t> &copies,
-                       const std::vector<std::string> &names);
+                       const std::vector<std::string> &names,
+                       const std::map<uint64_t, std::map<uint64_t, uint64_t>> &inside = {});
 /* Renames action `from` of `owner`: its keys, its fix or controller side and, edited, the timeline's name. */
 bool document_action_rename(Document &doc, uint64_t owner, const std::string &from, const std::string &to);
 /* Bone `from` of `owner` renamed `to`: its action bone actions take the new name. */
@@ -463,6 +488,23 @@ struct ChannelRef {
 std::vector<ChannelRef> layer_channels(Layer &layer, bool drawing = true, const std::string &only_path = {});
 bool layer_channel(Layer &layer, const std::string &path, ChannelRef *r_ref);
 
+/* A shape's colour is four channels, "shapes[0].fill_color.r", ".g", ".b" and ".a" (and "line_color"), keyed, moved and
+ * shown as one: "shapes[0].fill_color" names all four wherever channels are keyed, unkeyed, pinned or filtered by path.
+ * They are there once the colour has keys (ColorKeys). */
+/* The shape and colour a path names (whole or one number of it); null for any other path. `r_fill`: the fill's. */
+Shape *layer_color_shape(Layer &layer, const std::string &path, bool *r_fill = nullptr);
+/* `path` as shown and picked: a colour's whole path for one of its numbers, any other as it is. */
+std::string channel_path_whole(const std::string &path);
+/* The channels a path names: a colour's four, else itself. */
+std::vector<std::string> channel_path_parts(const std::string &path);
+/* Whether `path` names a shape's whole colour, or one number of it. */
+bool channel_path_is_color(const std::string &path);
+/* Why the colour at `path` can't be keyed (its look is a material's, its drawing changes frame by frame), as a sentence
+ * for people; empty where it can. */
+std::string layer_color_keys_refused(Layer &layer, const std::string &path);
+/* Makes the colour's channels where it has none yet, so they can be keyed. False where it can't be keyed. */
+bool layer_color_keys_make(Layer &layer, const std::string &path);
+
 /* Before keys go onto a bone layer's channels on `frame` (those `keyed` says yes to): a chain IK holds between its keys
  * shows turned from its bones' own angles, and stands as those have it on a frame any of it is keyed on. So where a key
  * goes onto such a chain, each bone of it that IK turns is keyed there as it shows (`type` the keys' type), still where
@@ -529,6 +571,8 @@ void auto_freeze_hold(Document &doc, Layer &layer, Channel<float> &ch, int frame
 
 /* Frames where the layer (or its drawing) has keys, sorted, each once. */
 std::vector<int> layer_key_frames(const Layer &layer);
+/* Whether any of them plays keys over from there on (a Cycle). */
+bool layer_keys_loop(const Layer &layer);
 /* Whether any of the layer's channels has a key (cheaper than layer_key_frames). */
 bool layer_has_keys(const Layer &layer);
 
@@ -588,7 +632,8 @@ enum KeyKind : uint32_t {
   KEY_CONSTRAINTS = 1 << 8,    /* a bone's constraints' settings (influence, dynamics) */
   KEY_DRAW_ORDER = 1 << 9,     /* "draw_order" */
   KEY_SWITCH = 1 << 10,        /* "switch": the child a switch shows (on its own row, not with the layer's properties) */
-  KEY_LAYER = KEY_LAYER_ANGLE | KEY_LAYER_TRANSFORM | KEY_OPACITY | KEY_VISIBILITY | KEY_DRAW_ORDER,
+  KEY_COLOR = 1 << 11,         /* a shape's Fill Color and Line Color */
+  KEY_LAYER = KEY_LAYER_ANGLE | KEY_LAYER_TRANSFORM | KEY_OPACITY | KEY_VISIBILITY | KEY_DRAW_ORDER | KEY_COLOR,
   KEY_BONES = KEY_BONE_ANGLE | KEY_BONE_TRANSFORM | KEY_CONSTRAINTS,
   KEY_ALL = KEY_LAYER | KEY_BONES | KEY_POINTS | KEY_SIMULATION | KEY_SWITCH,
 };
@@ -606,6 +651,9 @@ struct KeyFilter {
   /* Bones' channels only for the picked bones (other channels all pass): a picked bone layer's timeline row
    * with Only Selected, its own keys and its picked bones'. */
   bool picked_bones_only = false;
+  /* With picked_bones_only: a layer none of whose bones is picked passes all of them, and pinned channels pass always (the
+   * rows of a locked timeline, which lists every bone then). */
+  bool picked_bones_or_all = false;
   /* Only these channels (what the timeline's Summary sums up). */
   std::shared_ptr<const std::set<const void *>> channels;
   bool everything() const
@@ -663,7 +711,8 @@ std::set<int> layers_filtered_key_frames(const std::vector<Layer *> &layers, con
 std::set<const void *> layers_filtered_channel_set(const std::vector<Layer *> &layers, const KeyFilter &filter);
 void layers_select_keys(const std::vector<Layer *> &layers, int first, int last, bool select,
                         const KeyFilter &filter = {});
-void layers_deselect_keys(const std::vector<Layer *> &layers);
+/* (Those of the channels `but` names stay picked.) */
+void layers_deselect_keys(const std::vector<Layer *> &layers, const std::set<const void *> *but = nullptr);
 /* Whether a key is selected on a channel of `layers` that isn't one of `channels`, or on the setup frame (keys the
  * Motion Path tool's picked stretches don't account for). Visibility's always-Step keys are left out. */
 bool layers_key_selected_outside(const std::vector<Layer *> &layers, const std::set<const void *> &channels);
@@ -686,6 +735,9 @@ struct SelectedKeys {
   TimingCurve first_timing;
 };
 SelectedKeys layers_selected_keys(const std::vector<Layer *> &layers);
+/* Before the selected keys go to `frame_to` of their frames (Scale Keys): how many frames back a Cycle among them goes, with the
+ * keys it goes back over, or it would loop another stretch of them. (Scaled alone it goes back as far as it did.) */
+void selected_cycles_scale(const std::vector<Layer *> &layers, const std::function<int(int)> &frame_to);
 /* Changes the selected keys' interpolation settings with `change`; yes/no channels' keys stay
  * Step. A key left Custom takes the curve `custom` when given. An IK End's path, which times its point between its
  * chain's keys, takes the same on their frames. Returns how many keys there were. */
@@ -794,11 +846,19 @@ std::vector<std::pair<int, int>> layers_hold_spans(const std::vector<Layer *> &l
  * becomes the setup pose, and any before it are left out. Each returns how many keys it copied or
  * pasted. */
 int layers_copy_selected_keys(const Document &doc, const std::vector<Layer *> &layers);
+/* A channel keys were pasted onto, and which of its two numbers (bit 1 X, bit 2 Y) a 2-Way link gave where they
+ * were copied: those numbers in the keys are only what was there as each was made. */
+struct PastedChannel {
+  uint64_t layer = 0;
+  std::string path;
+  int by_link = 0;
+};
 /* With `r_layers` and `r_frames`: each layer pasted onto with the layer its keys were copied from, and
  * each copied key's frame with the frame it was pasted on (for Ignore Bones). */
 int layers_paste_keys(const Document &doc, const std::vector<Layer *> &layers, int frame,
                       std::vector<std::pair<uint64_t, uint64_t>> *r_layers = nullptr,
-                      std::vector<std::pair<int, int>> *r_frames = nullptr);
+                      std::vector<std::pair<int, int>> *r_frames = nullptr,
+                      std::vector<PastedChannel> *r_channels = nullptr);
 bool key_clipboard_empty();
 /* The document the copied keys came from, as it was when they were copied (for Ignore Bones), or null. */
 void key_clipboard_set_source(const Document &doc);

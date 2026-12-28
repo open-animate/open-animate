@@ -31,17 +31,6 @@ static std::string path_to_utf8(const fs::path &path)
   return std::string(s.begin(), s.end());
 }
 
-/* A name safe as a file name: characters Windows refuses become "_". */
-static std::string file_safe(std::string name)
-{
-  for (char &c : name) {
-    if (std::string("\\/:*?\"<>|").find(c) != std::string::npos) {
-      c = '_';
-    }
-  }
-  return name.empty() ? std::string("Preset") : name;
-}
-
 static std::vector<SculptPreset> builtin_presets()
 {
   const auto make = [](const char *name, SculptBrush brush, float radius, float strength, SculptFalloff falloff,
@@ -105,7 +94,8 @@ void sculpt_presets_reload()
   std::error_code ec;
   if (!dir.empty() && fs::is_directory(path_from_utf8(dir), ec)) {
     for (const fs::directory_entry &entry : fs::directory_iterator(path_from_utf8(dir), ec)) {
-      if (entry.path().extension() != SCULPT_EXT) {
+      /* (A folder can be called that too, and reading one throws.) */
+      if (entry.path().extension() != SCULPT_EXT || !entry.is_regular_file(ec)) {
         continue;
       }
       std::ifstream in(entry.path(), std::ios::binary);
@@ -121,7 +111,7 @@ void sculpt_presets_reload()
         return fits ? it->template get<decltype(fallback)>() : fallback;
       };
       SculptPreset p;
-      p.name = get("name", path_to_utf8(entry.path().stem()));
+      p.name = get("name", text_readable(path_to_utf8(entry.path().stem())));
       if (!sculpt_brush_from_id(get("brush", std::string()), &p.brush)) {
         continue;
       }
@@ -181,7 +171,7 @@ std::string sculpt_preset_save(const SculptPreset &preset, std::string *r_error)
                                     [](const std::string &n) { return sculpt_preset_find(n) != nullptr; });
   std::error_code ec;
   fs::create_directories(path_from_utf8(dir), ec);
-  if (!file_replace(path_from_utf8(dir) / path_from_utf8(file_safe(p.name) + SCULPT_EXT), preset_json(p).dump(2))) {
+  if (!file_replace(path_from_utf8(preset_file_new(dir, p.name, SCULPT_EXT)), preset_json(p).dump(2, ' ', false, json::error_handler_t::replace))) {
     *r_error = "Couldn't write the brush to " + dir;
     return {};
   }
@@ -201,7 +191,7 @@ bool sculpt_preset_remove(const std::string &name, std::string *r_error)
     return false;
   }
   std::error_code ec;
-  fs::remove(path_from_utf8(library_dir()) / path_from_utf8(file_safe(name) + SCULPT_EXT), ec);
+  fs::remove(path_from_utf8(preset_file_named(library_dir(), name, SCULPT_EXT)), ec);
   if (ec) {
     *r_error = "Couldn't delete \"" + name + "\": " + ec.message();
     return false;

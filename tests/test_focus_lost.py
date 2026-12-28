@@ -103,6 +103,34 @@ def in_a_window():
             assert (steps() - before, points()) == (made, had), ("after the focus is lost", made, had, steps() - before, points())
             return made
 
+        # --- R and S on a layer in a group that is moved and turned: its Location gets no key of rounding's.
+        for name, path in (("R", "rotation"), ("S", "scale")):
+            scene("doc = oanim.data.document\ndoc.auto_key = True\nlayer.name = 'One'\nops.layer.group()\n"
+                  "g = L.active\ng.location_x, g.location_y, g.rotation = .3, .1, 30\nL.active = L['One']\n"
+                  "ops.wm.tool_transform_layer()\ndoc.frame_current = 12")
+            mouse(at(1.6, .3))
+            mouse(at(1.5, .3))
+            go("wm.key_press_simulate(%r)" % name, 0.3)
+            for to in ((1.4, .8), (1.2, 1.2), (2.1, 1.5)):
+                mouse(at(*to))
+            mouse(at(2.1, 1.5), 0, True)
+            mouse(at(2.1, 1.5), 0, False, wait=0.3)
+            keyed = lambda p: get("[k['frame'] for k in L['One'].keyframes(%r)]" % p)
+            assert keyed(path) == [0, 12] and keyed("position") == [], (name, keyed(path), keyed("position"))
+
+        # --- and S on two layers in a turned group keys no Shear.
+        for turn in (17, 25, 60):
+            scene("doc.auto_key = True\nlayer.name = 'One'\nops.layer.new()\nL.active.name = 'Two'\n"
+                  "L.active.add_curve([(1.5, -1), (2, -1), (2, 0)], closed=True, fill=True)\nops.mesh.select_none()\n"
+                  "pick = lambda: [setattr(l, 'selected', l.name in ('One', 'Two')) for l in L.all()]\npick()\nops.layer.group()\n"
+                  "L.active.rotation = %d\nL.active = L['One']\npick()\nops.wm.tool_transform_layer()\ndoc.frame_current = 12" % turn)
+            mouse(at(1.6, .3))
+            mouse(at(1.5, .3))
+            for name in ("S", "2", "Return"):
+                go("wm.key_press_simulate(%r)" % name, 0.3)
+            keyed = lambda p: get("[[k['frame'] for k in L[n].keyframes(%r)] for n in ('One', 'Two')]" % p)
+            assert keyed("scale") == [[0, 12]] * 2 and keyed("shear") == [[]] * 2, (turn, keyed("scale"), keyed("shear"))
+
         scene("ops.wm.tool_draw(mode='FILL_ERASER')")
         made = drag_lost(at(-0.4, -0.2), at(0.3, 0.1))
         assert made == 1, ("the Fill Eraser's stroke", made, scale, left, high)

@@ -105,6 +105,15 @@ class TwoWayKeys {
   std::string action_;
   uint64_t action_layer_ = 0;
 };
+struct PastedChannel;
+/* Keys just pasted (still the picked ones) onto a two-number channel with one number 2-Way Linked alone: that number of
+ * each goes to the property it is linked with, whose keys the link plays. What it went from and onto, for the status bar,
+ * or nothing. */
+std::string driver_two_way_pasted(Document &doc, const std::vector<PastedChannel> &pasted);
+/* I put keys on `layer` on the frame shown (on `paths`, or all of it): where one number of a two-number channel keyed is linked
+ * alone and the side read has no keys yet, that side starts to be keyed there too, as the link plays its keys and not that
+ * number's own. Returns what was, by name ("" nothing). */
+std::string driver_two_way_halves_start(Document &doc, uint64_t layer, const std::vector<std::string> *paths = nullptr);
 /* What a field is in a two-way link: 0 none, 1 the driven side, 2 the side read (the keys' owner). */
 int driver_two_way_role(Document &doc, const DriverRef &ref);
 

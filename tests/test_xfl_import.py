@@ -140,4 +140,77 @@ def check(path, name):
 check(good, 'boxes')
 check(broken, 'broken')
 check(project / 'boxes.xfl', 'boxes')
+
+
+# --- Gradients, picture fills, a group in a moved group, a blend mode, a mask with nothing to mask and a layer that
+# ends early, as the binary kind's (test_fla_import.py).
+def painted(fill, x, y, w, h):
+    t = [round(v * 20) for v in (x, y, x + w, y + h)]
+    return ('<DOMShape><fills><FillStyle index="1">%s</FillStyle></fills><edges><Edge fillStyle1="1" '
+            'edges="!%d %d|%d %d|%d %d|%d %d|%d %d"/></edges></DOMShape>'
+            % (fill, t[0], t[1], t[2], t[1], t[2], t[3], t[0], t[3], t[0], t[1]))
+
+
+def one_layer(name, elements, more='', duration=1):
+    return ('<DOMLayer name="%s" %s><frames><DOMFrame index="0" duration="%d"><elements>%s</elements></DOMFrame></frames>'
+            '</DOMLayer>' % (name, more, duration, elements))
+
+
+from oanim import io_fla
+size = 50 / 819.2
+gradient = ('<LinearGradient><matrix><Matrix a="%g" d="%g" tx="150" ty="150"/></matrix><GradientEntry color="#FF0000" '
+            'ratio="0"/><GradientEntry color="#0000FF" ratio="1"/></LinearGradient>' % (size, size))
+picture = '<BitmapFill bitmapPath="photo.png"><matrix><Matrix a="20" d="20" tx="300" ty="100"/></matrix></BitmapFill>'
+parts = ('<DOMDocument %s width="%d" height="%d" frameRate="%g"><media><DOMBitmapItem name="photo.png" href="photo.png" '
+         'bitmapDataHRef="M 1.dat"/><DOMBitmapItem name="other.png" href="other.png"/></media><symbols><Include href="Blue Box.xml"/><Include href="Bad.xml"/></symbols><timelines><DOMTimeline name="Scene 1"><layers>%s</layers>'
+         '</DOMTimeline></timelines></DOMDocument>'
+         % (NS, W, H, FPS,
+            one_layer('Cut', square(0, 0, 9, '#00FF00'), 'layerType="mask"', 3) +
+            one_layer('Fade', painted(gradient, 100, 100, 100, 100), '', 3) +
+            one_layer('Photo', painted(picture, 300, 100, 40, 20), '', 3) +
+            one_layer('Piece', painted(picture.replace('photo', 'other'), 305, 105, 10, 10), '', 3) +
+            one_layer('Bad', '<DOMSymbolInstance libraryItemName="Bad" symbolType="graphic"/>', '', 3) +
+            one_layer('Short', square(0, 0, 9, '#00FF00')) +
+            one_layer('Group', '<DOMGroup><matrix><Matrix tx="30" ty="40"/></matrix><members>'
+                      '<DOMSymbolInstance libraryItemName="Blue Box" name="Blended" symbolType="graphic" '
+                      'loop="single frame" blendMode="multiply"><matrix><Matrix tx="70" ty="80"/></matrix>'
+                      '</DOMSymbolInstance></members></DOMGroup>', '', 3)))
+several = folder / 'several.fla'
+with zipfile.ZipFile(several, 'w', zipfile.ZIP_DEFLATED) as z:
+    z.writestr('DOMDocument.xml', parts)
+    z.writestr('LIBRARY/Blue Box.xml', symbol)
+    # One with the copy it was saved with, one with only the picture imported; and a symbol that can't be read.
+    z.writestr('bin/M 1.dat', io_fla._png(40, 20, bytes((200, 100, 50, 255)) * 800))
+    z.writestr('LIBRARY/other.png', io_fla._png(40, 20, bytes((50, 100, 200, 255)) * 800))
+    z.writestr('LIBRARY/Bad.xml', symbol.replace('!0 0', '!0 zero'))
+assert oanim.ops.wm.open_mainfile(filepath=str(several), confirmed="1") == {'FINISHED'}
+found = {l.name: l for l in oanim.data.layers.all()}
+
+
+def inside(name, kind):
+    def under(l):
+        return l is not None and (l.name == name or under(l.parent))
+    return [l for l in oanim.data.layers.all() if l.type == kind and under(l)]
+
+
+assert not found['Cut'].visible
+fade = next(l for l in inside('Fade', 'VECTOR') if l.is_gradient)
+for x, color in ((101, (1, 0, 0)), (150, (.5, 0, .5)), (199, (0, 0, 1))):
+    got = fade.gradient_sample(*to_doc(x, 150))['color']
+    assert all(abs(p - q) < 0.02 for p, q in zip(got, color)), (x, got)
+(whole,), (piece,) = inside('Photo', 'MEDIA'), inside('Piece', 'MEDIA')
+for media, masked in ((whole, False), (piece, True)):
+    px, py = to_doc(320, 110)
+    assert abs(media.location_x - px) < 1e-4 and abs(media.location_y - py) < 1e-4, (media.location_x, media.location_y)
+    assert bool(media.masks) == masked
+box = found['Blended']
+px, py = to_doc(70, 80)
+assert abs(box.location_x - px) < 1e-4 and abs(box.location_y - py) < 1e-4, (box.location_x, box.location_y)
+assert box.blend_mode == 'MULTIPLY', box.blend_mode
+short = inside('Short', 'VECTOR')[0]
+seen = []
+for f in (1, 2, 3):
+    oanim.data.document.frame_current = f
+    seen.append(short.visible and short.parent.visible)
+assert seen == [True, False, False], seen
 print("xfl import: ok")

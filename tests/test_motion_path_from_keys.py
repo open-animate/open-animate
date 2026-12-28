@@ -175,4 +175,26 @@ for f in (5, 20, 25):
     for again in range(2):
         assert close(grab(True), worked), ("drawn again from the kept copies", f, again)
 
+# --- A frame-by-frame drawing's point: no motion of its own to show, but another place in each drawing ------
+assert ops.wm.read_homefile(confirmed="1") == {"FINISHED"}
+doc.path_show_all = True
+doc.auto_key = True
+assert ops.layer.new_fbf_vector() == {"FINISHED"}
+flick = layers.active
+flick.add_curve([(0, 0), (.4, 0), (.4, .4), (0, .4)], closed=True, fill=True)
+for frame, up in ((5, .3), (9, -.2)):
+    doc.frame_current = frame
+    assert ops.fbf.drawing_new(mode="DUPLICATE") == {"FINISHED"}
+    flick.set_point(1, (.4, up))
+doc.motion_paths = True
+ops.wm.tool_motion_path()
+for own in (True, False):
+    doc.path_own_motion = own
+    for shown in (3, 6, 12):
+        doc.frame_current = shown
+        flick.select_points([1])   # (Each drawing's picks are its own.)
+        path, = wm.motion_paths()
+        ways = [round(path["points"][f - path["first"]][1], 4) for f in (1, 4, 5, 8, 9, 15)]
+        assert ways == [0, 0, .3, .3, -.2, -.2] and not path["own_motion"], (own, shown, ways)
+
 print("Motion path from keys tests passed")

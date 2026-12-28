@@ -5,6 +5,7 @@
 
 #include "anim/reference.hh"
 #include "core/log.hh"
+#include "data/bones.hh"
 #include "data/document.hh"
 #include "data/material.hh"
 #include "text/text_outline.hh"
@@ -138,6 +139,19 @@ bool text_layer_convert_to_vectors(Document &doc, uint64_t layer_id, const std::
     }
   }
   Layer &layer = *layer_find(doc, layer_id);
+  /* A text rides its bone whole, even set to Deform: Curve; its letters as drawings would bend along it from now on, and
+   * shift. They go on as the text did. */
+  if (layer.bound_bone() != 0 && layer.parent_bone_points && layer.parent_bone_curve) {
+    layer.parent_bone_points = layer.parent_bone_curve = false;
+    report_banner(ReportType::Info, "Still moved whole by its bone, as the text was: set Deform to Curve to bend it");
+  }
+  else if (const Layer &by = layer_bone_binder(doc, layer);
+           by.id != layer.id && by.parent_bone_points && by.parent_bone_curve)
+  {
+    /* (What a group's bone bends is all that is in it.) */
+    report_banner(ReportType::Info, "Its letters bend with \"" + by.name +
+                                        "\" now (Deform: Curve), so they can shift: the text was moved whole");
+  }
   if (split != "LETTERS" && split != "WORDS") {
     layer.type = LayerType::Vector;
     layer.text = {};

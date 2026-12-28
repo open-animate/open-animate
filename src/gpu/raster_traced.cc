@@ -7404,6 +7404,87 @@ static size_t memo_pieces_same(const MemoLine &l, const std::vector<float> &key)
   return n;
 }
 
+/* Whether a brush thins (or fades) its line toward its end by a taper. */
+static bool line_end_tapers(const BrushSettings &b, float half, float ps, const std::vector<Piece> &pieces)
+{
+  if (!std::any_of(b.dynamics.of.begin(), b.dynamics.of.end(),
+                   [](const BrushDynamics &d) { return d[BrushInput::Taper].on; }))
+  {
+    return false;
+  }
+  float total = 0.0f, in = 0.0f, out = 0.0f, fade = 0.0f;
+  std::vector<float> lengths;
+  for (const Piece &p : pieces) {
+    lengths.push_back(piece_length(p));
+    total += lengths.back();
+  }
+  taper_lengths(b, half / ps, ps, total, lengths, in, out, fade);
+  return out > 0.0f;
+}
+
+/* An open line whose last point is pulled out further than the line stretches is laid as though its setup line went on that
+ * far, as it would be with the point moved there on the setup frame: its End Taper runs to the new end (carried from the old
+ * one, the thinned tip was dragged out into a thread), and a Stretched tip's strip goes on (its last picture was pulled long).
+ * A line only stretched or bent is laid as it was. */
+static void setup_end_follow(const LinePieces &now, LinePieces &setup, const BrushSettings &settings, float half, float ps)
+{
+  const size_t n = setup.pieces.size();
+  const bool strip = settings.ribbon && settings.name != BRUSH_ROUND_TIP;
+  const BrushAnimStamps method = brush_anim_stamps(settings);
+  if (n < 2 || now.closed || setup.closed || n != now.pieces.size() ||
+      (!strip && method != BrushAnimStamps::FadeIn && method != BrushAnimStamps::DrawIntoGaps))
+  {
+    return;
+  }
+  const Piece &shown = now.pieces.back();
+  Piece &last = setup.pieces.back();
+  const float width = std::max(2.0f * half / ps, 1.0f), was = piece_length(last), is = piece_length(shown);
+  if (is - was <= 0.25f * width) {
+    return;
+  }
+  /* How much the line stretches there: all of it, or the part just before the last piece where that does more. */
+  float laid = 0.0f, drawn = 0.0f, stretch = 1.0f;
+  bool near = false;
+  for (size_t i = n - 1; i-- > 0;) {
+    laid += piece_length(setup.pieces[i]);
+    drawn += piece_length(now.pieces[i]);
+    if (!near && laid >= width) {
+      near = true;
+      stretch = std::max(stretch, drawn / laid);
+    }
+  }
+  if (!(laid > 0.0f)) {
+    return;
+  }
+  stretch = std::max(stretch, drawn / laid);
+  if (stretch < 1.0f + 1e-3f) {
+    stretch = 1.0f;
+  }
+  /* Eased in over most of the line's width, so nothing jumps as the point leaves. */
+  const float share = smooth01(((is / stretch - was) / width - 0.25f) / 0.75f);
+  if (share <= 0.0f || (!strip && !line_end_tapers(settings, half, ps, setup.pieces))) {
+    return;
+  }
+  /* The piece as shown, from the setup one's start and setting out its way. */
+  const auto way = [](const Piece &p) {
+    for (const float2 to : {p.c1, p.c2, p.b.pos}) {
+      if (distance(p.a.pos, to) > 1e-4f) {
+        return (to - p.a.pos) / distance(p.a.pos, to);
+      }
+    }
+    return float2(1.0f, 0.0f);
+  };
+  const float2 from = way(shown), to = was > 1e-4f ? way(last) : from;
+  const float c = dot(from, to) / stretch, sn = (from.x * to.y - from.y * to.x) / stretch;
+  const auto put = [&](float2 &at, float2 p) {
+    const float2 d = p - shown.a.pos;
+    at = at + (last.a.pos + float2(d.x * c - d.y * sn, d.x * sn + d.y * c) - at) * share;
+  };
+  put(last.c1, shown.c1);
+  put(last.c2, shown.c2);
+  put(last.b.pos, shown.b.pos);
+}
+
 static bool line_laid_stamps(const VectorDrawing &shown, const Shape &shown_shape, const VectorDrawing *rest,
                              const Shape *rest_shape, const BrushSettings &settings,
                              const std::vector<BrushImage> &images, Color main, Color sub, float ps, uint32_t seed,
@@ -7418,8 +7499,11 @@ static bool line_laid_stamps(const VectorDrawing &shown, const Shape &shown_shap
   const bool along = brush_anim_stamps(settings) == BrushAnimStamps::Along;
   r.carried = !along && rest && rest_shape && line_pieces(*rest, *rest_shape, ps, r.setup) &&
               r.setup.pieces.size() == r.now.pieces.size();
-  const LinePieces &laid_on = r.laid_on();
   const float half = r.half = shown_shape.style.line_width * 0.5f;
+  if (r.carried && !memo) {
+    setup_end_follow(r.now, r.setup, settings, half, ps);
+  }
+  const LinePieces &laid_on = r.laid_on();
   /* Laid from the line's End or Middle (an open one, laid whole: a line being drawn grows from its start). */
   const int from = r.from = along && !r.now.closed && !memo ? settings.anim_from : int(BrushAnimFrom::Start);
 

@@ -166,6 +166,13 @@ bool document_sync_materials(Document &doc)
       changed = true;
       return;
     }
+    if (shape_colors_keyed(shape)) {
+      /* Its colours were keyed before it was linked: the look is the material's from here on, not what a key has it at. */
+      shape_color_keys_drop(shape);
+      changed = changed || !(shape.style == m->style);
+      shape.style = m->style;
+      return;
+    }
     if (!(shape.style == m->style) && !edits.contains(m->id)) {
       edits[m->id] = shape.style;
     }

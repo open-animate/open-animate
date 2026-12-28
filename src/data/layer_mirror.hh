@@ -88,10 +88,13 @@ void document_mirror_looks(Document &doc, const Document &previous);
  * image curve's end; a new shape over existing curves (Fill) is made over the image segments. In the
  * partner of a sided layer, else in the same layer across its axis; never twice (an image already
  * there, as Duplicate makes, is left). */
-void document_mirror_new_geometry(Document &doc, const Document &previous);
+/* (`into_setup`: edits on this frame go into the setup, edits_go_into_setup.) */
+void document_mirror_new_geometry(Document &doc, const Document &previous, bool into_setup);
 /* The same for one layer (Mirror X on), compared with `previous`, the layer as it was: what a line drawn gets as the pen
- * lifts. False with nothing to mirror it onto. */
-bool layer_mirror_new_geometry(Document &doc, uint64_t layer, const Layer &previous);
+ * lifts. `partner_points`: how many points its other side had then (-1: as many as now). False with nothing to mirror it
+ * onto. */
+bool layer_mirror_new_geometry(Document &doc, uint64_t layer, const Layer &previous, bool into_setup,
+                               int partner_points = -1);
 /* What was just drawn or cut on `layer` of `doc` is on both its sides already: the next document_mirror_new_geometry leaves
  * it be. */
 void document_mirror_new_done(const Document &doc, uint64_t layer);

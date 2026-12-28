@@ -1,6 +1,6 @@
-"""What is set for new keys (a Hold, an interval, a Cycle) is for the next keys made: poses made already play as they did,
+"""What is set for new keys (a Hold, an interval) is for the next keys made: poses made already play as they did,
 from an action bone, a fix and in an action opened. And a driver keeps a deform's Strength, a point's width and the like in
-their range; a live copy of what can't be one is refused.
+their range; a live copy of what can't be one is refused. New keys can't be set to Cycle, which is for the last key of a channel.
 
 Run with:  OpenAnimate --background --python tests/test_new_key_settings_stay_new.py
 """
@@ -11,7 +11,7 @@ import oanim
 
 ops, layers, doc = oanim.ops, oanim.data.layers, oanim.data.document
 FIN, NO = {"FINISHED"}, {"CANCELLED"}
-SETTINGS = ({"interp": "CYCLE"}, {"hold": "3"}, {"interval": "4"})
+SETTINGS = ({"hold": "3"}, {"interval": "4"})
 
 
 def go(frame):
@@ -191,5 +191,35 @@ for make in (ops.layer.new_raster, ops.layer.new_gradient):
     assert make() == FIN
     count = len(list(layers.all()))
     assert ops.layer.make_reference() == NO and len(list(layers.all())) == count, make
+
+# --- New keys can't be Cycles: one added between others would loop from its own frame ---------------------------------------
+scene(False)
+new_keys(interp="LINEAR")
+
+
+def arm_keys():
+    return {k["frame"]: k["interp"] for k in rig().keyframes('bones["arm"].angle')}
+
+
+for frame, turn in ((5, .3), (10, .6)):
+    go(frame)
+    rig().bone_set("arm", angle=turn)
+go(0)
+ops.anim.keys_deselect_all()
+assert ops.anim.keys_interpolation_set(interp="CYCLE") == NO
+assert "Cycle" in oanim.wm.banner_report()[3], oanim.wm.banner_report()
+go(7)
+rig().bone_set("arm", angle=1.)
+go(0)
+assert arm_keys()[7] == "LINEAR", ("what was set stays", arm_keys())
+# A key there already can be one; what new keys take from it is the rest of its settings.
+assert ops.anim.keys_select(layers=str(rig().id), frame_start="10", frame_end="10") == FIN
+assert ops.anim.keys_interpolation_set(interp="CYCLE") == FIN and arm_keys()[10] == "CYCLE"
+assert ops.anim.interpolation_use_for_new_keys() == FIN
+go(3)
+rig().bone_set("arm", angle=.7)
+go(0)
+assert arm_keys()[3] == "SMOOTH", arm_keys()
+plain()
 
 print("new key settings: ok")

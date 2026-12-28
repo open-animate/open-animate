@@ -402,6 +402,7 @@ static void select_operators_register()
           layer_touch(layer);
           return OpStatus::Finished;
         });
+    ot.flag |= OPTYPE_DRAWS;
     OpProperty sample;
     sample.name = "sample";
     sample.label = "Sample";

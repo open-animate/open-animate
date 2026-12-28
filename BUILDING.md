@@ -132,6 +132,18 @@ python tools/package_windows.py --folder   # only the folder they are made from
 It gathers the app with its own Python, checks that it starts and that no file names a folder of your computer.
 Versions install side by side (0.1 and 0.2); 0.1.1 takes 0.1.0's place.
 
+## The Microsoft Store's package
+
+```
+python tools/package_store.py         # the package (MSIX), in build/package
+python tools/package_store.py --try   # and runs it as an installed one, which needs Developer Mode
+```
+
+The same app as the installer's, made with the Windows SDK. The Store signs it, so by itself it can't be installed. Its
+version starts one higher (0.1.0 is 1.1.0.0), as the Store takes none that starts with 0. That copy keeps its settings in
+its package's folder, `%LOCALAPPDATA%\Packages\OpenAnimate.OpenAnimate_...\LocalState\OpenAnimate`, and at its first start
+takes over those of one installed from elsewhere.
+
 ## The AppImage (Linux)
 
 Its FFmpeg is built first, a small one with only what the app uses (the system's brings some hundred libraries). With

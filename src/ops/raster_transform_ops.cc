@@ -36,6 +36,40 @@ float2 raster_pixels_to_layer(const Document &doc, uint64_t layer, float2 pixels
   return layer_world_transform(doc, layer).inverted().apply_vector({pixels.x * mp, -pixels.y * mp});
 }
 
+float layer_turn_sign(const Document &doc, uint64_t layer)
+{
+  const Transform2D m = layer_world_transform(doc, layer);
+  return m.a * m.d - m.b * m.c < 0.0f ? -1.0f : 1.0f;
+}
+
+float layer_canvas_axis(const Document &doc, uint64_t layer, bool vertical)
+{
+  const float2 way = layer_world_transform(doc, layer)
+                         .inverted()
+                         .apply_vector(vertical ? float2(0.0f, 1.0f) : float2(1.0f, 0.0f));
+  const float angle = vertical ? std::atan2(-way.x, way.y) : std::atan2(way.y, way.x);
+  const float turned = std::remainder(angle, PI);
+  /* (A layer that isn't turned, however it was made: exactly none.) */
+  return std::fabs(turned) < 1e-5f ? 0.0f : turned;
+}
+
+bool layer_canvas_flip_leans(const Document &doc, uint64_t layer, bool vertical, Transform2D &r_map)
+{
+  Transform2D world = layer_world_transform(doc, layer);
+  world.tx = world.ty = 0.0f;
+  const Transform2D m = world.inverted() * Transform2D::scaling(vertical ? float2(1.0f, -1.0f) : float2(-1.0f, 1.0f)) * world;
+  /* A plain flip keeps lengths and right angles (a layer squashed flat has no flip at all). */
+  constexpr float EVEN = 1e-4f;
+  const float across = m.a * m.a + m.b * m.b, up = m.c * m.c + m.d * m.d, between = m.a * m.c + m.b * m.d;
+  if (!std::isfinite(across + up + between) || std::fabs(m.a * m.d - m.b * m.c + 1.0f) > 0.01f ||
+      (std::fabs(across - 1.0f) < EVEN && std::fabs(up - 1.0f) < EVEN && std::fabs(between) < EVEN))
+  {
+    return false;
+  }
+  r_map = m;
+  return true;
+}
+
 float2 raster_layer_to_pixels(const Document &doc, uint64_t layer, float2 v)
 {
   const float mp = std::max(raster_mask_pixel_size(doc), 1e-9f);
@@ -126,6 +160,22 @@ static Transform2D about(float2 o, float axes, const Transform2D &m)
          Transform2D::translate(-o);
 }
 
+/* The box as it stands ready to lean with what is done next (shown bent, as a Distort's): an upright one starts a step of
+ * its own, so its corners are the box's. */
+static void box_leans(PixelTransform &t)
+{
+  if (pixel_transform_bent(t) == nullptr) {
+    PixelStep s;
+    s.turn = t.box_angle;
+    float2 lo, hi;
+    pixel_transform_bounds(t, s.turn, lo, hi);
+    s.cage.reset(lo, hi, 1);
+    s.bent = true;
+    t.steps.push_back(std::move(s));
+    t.axes = 0.0f;
+  }
+}
+
 static OpProperty pixels_property(const char *name, const char *label, const char *description)
 {
   return op_float_property(name, label, description, "0", -100000.0f, 100000.0f, 1.0f);
@@ -147,10 +197,10 @@ static void change_operators_register()
   {
     OperatorType ot = transform_op(
         "raster.transform_rotate", "Rotate",
-        "Turn the pixels in the box",
+        "Turn the pixels in the box, as the canvas shows them",
         [](Context &C) {
           return changed(C, [&](PixelTransform &t) {
-            const float a = rad(op_arg_float(C, "angle", 0.0f));
+            const float a = rad(op_arg_float(C, "angle", 0.0f)) * layer_turn_sign(*C.document, t.layer);
             const float2 p = arg_place(C, "pivot_x", "pivot_y", pixel_transform_pivot(t));
             const bool bent = pixel_transform_bent(t) != nullptr;
             pixel_transform_affine(t, about(p, 0.0f, Transform2D::rotate(a)));
@@ -196,19 +246,9 @@ static void change_operators_register()
             const bool along_x = op_arg(C, "along", "X") != "Y";
             const Transform2D shear = along_x ? Transform2D{1.0f, 0.0f, k, 1.0f, 0.0f, 0.0f}
                                               : Transform2D{1.0f, k, 0.0f, 1.0f, 0.0f, 0.0f};
-            /* The box leans with what it shears and stays leaning (shown bent, as a Distort's): an upright one
-             * starts a step of its own on the box as it stands, so its corners are the box's. */
-            if (pixel_transform_bent(t) == nullptr) {
-              PixelStep s;
-              s.turn = t.box_angle;
-              float2 lo, hi;
-              pixel_transform_bounds(t, s.turn, lo, hi);
-              s.cage.reset(lo, hi, 1);
-              t.steps.push_back(std::move(s));
-              t.axes = 0.0f;
-            }
+            /* The box leans with what it shears and stays leaning. */
+            box_leans(t);
             pixel_transform_affine(t, about(o, axes, shear));
-            t.steps.back().bent = true;
             return true;
           });
         });
@@ -217,13 +257,31 @@ static void change_operators_register()
   }
   {
     OperatorType ot = transform_op(
-        "raster.transform_flip", "Flip", "Flip the pixels in the box about the pivot, along the box's axes",
+        "raster.transform_flip", "Flip", "Flip the pixels in the box about the pivot, as the canvas shows them",
         [](Context &C) {
           return changed(C, [&](PixelTransform &t) {
             const bool vertical = op_arg(C, "axis", "HORIZONTAL") == "VERTICAL";
             const float2 p = arg_place(C, "pivot_x", "pivot_y", pixel_transform_pivot(t));
-            pixel_transform_affine(t, about(p, box_axes(t), Transform2D::scaling(vertical ? float2(1, -1)
-                                                                                           : float2(-1, 1))));
+            Transform2D leaning;
+            if (layer_canvas_flip_leans(*C.document, t.layer, vertical, leaning)) {
+              /* The box leans with it, its axes along the side that was its lower one. */
+              const float axes = box_axes(t);
+              box_leans(t);
+              pixel_transform_affine(t, about(p, 0.0f, leaning));
+              const float2 along = leaning.apply_vector({std::cos(axes), std::sin(axes)});
+              t.axes = std::remainder(std::atan2(along.y, along.x) - t.box_angle, PI);
+              return true;
+            }
+            const float axis = layer_canvas_axis(*C.document, t.layer, vertical), was = box_axes(t);
+            pixel_transform_affine(t, about(p, axis, Transform2D::scaling(vertical ? float2(1, -1) : float2(-1, 1))));
+            /* A turned box leans the other way with what it holds, so it stays round it. */
+            const float now = std::remainder(2.0f * axis - was, PI);
+            if (pixel_transform_bent(t)) {
+              t.axes = std::remainder(now - t.box_angle, 2.0f * PI);
+            }
+            else {
+              t.box_angle = now;
+            }
             return true;
           });
         });

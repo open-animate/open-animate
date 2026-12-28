@@ -2,6 +2,7 @@
  * saving, putting back and deleting presets, the presets popup, and F / Shift F to size the line. */
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -1044,8 +1045,8 @@ void draw_operators_register()
     OperatorType ot;
     ot.idname = "draw.stroke_finish";
     ot.name = "Draw";
-    ot.description = "Add the line the pen just drew";
-    ot.flag = OPTYPE_UNDO;
+    ot.description = "Add the line the pen just drew. Adjusted after, it keeps the brush and colours it was drawn with";
+    ot.flag = OPTYPE_UNDO | OPTYPE_DRAWS;
     ot.poll = [](Context &C) { return C.document != nullptr; };
     ot.exec = stroke_finish_exec;
     ot.props = trim_props();
@@ -1140,8 +1141,9 @@ void draw_operators_register()
     OperatorType ot;
     ot.idname = "draw.quick_shape";
     ot.name = "Hold to Shape";
-    ot.description = "Draw a straight line or an ellipse on the active drawing";
-    ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+    ot.description = "Draw a straight line or an ellipse on the active drawing. Adjusted after, it keeps the brush and "
+                     "colours it was drawn with";
+    ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_DRAWS;
     ot.poll = [](Context &C) { return C.document != nullptr; };
     ot.exec = quick_shape_exec;
     OpProperty round;

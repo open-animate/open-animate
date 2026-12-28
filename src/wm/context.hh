@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -846,6 +847,8 @@ struct WindowManager {
    * window asks whether to save first; it then runs again with confirmed=1. */
   std::string confirm_operator;
   OpArgs confirm_args;
+  /* What goes on once a save that waits there is done (quitting, say). */
+  std::function<void()> confirm_then;
 };
 
 struct Context {
@@ -861,6 +864,8 @@ struct Context {
   std::string text_name;
   /* Arguments of the operator running now. */
   const OpArgs *op_args = nullptr;
+  /* A script runs the operator, not a key, a click or a menu. */
+  bool by_script = false;
   /* Values the running operator chose for options it wasn't given (see op_arg_used). */
   OpArgs *op_args_used = nullptr;
   /* The undo step's name, set by an operator that says what it did ("Hand In Front Of Torso");

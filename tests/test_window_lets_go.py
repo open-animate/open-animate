@@ -154,6 +154,22 @@ def in_a_window():
             click(x, 523)
         assert len(steps()) == before and not [m for m in find(saved(), "midpoint") if m != 0.5], (steps(), find(saved(), "midpoint"))
 
+        # --- A taper's length dragged and let go of with Esc or a right click: the taper goes on changing nothing
+        go("ops.wm.read_homefile(confirmed='1')\nops.layer.new()\nops.wm.tool_draw(mode='FREEHAND')\n"
+           "ops.draw.preset_load(name='Ink')\n"
+           "ops.draw.stroke(samples=';'.join('%f,%f,.9,%f' % (-1 + i * .04, .05 * (i % 5), i * .01) for i in range(30)), pixel='0.01')\n"
+           "ops.wm.tool_select()\nops.mesh.select_all()\n_oanim.brush_settings_advanced_set(True)\nwm.brush_settings_open()", 0.6)
+        click(545, 275)
+        time.sleep(0.3)
+        for y in (333, 359):
+            for end in ("Escape", "right", ""):
+                before, was = len(steps()), find(saved(), "dynamics")
+                drag((930, y), (60, 0), end)
+                now = find(saved(), "dynamics")
+                assert (len(steps()) == before and now == was) == bool(end), (y, end, steps(), was, now)
+            go("ops.ed.undo()", 0.3)
+        key("Escape")
+
         # --- A brush dragged in its list and let go of by Esc or a right click; its Delete question closed by Esc
         go("ops.wm.read_homefile(confirmed='1')\nops.wm.tool_draw(mode='FREEHAND')\n"
            "ops.brush.preset_load(preset='Pencil', library='1', target='TOOL')\n_oanim.brush_settings_open(True, True)", 0.9)

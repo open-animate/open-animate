@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "core/math.hh"
+
 namespace oanim {
 
 enum class PickChannel { Hue, Saturation, Value, Red, Green, Blue, Lightness, LabA, LabB, Alpha };
@@ -44,6 +46,10 @@ std::array<double, 3> color_hsv_to_rgb(double h, double s, double v);
 std::array<double, 3> color_rgb_to_lab(const std::array<double, 3> &rgb);
 /* Past 0 to 1 where a screen can't show it. */
 std::array<double, 3> color_lab_to_rgb(const std::array<double, 3> &lab);
+
+/* What the colour `own` of something else picked becomes as the one shown goes from `was` to `now`: with only its Alpha changed,
+ * each keeps its colour. The same colour given again is given to them all, but by its Alpha alone (`alpha_only`). */
+Color color_taken(const Color &own, const Color &was, const Color &now, bool alpha_only = false);
 
 /* The last colours picked, as hex, newest first, each once. */
 inline constexpr size_t RECENT_COLORS = 12;

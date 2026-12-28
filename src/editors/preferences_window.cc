@@ -27,6 +27,7 @@
 #include "assets/theme_import.hh"
 #include "core/log.hh"
 #include "editors/brush_editor.hh"
+#include "editors/color_picker.hh"
 #include "editors/ui.hh"
 #include "ops/file_ops.hh"
 #include "ops/operator.hh"
@@ -668,6 +669,53 @@ float readable_mark_width(UiColor color)
          st.ItemSpacing.x * 2.0f;
 }
 
+/* Fix: the colour made readable on all it is drawn on; one drawn on both light and dark can't be, and that is said. Left as it was
+ * where that would make it, or a colour that follows it, harder to read somewhere. */
+void colour_make_readable(Context &C, UiColor color)
+{
+  theme_shades_apply();
+  const std::vector<ThemeReadable> before = theme_check();
+  const auto named = preferences().theme.named;
+  if (!colour_rule_set(C, color, ui_readable_fix_rule(color, preferences().theme))) {
+    return;
+  }
+  theme_shades_apply();
+  const std::vector<ThemeReadable> after = theme_check();
+  const std::string name = ui_color_name(color);
+  for (size_t i = 0; i < after.size() && i < before.size(); i++) {
+    const ThemeReadable &r = after[i];
+    if (!r.passes && r.contrast < before[i].contrast - 0.01f) {
+      preferences().theme.named = named;
+      theme_shades_apply();
+      theme_changed(C);
+      preferences_save();
+      report(ReportType::Info, name + " is left as it was: made readable, " +
+                                   (r.pair->fore == color ? "it" : std::string(ui_color_name(r.pair->fore))) +
+                                   " would be harder to read on " + r.pair->back + ". Change one of those");
+      return;
+    }
+  }
+  for (const ThemeReadable &r : after) {
+    if (r.pair->fore == color && !r.passes) {
+      report(ReportType::Info, name + " can't be made readable on " + r.pair->back +
+                                   " and on the others it is drawn on: change one of those");
+      return;
+    }
+  }
+}
+
+/* Fix All: what still fails as each one's turn comes. */
+void colours_make_readable(Context &C)
+{
+  std::vector<UiColor> done;
+  for (const UiReadablePair &pair : ui_readable_pairs()) {
+    if (!theme_readable(pair).passes && std::find(done.begin(), done.end(), pair.fore) == done.end()) {
+      done.push_back(pair.fore);
+      colour_make_readable(C, pair.fore);
+    }
+  }
+}
+
 void readable_mark(Context &C, UiColor color)
 {
   const UiReadablePair *pair = ui_readable_pair(color);
@@ -690,7 +738,7 @@ void readable_mark(Context &C, UiColor color)
   }
   ImGui::SameLine();
   if (ui_button(("Fix##fix_" + std::string(ui_color_name(color))).c_str())) {
-    colour_rule_set(C, color, ui_readable_fix_rule(color, preferences().theme));
+    colour_make_readable(C, color);
   }
 }
 
@@ -762,7 +810,7 @@ Row named_colour_row(Context &C, const std::string &label, UiColor color, const 
     theme_changed(*ctx);
     preferences_save();
   };
-  r.draw = [label, name, color, ctx](const Row &row) {
+  r.draw = [label, name, color, own, ctx](const Row &row) {
     ui_row_label(label.c_str());
     ThemeColors &t = preferences().theme;
     float rgba[4];
@@ -770,8 +818,22 @@ Row named_colour_row(Context &C, const std::string &label, UiColor color, const 
     rgba[3] = float(ui_alpha(color)) / 255.0f;
     bool finished = false;
     ImGui::SetNextItemWidth(-1.0f);
-    if (ui_color_edit(("##" + name).c_str(), rgba, true, &finished, readable_mark_width(color))) {
-      t.named[name] = color_hex({rgba_to_rgb(rgba), int(std::lround(std::clamp(rgba[3], 0.0f, 1.0f) * 255.0f))});
+    const bool changed = ui_color_edit(("##" + name).c_str(), rgba, true, &finished, readable_mark_width(color));
+    /* What the theme said of it as the edit began (nothing, where it follows): given up, it says that again. */
+    static std::string was;
+    if (ui_color_edit_began()) {
+      was = own(t);
+    }
+    if (changed) {
+      if (!ui_color_edit_given_back()) {
+        t.named[name] = color_hex({rgba_to_rgb(rgba), int(std::lround(std::clamp(rgba[3], 0.0f, 1.0f) * 255.0f))});
+      }
+      else if (was.empty()) {
+        t.named.erase(name);
+      }
+      else {
+        t.named[name] = was;
+      }
       theme_changed(*ctx);
     }
     tip_for(row);
@@ -2982,7 +3044,9 @@ std::vector<Section> sections_build(Context &C)
         const float button = ImGui::GetFrameHeight();
         std::string shown = autosave_dir();
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - button - 2.0f);
-        if (ui_input_text("##autosave_dir", &shown, ImGuiInputTextFlags_EnterReturnsTrue)) {
+        const bool entered = ui_input_text("##autosave_dir", &shown, ImGuiInputTextFlags_EnterReturnsTrue);
+        /* Left with Tab or a click elsewhere it is taken too, as every field here (Esc puts it back). */
+        if ((entered || ImGui::IsItemDeactivatedAfterEdit()) && shown != autosave_dir()) {
           preferences().auto_save_dir = shown;
           preferences_save();
         }
@@ -3397,7 +3461,18 @@ void history_restore(Context &C, const std::string &step)
 /* `at_once`: a change waiting to settle (typing, the wheel) is a step now. */
 void history_update(bool at_once = false)
 {
-  if (g.previewing || ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+  /* Another field, button or swatch taken up: what was changed before it is a step now, or the next change would be in it
+   * too. (Not in a picker, whose sliders all pick the one colour.) */
+  static ImGuiID held = 0;
+  const ImGuiID active = ImGui::GetActiveID();
+  const bool next = active != 0 && active != held && !color_picker_is_open();
+  held = active != 0 ? active : held;
+  if (g.previewing || (!next && ImGui::IsMouseDown(ImGuiMouseButton_Left))) {
+    return;
+  }
+  at_once |= next;
+  /* (A colour still being picked, or a code being typed, isn't a change yet: Esc may give it up.) */
+  if (!at_once && (color_picker_is_open() || ImGui::IsAnyItemActive())) {
     return;
   }
   const std::string now = snapshot();
@@ -3738,11 +3813,7 @@ void check_theme_popup(Context &C)
   if (failing > 0) {
     ImGui::SameLine();
     if (ui_button("Fix All")) {
-      for (const ThemeReadable &r : checks) {
-        if (!r.passes) {
-          colour_rule_set(C, r.pair->fore, ui_readable_fix_rule(r.pair->fore, preferences().theme));
-        }
-      }
+      colours_make_readable(C);
     }
   }
   ImGui::BeginChild("##check_rows", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
@@ -3785,7 +3856,7 @@ void check_theme_popup(Context &C)
                          double(r.contrast), double(r.pair->ratio));
       ImGui::SameLine();
       if (ui_button("Fix")) {
-        colour_rule_set(C, r.pair->fore, ui_readable_fix_rule(r.pair->fore, preferences().theme));
+        colour_make_readable(C, r.pair->fore);
       }
     }
     ImGui::PopID();
@@ -4002,7 +4073,7 @@ void row_menu(Context &C, std::vector<Section> &sections)
         colour_rule_set(C, color, pasted);
       }
       if (ui_readable_pair(color) && ui_menu_item("Make Readable")) {
-        colour_rule_set(C, color, ui_readable_fix_rule(color, preferences().theme));
+        colour_make_readable(C, color);
       }
       if (ui_menu_item("Set Matching...")) {
         const std::string name = ui_color_name(color);
@@ -4356,6 +4427,17 @@ void inspect_button()
 
 }  // namespace
 
+void preferences_theme_fix(Context &C, const std::string &color)
+{
+  UiColor c;
+  if (color.empty()) {
+    colours_make_readable(C);
+  }
+  else if (ui_color_find(color, &c)) {
+    colour_make_readable(C, c);
+  }
+}
+
 void preferences_colour_tools_show(int all_view, const std::string &popup)
 {
   g.all_view = std::clamp(all_view, 0, 1);
@@ -4528,9 +4610,7 @@ void preferences_window_draw(Context &C, bool *open)
     g.search.clear();
     prefs.preferences_section = "themes";
   }
-  const ImGuiViewport *main = ImGui::GetMainViewport();
-  ImGui::SetNextWindowSize(ImVec2(ui_space(760.0f), ui_space(560.0f)), ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowPos(main->GetCenter(), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+  ui_window_first_place(ImVec2(ui_space(760.0f), ui_space(560.0f)));
   if (!ImGui::Begin("Preferences", open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking)) {
     ImGui::End();
     g.hovered = g.focused = false;
@@ -4609,7 +4689,8 @@ void preferences_window_draw(Context &C, bool *open)
         dl->AddRectFilled(at, ImVec2(at.x + w, at.y + h),
                           ImGui::GetColorU32(on ? ImGuiCol_ButtonActive : ImGuiCol_ButtonHovered), 3.0f);
       }
-      const ImU32 text = ImGui::GetColorU32(filtering && hits == 0 ? ImGuiCol_TextDisabled : ImGuiCol_Text);
+      const ImU32 text = on ? ui_col(UiColor::AccentButtonsOn) :
+                            ImGui::GetColorU32(filtering && hits == 0 ? ImGuiCol_TextDisabled : ImGuiCol_Text);
       ui_icon_centered(dl, (std::string("prefs_") + s.id).c_str(), ImVec2(at.x + h * 0.6f, at.y + h * 0.5f),
                        std::round(ui_space(14.0f)), text);
       dl->AddText(ImVec2(at.x + h * 1.2f, at.y + (h - ImGui::GetFontSize()) * 0.5f), text, s.name);
@@ -4618,7 +4699,7 @@ void preferences_window_draw(Context &C, bool *open)
         std::snprintf(n, sizeof(n), "%d", hits);
         const float tw = ImGui::CalcTextSize(n).x;
         dl->AddText(ImVec2(at.x + w - tw - 6.0f, at.y + (h - ImGui::GetFontSize()) * 0.5f),
-                    ImGui::GetColorU32(ImGuiCol_TextDisabled), n);
+                    on ? text : ImGui::GetColorU32(ImGuiCol_TextDisabled), n);
       }
     }
     /* The menu at the bottom left. */

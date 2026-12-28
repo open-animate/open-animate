@@ -1,6 +1,7 @@
 """Attached To (a layer's Bones tab, with a regular Parent Bone): Body follows the whole bone (its squash and stretch
 too); Head or Tail follows only that end, the layer moving as a whole there, never squashed or skewed (a joint's round
-cap); Turn says how it turns there: With Bone, Halfway (with the connected bone meeting it there) or Never.
+cap); Turn says how it turns there: With Bone, Halfway (with the connected bone meeting it there) or Never. A flipped bone
+turns it over, as its Body does.
 
 Run with:  OpenAnimate --background --python tests/test_bone_attach.py
 """
@@ -179,6 +180,62 @@ doc.frame_current = 0
 assert ops.layer.parent_bone_set(bone="Pin") == {'FINISHED'}
 assert cap.parent_bone_attached_to == "BODY", "a pin's layer follows it whole again"
 assert attach("TAIL") == {'CANCELLED'}, "a pin has no head and tail apart"
+
+# --- A flipped bone, its own size keyed below 0 or its parent's: turned over as with Body, about the end it is on ---------
+def tilted():
+    """The cap's middle, and from it a mark on its right and one above."""
+    mid, right, top = mark()
+    return mid, (right[0] - mid[0], right[1] - mid[1]), (top[0] - mid[0], top[1] - mid[1])
+
+
+def side(p):
+    return p[1][0] * p[2][1] - p[1][1] * p[2][0]
+
+
+for flip in ((-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (1.0, 1.0)):
+    for on, angle in (("Upper", 0.4), ("Upper", 0.0), ("Fore", 0.7)):
+        seen = {}
+        for at, turn in (("BODY", None), ("HEAD", "BONE"), ("TAIL", "BONE"), ("TAIL", "NONE"), ("HEAD", "NONE")):
+            scene()
+            layers.active = cap
+            if on == "Fore":  # (what is flipped is the bone it hangs from)
+                assert ops.layer.parent_bone_set(bone="Fore", deform="LAYER") == {'FINISHED'}
+            if at != "BODY":
+                assert attach(at, turn) == {'FINISHED'}
+            doc.frame_current = 10
+            rig.bone_set("Upper", angle=0.4 if on == "Fore" else angle, scale=flip)
+            if on == "Fore":
+                rig.bone_set("Fore", angle=angle)
+            doc.frame_current = 0
+            assert side(tilted()) > 0
+            doc.frame_current = 10
+            seen[at, turn] = tilted()
+        body = seen["BODY", None]
+        over = flip[0] * flip[1] < 0
+        assert (side(body) < 0) == over, (flip, on, body)
+        for at in ("HEAD", "TAIL"):
+            for p, q in zip(seen[at, "BONE"][1:], body[1:]):
+                near(p, q, ("turned over as with Body", flip, on, angle, at))
+        for at in ("HEAD", "TAIL"):
+            assert (side(seen[at, "NONE"]) < 0) == over, (flip, on, at, "Never turns, but goes over")
+        if over and on == "Upper":
+            # (Across the bone or along it, with no turn: the bone lies along x.)
+            _, right, top = seen["TAIL", "NONE"]
+            near(right, (0.2, 0) if flip[0] < 0 else (-0.2, 0), ("Never", flip))
+            near(top, (0, -0.2) if flip[0] < 0 else (0, 0.2), ("Never", flip))
+
+# Halfway: over as well, half the bones' turns whichever way it was flipped, and the place on the tip.
+for flip in ((-1.0, 1.0), (1.0, -1.0)):
+    scene()
+    assert attach("TAIL", "HALF") == {'FINISHED'}
+    doc.frame_current = 10
+    rig.bone_set("Upper", angle=0.4, scale=flip)
+    mid, right, top = tilted()
+    tip = next(b for b in rig.bones if b["name"] == "Upper")["tail"]
+    near(mid, rig.to_document(tip), "on the tip")
+    assert side((mid, right, top)) < 0
+    way = 0.4 if flip[0] < 0 else 0.4 + math.pi
+    near(right, (0.2 * math.cos(way), 0.2 * math.sin(way)), ("Halfway between two that turned alike", flip))
 
 # --- Saved and opened ------------------------------------------------------------------------------------------------
 scene()

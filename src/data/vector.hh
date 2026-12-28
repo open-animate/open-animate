@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -1636,6 +1637,8 @@ struct Style {
   BrushSettings brush;
   bool operator==(const Style &) const = default;
 };
+/* A line's width, and what else of its brush is a length of its own, `by` times as big. */
+void style_lengths_scale(Style &style, float by);
 
 /* How a shape of several loops fills (holes, SVG's fill-rule). Loops: each loop filled on its own,
  * as shapes were before holes (and what files from then keep). Even-Odd: a loop inside another is a hole
@@ -1671,6 +1674,80 @@ struct ShapeEdge {
   int curve = 0;
   int segment = 0;
   bool operator==(const ShapeEdge &) const = default;
+};
+
+/* One number of a colour: 0 red, 1 green, 2 blue, 3 alpha. */
+inline float &color_part(Color &color, size_t part)
+{
+  return part == 0 ? color.r : part == 1 ? color.g : part == 2 ? color.b : color.a;
+}
+inline constexpr size_t COLOR_PARTS = 4;
+inline constexpr std::array<char, COLOR_PARTS> COLOR_PART_NAMES = {'r', 'g', 'b', 'a'};
+
+/* A colour's keys: a channel for each of its numbers, keyed, unkeyed, moved and shown together. Made once the colour is
+ * first keyed, as most shapes' never are: until then it is one empty pointer. Copied and compared by what it holds. */
+class ColorKeys {
+ public:
+  using Parts = std::array<Channel<float>, COLOR_PARTS>;
+
+  ColorKeys() = default;
+  ColorKeys(const ColorKeys &other) : parts_(other.blank() ? nullptr : std::make_unique<Parts>(*other.parts_)) {}
+  ColorKeys(ColorKeys &&) noexcept = default;
+  ColorKeys &operator=(const ColorKeys &other)
+  {
+    if (this != &other) {
+      parts_ = other.blank() ? nullptr : std::make_unique<Parts>(*other.parts_);
+    }
+    return *this;
+  }
+  ColorKeys &operator=(ColorKeys &&) noexcept = default;
+
+  bool made() const { return parts_ != nullptr; }
+  /* The channels, made if they aren't yet: `was` is the colour from before an edit not yet keyed, which the setup key
+   * takes. */
+  Parts &make(Color was)
+  {
+    if (blank()) {
+      if (!parts_) {
+        /* (Else in place: a channel already asked for stays where it is.) */
+        parts_ = std::make_unique<Parts>();
+      }
+      for (size_t i = 0; i < COLOR_PARTS; i++) {
+        Channel<float> &ch = (*parts_)[i];
+        ch = Channel<float>::by_hand();
+        ch.last = color_part(was, i);
+        ch.has_last = true;
+      }
+    }
+    return *parts_;
+  }
+  /* Only while made(). */
+  Channel<float> &operator[](size_t part) { return (*parts_)[part]; }
+  const Channel<float> &operator[](size_t part) const { return (*parts_)[part]; }
+  Channel<float> *begin() { return parts_ ? parts_->data() : nullptr; }
+  Channel<float> *end() { return parts_ ? parts_->data() + COLOR_PARTS : nullptr; }
+  const Channel<float> *begin() const { return parts_ ? parts_->data() : nullptr; }
+  const Channel<float> *end() const { return parts_ ? parts_->data() + COLOR_PARTS : nullptr; }
+  bool animated() const
+  {
+    return parts_ && std::any_of(parts_->begin(), parts_->end(), [](const Channel<float> &ch) { return ch.animated(); });
+  }
+  void clear() { parts_.reset(); }
+  /* Nothing in it to keep: no keys on any timeline, not pinned, nothing of an action's in the colour now. */
+  bool blank() const
+  {
+    return !parts_ || std::all_of(parts_->begin(), parts_->end(), [](const Channel<float> &ch) {
+      return ch.keys.empty() && ch.actions.empty() && ch.action_setup.empty() && !ch.pinned &&
+             ch.from_action_bones == 0.0f && ch.fix_between == 0.0f;
+    });
+  }
+  bool operator==(const ColorKeys &other) const
+  {
+    return blank() || other.blank() ? blank() == other.blank() : *parts_ == *other.parts_;
+  }
+
+ private:
+  std::unique_ptr<Parts> parts_;
 };
 
 struct Shape {
@@ -1717,6 +1794,17 @@ struct Shape {
    * never used. */
   bool use_parent_line = true;
   Channel<float> smoothing_keys;
+  /* Its Fill Color and Line Color (style.fill, style.line): keyed by hand first, and only while its look is its own (a
+   * material's look is the material's). */
+  ColorKeys fill_color_keys;
+  ColorKeys line_color_keys;
+  /* The two colours as last evaluated, for a colour first keyed after an edit: its setup key takes the one from before
+   * (Channel::last, which there is none of until then). Never saved, never compared. */
+  struct ColorsSeen {
+    Color fill, line;
+    bool known = false;
+    bool operator==(const ColorsSeen &) const { return true; }
+  } colors_seen;
   /* Its eye in the Shapes list: closed, it isn't drawn, picked, or (a sub shape) acting on its parent. */
   bool shown = true;
   /* Its line's random stream starts here (for a drawn line, a hash of its stroke's first sample, traced_seed; 0 for
@@ -1729,6 +1817,28 @@ struct Shape {
    * drawing_selected_shapes), so the viewport and the Properties shape list always agree. */
   bool operator==(const Shape &) const = default;
 };
+
+/* Calls f(keys, colour, is_fill) for a shape's two colours. */
+template<typename S, typename F> void shape_each_color(S &shape, F &&f)
+{
+  f(shape.fill_color_keys, shape.style.fill, true);
+  f(shape.line_color_keys, shape.style.line, false);
+}
+/* Whether either colour has keys, on any timeline (or is pinned). */
+inline bool shape_colors_keyed(const Shape &shape)
+{
+  return !shape.fill_color_keys.blank() || !shape.line_color_keys.blank();
+}
+/* Gives `to` the keys `from` has for its colours, with its look: a shape taking another's look whole. */
+inline void shape_color_keys_copy(Shape &to, const Shape &from)
+{
+  to.fill_color_keys = from.fill_color_keys;
+  to.line_color_keys = from.line_color_keys;
+}
+/* Its colours stay as they are now, with no keys. */
+void shape_color_keys_drop(Shape &shape);
+/* A colour of `shape` at the setup: frame 0's, where it has keys. */
+Color shape_setup_color(const Shape &shape, bool fill);
 
 /* A named set of points with a weight each, 0-1 (a point group): selection sets, and what
  * modifiers can be limited to. Points are kept by id, so it holds through edits. */
@@ -2274,6 +2384,12 @@ void drawing_splits_follow(VectorDrawing &drawing, const VectorDrawing &was, Sha
  * vertical one alone). The point at `point`'s mirror image in the setup pose, or -1 (a point on the axis has
  * none). */
 int drawing_find_mirror_point(const VectorDrawing &drawing, int point, bool x, bool y);
+/* Points of `drawing` in exactly the same place as `point` (two lines' ends, two boxes' corners) each have an image of
+ * their own where `other` (which may be the same drawing) has as many: `nearest` is the point found nearest `point`'s place
+ * in `other` (its place through `to`), and this is the one of those at that place that is `point`'s: the one whose
+ * neighbours are its neighbours' images (as near as `tolerance`), else in the order they come. */
+int drawing_image_among(const VectorDrawing &drawing, int point, const VectorDrawing &other, const Transform2D &to, int nearest,
+                        float tolerance);
 /* Gives `dst`'s curve points the alignment, curvature and (reflected) handles of the matching
  * curve points of `src`, its mirror image. */
 void drawing_mirror_handles(VectorDrawing &drawing, int src, int dst, bool x, bool y);

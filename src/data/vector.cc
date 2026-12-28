@@ -17,6 +17,25 @@
 
 namespace oanim {
 
+static void brush_lengths_scale(BrushSettings &brush, float by)
+{
+  for (float *length : {&brush.draw_size, &brush.taper_start_length, &brush.taper_end_length, &brush.fade_length}) {
+    *length *= by;
+  }
+  if (brush.particle_unit == int(BrushParticleUnit::Pixels)) {
+    brush.particle_size *= by;
+  }
+  for (BrushSettings &layer : brush.dual.tip) {
+    brush_lengths_scale(layer, by);
+  }
+}
+
+void style_lengths_scale(Style &style, float by)
+{
+  style.line_width *= by;
+  brush_lengths_scale(style.brush, by);
+}
+
 int Curve::segment_count() const
 {
   const int n = int(points.size());
@@ -906,8 +925,33 @@ VectorDrawing drawing_setup_pose(const VectorDrawing &drawing)
   }
   for (Shape &shape : setup.shapes) {
     shape.smoothing = setup_of(shape.smoothing_keys, shape.smoothing);
+    shape_each_color(shape, [](const ColorKeys &keys, Color &color, bool /*fill*/) {
+      for (size_t i = 0; i < COLOR_PARTS && keys.made(); i++) {
+        color_part(color, i) = keys[i].animated() ? keys[i].evaluate(0) : color_part(color, i);
+      }
+    });
   }
   return setup;
+}
+
+Color shape_setup_color(const Shape &shape, bool fill)
+{
+  Color color = fill ? shape.style.fill : shape.style.line;
+  const ColorKeys &keys = fill ? shape.fill_color_keys : shape.line_color_keys;
+  for (size_t i = 0; i < COLOR_PARTS && keys.made(); i++) {
+    color_part(color, i) = keys[i].animated() ? keys[i].evaluate(0) : color_part(color, i);
+  }
+  return color;
+}
+
+void shape_color_keys_drop(Shape &shape)
+{
+  shape_each_color(shape, [](ColorKeys &keys, Color &color, bool /*fill*/) {
+    for (size_t i = 0; i < COLOR_PARTS && keys.made(); i++) {
+      color_part(color, i) -= keys[i].from_action_bones + keys[i].fix_between;
+    }
+    keys.clear();
+  });
 }
 
 /* A line's edges in order from one end to the other (or round) where it runs through a point more than once: there it
@@ -1882,7 +1926,8 @@ int drawing_merge_points(VectorDrawing &drawing, const std::vector<std::vector<i
       }
     }
     curve.points = std::move(kept);
-    if (curve.closed && curve.points.size() < 3) {
+    /* (One that lost none, a two-point loop the fill tools make, stays as it is: see drawing_remove_points.) */
+    if (curve.closed && curve.points.size() < 3 && int(curve.points.size()) != n) {
       curve.closed = false;
     }
     if (int(curve.points.size()) != n) {
@@ -2015,6 +2060,7 @@ int drawing_extrude_branch(VectorDrawing &drawing, int point, const Style &style
     if (through(shape)) {
       line.name = shape.name;
       line.style = shape.style;
+      shape_color_keys_copy(line, shape);
       line.material = shape.material;
       break;
     }
@@ -3184,6 +3230,7 @@ static bool make_segment_between(VectorDrawing &drawing, int a, int b)
   Shape shape;
   if (look >= 0) {
     shape.style = drawing.shapes[size_t(look)].style;
+    shape_color_keys_copy(shape, drawing.shapes[size_t(look)]);
     shape.material = drawing.shapes[size_t(look)].material;
   }
   shape.name = "Line";
@@ -3275,6 +3322,11 @@ bool drawing_make_segment(VectorDrawing &drawing, int a, int b)
     float2 &h = out ? cp.handle_out : cp.handle_in;
     if (cp.handles_set && length(h) < 1e-6f) {
       h = (drawing.points[toward].pos - drawing.points[cp.point].pos) / 3.0f;
+      /* At rest too, as on frame 0: a key's turn from a handle of no length goes round from no way in particular, between
+       * the keys bulging to one side, and a mirrored line's other side otherwise. */
+      if (float2 &rest = out ? cp.setup_out : cp.setup_in; length(rest) < 1e-6f) {
+        rest = (point_setup_pos(drawing.points[toward]) - point_setup_pos(drawing.points[cp.point])) / 3.0f;
+      }
       /* An open curve's smooth end is aligned with nothing to line up (its far handle had no length). Leaning that
        * handle out of line with the other, it stays aligned no more: it is free as it shows, or the first drag of
        * either handle would swing the other into line. */
@@ -3935,12 +3987,14 @@ int drawing_shapes_join(VectorDrawing &drawing, uint64_t look, bool at_selected)
     merged.has_fill = fill_from >= 0;
     if (fill_from >= 0) {
       merged.style.fill = drawing.shapes[size_t(fill_from)].style.fill;
+      merged.fill_color_keys = drawing.shapes[size_t(fill_from)].fill_color_keys;
       merged.fill_rule = drawing.shapes[size_t(fill_from)].fill_rule;
     }
     merged.has_outline = line_from >= 0;
     if (line_from >= 0) {
       const Style &line = drawing.shapes[size_t(line_from)].style;
       merged.style.line = line.line;
+      merged.line_color_keys = drawing.shapes[size_t(line_from)].line_color_keys;
       merged.style.line_width = line.line_width;
       merged.style.brush = line.brush;
       merged.line_align = drawing.shapes[size_t(line_from)].line_align;
@@ -4177,6 +4231,7 @@ int drawing_fill_closed_lines(VectorDrawing &drawing, const std::vector<bool> &c
       if (all) {
         shape.has_fill = true;
         shape.style.fill = shape.style.line;
+        shape.fill_color_keys = shape.line_color_keys;
         filled++;
         break;
       }
@@ -5766,8 +5821,10 @@ void drawing_place_follow(const VectorDrawing &drawing, ShapeEdge edge, float t,
   curve_segment_bezier(drawing, curve, edge.segment, shown);
   if (!segment.a->weights.empty() || !segment.b->weights.empty()) {
     const float share = bezier_length_share(shown, t);
-    p.weights.clear();
-    point_weights_take(p, drawing.points, {{segment.from->point, 1.0f - share}, {segment.to->point, share}});
+    /* (Made apart: `p` can be a point of the drawing, and an end of this segment itself.) */
+    MeshPoint made;
+    point_weights_take(made, drawing.points, {{segment.from->point, 1.0f - share}, {segment.to->point, share}});
+    p.weights = std::move(made.weights);
   }
   if (segment.is_new() || !point_is_new(p)) {
     return;
@@ -5936,6 +5993,73 @@ void drawing_splits_follow(VectorDrawing &drawing, const VectorDrawing &was, Sha
   }
 }
 
+int drawing_image_among(const VectorDrawing &drawing, int point, const VectorDrawing &other, const Transform2D &to, int nearest,
+                        float tolerance)
+{
+  const auto at_place = [](const VectorDrawing &d, float2 at) {
+    const float eps = 1e-6f + 1e-6f * (std::fabs(at.x) + std::fabs(at.y));
+    std::vector<int> found;
+    for (int i = 0; i < int(d.points.size()); i++) {
+      if (distance(point_setup_pos(d.points[size_t(i)]), at) <= eps) {
+        found.push_back(i);
+      }
+    }
+    return found;
+  };
+  if (nearest < 0) {
+    return nearest;
+  }
+  const std::vector<int> theirs = at_place(other, point_setup_pos(other.points[size_t(nearest)]));
+  if (theirs.size() < 2) {
+    return nearest;
+  }
+  const std::vector<int> ours = at_place(drawing, point_setup_pos(drawing.points[size_t(point)]));
+  /* What each is joined to, ours through `to`. */
+  const auto around = [](const VectorDrawing &d, const std::vector<int> &points, const Transform2D &by) {
+    std::vector<std::vector<float2>> out(points.size());
+    for (const Curve &curve : d.curves) {
+      for (int s = 0; s < curve.segment_count(); s++) {
+        int a, b;
+        curve_segment_points(curve, s, &a, &b);
+        for (size_t i = 0; i < points.size(); i++) {
+          if (a == points[i] || b == points[i]) {
+            out[i].push_back(by.apply(point_setup_pos(d.points[size_t(a == points[i] ? b : a)])));
+          }
+        }
+      }
+    }
+    return out;
+  };
+  const std::vector<std::vector<float2>> our_ends = around(drawing, ours, to), their_ends = around(other, theirs, Transform2D());
+  struct Match {
+    int alike, ours, theirs;
+  };
+  std::vector<Match> matches;
+  for (size_t i = 0; i < ours.size(); i++) {
+    for (size_t j = 0; j < theirs.size(); j++) {
+      /* (Each of theirs for one of ours: a line that goes there and back ends at the same place twice.) */
+      std::vector<float2> left = their_ends[j];
+      const int alike = int(std::count_if(our_ends[i].begin(), our_ends[i].end(), [&](float2 e) {
+        const auto it = std::find_if(left.begin(), left.end(), [&](float2 o) { return distance(e, o) <= tolerance; });
+        return it != left.end() && (left.erase(it), true);
+      }));
+      matches.push_back({alike, int(i), int(j)});
+    }
+  }
+  std::stable_sort(matches.begin(), matches.end(), [](const Match &a, const Match &b) { return a.alike > b.alike; });
+  std::vector<bool> ours_done(ours.size(), false), theirs_done(theirs.size(), false);
+  for (const Match &m : matches) {
+    if (!ours_done[size_t(m.ours)] && !theirs_done[size_t(m.theirs)]) {
+      ours_done[size_t(m.ours)] = theirs_done[size_t(m.theirs)] = true;
+      if (ours[size_t(m.ours)] == point) {
+        return theirs[size_t(m.theirs)];
+      }
+    }
+  }
+  /* More of them here than there. */
+  return nearest;
+}
+
 int drawing_find_mirror_point(const VectorDrawing &drawing, int point, bool x, bool y)
 {
   const float2 here = point_setup_pos(drawing.points[point]);
@@ -5954,7 +6078,7 @@ int drawing_find_mirror_point(const VectorDrawing &drawing, int point, bool x, b
       nearest = d;
     }
   }
-  return image;
+  return drawing_image_among(drawing, point, drawing, Transform2D::scaling({x ? -1.0f : 1.0f, y ? -1.0f : 1.0f}), image, eps);
 }
 
 void drawing_mirror_handles(VectorDrawing &drawing, int src, int dst, bool x, bool y)
@@ -5970,42 +6094,58 @@ void drawing_mirror_handles(VectorDrawing &drawing, int src, int dst, bool x, bo
   const auto near = [&](int a, float2 b) {
     return a >= 0 && distance(point_setup_pos(drawing.points[a]), b) <= 1e-4f + 1e-4f * (std::fabs(b.x) + std::fabs(b.y));
   };
-  for (const Curve &curve : drawing.curves) {
-    for (int i = 0; i < int(curve.points.size()); i++) {
-      if (curve.points[i].point != src) {
-        continue;
-      }
-      const CurvePoint &from = curve.points[i];
-      const int prev = neighbour(curve, i, -1), next = neighbour(curve, i, 1);
-      for (Curve &other : drawing.curves) {
-        for (int j = 0; j < int(other.points.size()); j++) {
-          if (other.points[j].point != dst) {
-            continue;
+  /* The image's place in a line is the one with both the point's neighbours there mirrored; only where none has, one with
+   * either (the other moved apart, or not there). Of two lines along one another, or a line through one point twice, each
+   * takes its own. */
+  std::set<std::pair<int, int>> given, taken;
+  for (const bool both : {true, false}) {
+    for (int c = 0; c < int(drawing.curves.size()); c++) {
+      const Curve &curve = drawing.curves[size_t(c)];
+      for (int i = 0; i < int(curve.points.size()); i++) {
+        if (curve.points[i].point != src || given.count({c, i})) {
+          continue;
+        }
+        const CurvePoint from = curve.points[i];
+        const int prev = neighbour(curve, i, -1), next = neighbour(curve, i, 1);
+        const auto mirrored = [&](int a, int b) {
+          return a >= 0 && near(b, reflect2(point_setup_pos(drawing.points[a]), x, y));
+        };
+        for (int o = 0; o < int(drawing.curves.size()); o++) {
+          Curve &other = drawing.curves[size_t(o)];
+          for (int j = 0; j < int(other.points.size()); j++) {
+            if (other.points[j].point != dst || taken.count({o, j})) {
+              continue;
+            }
+            /* Same direction when the neighbours mirror onto the same sides, else swapped. */
+            const int oprev = neighbour(other, j, -1), onext = neighbour(other, j, 1);
+            const auto all = [&](int a, int b) { return (a < 0 && b < 0) || mirrored(a, b); };
+            bool swap;
+            if (both ? all(prev, oprev) && all(next, onext) : mirrored(prev, oprev)) {
+              swap = false;
+            }
+            else if (both ? all(prev, onext) && all(next, oprev) : mirrored(prev, onext)) {
+              swap = true;
+            }
+            else if (!both && mirrored(next, onext)) {
+              swap = false;
+            }
+            else if (!both && mirrored(next, oprev)) {
+              swap = true;
+            }
+            else {
+              continue;
+            }
+            if (both) {
+              given.insert({c, i});
+              taken.insert({o, j});
+            }
+            CurvePoint &to = other.points[j];
+            to.aligned = from.aligned;
+            to.handles_set = from.handles_set;
+            to.curvature = from.curvature;
+            to.handle_in = reflect2(swap ? from.handle_out : from.handle_in, x, y);
+            to.handle_out = reflect2(swap ? from.handle_in : from.handle_out, x, y);
           }
-          /* Same direction when the neighbours mirror onto the same sides, else swapped. */
-          const int oprev = neighbour(other, j, -1), onext = neighbour(other, j, 1);
-          bool swap;
-          if (prev >= 0 && near(oprev, reflect2(point_setup_pos(drawing.points[prev]), x, y))) {
-            swap = false;
-          }
-          else if (prev >= 0 && near(onext, reflect2(point_setup_pos(drawing.points[prev]), x, y))) {
-            swap = true;
-          }
-          else if (next >= 0 && near(onext, reflect2(point_setup_pos(drawing.points[next]), x, y))) {
-            swap = false;
-          }
-          else if (next >= 0 && near(oprev, reflect2(point_setup_pos(drawing.points[next]), x, y))) {
-            swap = true;
-          }
-          else {
-            continue;
-          }
-          CurvePoint &to = other.points[j];
-          to.aligned = from.aligned;
-          to.handles_set = from.handles_set;
-          to.curvature = from.curvature;
-          to.handle_in = reflect2(swap ? from.handle_out : from.handle_in, x, y);
-          to.handle_out = reflect2(swap ? from.handle_in : from.handle_out, x, y);
         }
       }
     }
@@ -6026,10 +6166,14 @@ std::vector<MirrorPair> drawing_mirror_pairs(const VectorDrawing &drawing, const
     if (distance(target, here) <= eps) {
       continue; /* On the axis: its own mirror. */
     }
-    /* The nearest no other point has: of two almost on top of each other, each moves its own. */
-    int image = -1;
+    /* Its own, or the nearest no other point has: of two almost on top of each other, each moves its own. */
+    int image = drawing_find_mirror_point(drawing, src, true, false);
+    if (image >= 0 && (drawing.points[size_t(image)].selected || taken[size_t(image)])) {
+      image = -1;
+    }
+    const bool own = image >= 0;
     float nearest = eps;
-    for (int j = 0; j < int(drawing.points.size()); j++) {
+    for (int j = 0; !own && j < int(drawing.points.size()); j++) {
       if (!drawing.points[j].selected && !taken[size_t(j)]) {
         if (const float d = distance(point_setup_pos(drawing.points[j]), target); d <= eps && (image < 0 || d < nearest)) {
           image = j;
@@ -6049,6 +6193,9 @@ void drawing_apply_mirror(VectorDrawing &drawing, const std::vector<MirrorPair> 
 {
   for (const MirrorPair &m : pairs) {
     drawing.points[m.dst].pos = reflect2(drawing.points[m.src].pos, m.x, m.y);
+  }
+  /* (All of them there first: in a drawing with no setup of its own, a point's neighbours are told by where they are.) */
+  for (const MirrorPair &m : pairs) {
     drawing_mirror_handles(drawing, m.src, m.dst, m.x, m.y);
   }
 }
@@ -6924,6 +7071,7 @@ int drawing_copy_shape_looks(const VectorDrawing &from, VectorDrawing &to, const
     shape.has_fill = look.has_fill;
     shape.has_outline = look.has_outline;
     shape.style = look.style;
+    shape_color_keys_copy(shape, look);
     shape.material = look.material;
     shape.material_last = look.material_last;
   }

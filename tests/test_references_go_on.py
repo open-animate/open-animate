@@ -731,14 +731,20 @@ def a_copy_mirrored_moves_as_its_mirror_image():
 
 
 def a_copy_that_bends_from_elsewhere_says_so():
-    """Weighted to bones and moved aside, a copy broken bends from where it is: it says so. Where its original is, not."""
-    for aside, how in ((True, "broken"), (False, "broken"), (True, "original deleted"), (False, "original deleted")):
+    """Weighted to bones and moved aside, a copy broken bends from where it is: it says so. Where its original is, not, nor
+    where the bones hold still."""
+    for aside, turned, how in ((True, True, "broken"), (False, True, "broken"), (True, False, "broken"),
+                               (True, True, "original deleted"), (False, True, "original deleted")):
         ops.wm.read_homefile(confirmed="1")
         add_bones(("a", (0, 0), (0, 1), ""), ("b", (0, 1), (0, 2), "a"))
         in_rig("ball", 0.5)
         layers.active = named("ball")
         named("ball").select_points(range(4))
         assert ops.weight.automatic(points="ALL") == FIN
+        if turned:
+            go(10)
+            named("rig").bone_set("b", angle=2.2)
+            go(0)
         pick("ball")
         assert ops.layer.make_reference() == FIN
         layers.active.name = "ref"
@@ -749,7 +755,35 @@ def a_copy_that_bends_from_elsewhere_says_so():
         pick("ref" if how == "broken" else "ball")
         assert (ops.layer.break_reference() if how == "broken" else ops.layer.delete()) == FIN
         now = wm.banner_report()
-        assert (now[0] != said and "bends with the bones" in now[3]) == aside, (how, now)
+        assert (now[0] != said and "moves with the bones" in now[3]) == (aside and turned), (how, now)
+    # One hung from a bone and driven aside: a driven place can't be keyed to be where it was, so it says so too. Keyed aside, or its bones
+    # still, not.
+    for driven, turned in ((True, True), (False, True), (True, False)):
+        ops.wm.read_homefile(confirmed="1")
+        add_bones(("a", (0, 0), (0, 1), ""), ("b", (0, 1), (0, 2), "a"))
+        in_rig("ball", 0.5)
+        layers.active = named("ball")
+        assert ops.layer.parent_bone_set(bone="b") == FIN
+        if turned:
+            go(10)
+            named("rig").bone_set("b", angle=2.2)
+            named("rig").bone_set("a", angle=2.0)
+            go(0)
+        pick("ball")
+        assert ops.layer.make_reference() == FIN
+        layers.active.name = "ref"
+        if driven:
+            reads = {"name": "r", "layer": named("rig").id, "path": 'bones["a"].angle', "component": -1}
+            assert ops.anim.driver_add(layer=str(named("ref").id), path="position", component="0", expression="r * .5",
+                                       vars=json.dumps([reads])) == FIN
+        else:
+            named("ref").location_x = 0.6
+        reopen()
+        said = wm.banner_report()[0]
+        pick("ref")
+        assert ops.layer.break_reference() == FIN
+        now = wm.banner_report()
+        assert (now[0] != said and "moves with the bones" in now[3]) == (driven and turned), (driven, turned, now)
 
 
 def a_copy_of_a_text_keeps_its_words():
@@ -904,9 +938,202 @@ def a_copy_in_a_group_on_a_bone_keeps_its_place():
                 else:
                     pick("copy")
                     assert ops.layer.break_reference() == FIN
-                assert "bends with the bones" not in wm.banner_report()[3], wm.banner_report()
+                assert "moves with the bones" not in wm.banner_report()[3], wm.banner_report()
                 now = shows()
                 assert near(now, was, 2e-3), (of, change, how, max(math.dist(a, b) for a, b in zip(now, was)))
+
+
+def a_copy_beside_a_group_a_bone_carries_stays_with_its_driver():
+    """A drawing in a group a turning bone carries whole (Deform: Layer), driven; its copy, put in the bone layer beside the group,
+    doesn't turn with that bone. Broken it doesn't either, and goes on being driven. With the points bent by the bone it shows that,
+    and goes on with it. A copy of a group moved by a driver of its own keeps what it holds in place on the bone."""
+    def scene(deform, of, target, path, two_way=False):
+        ops.wm.read_homefile(confirmed="1")
+        doc.auto_key = True
+        ops.anim.keys_deselect_all()
+        ops.anim.keys_interpolation_set(interp="LINEAR", hold="0", interval="1")
+        square("leader", 2.)
+        go(10)
+        named("leader").rotation = 25
+        go(0)
+        add_bones(("a", (0, 0), (0, 1), ""), ("b", (0, 1), (0, 2), "a"))
+        in_rig("ball", 0.2)
+        ids = {"ball": named("ball").id}
+        for name, inside in (("group", "ball"), ("outer", "group"))[:2 if of == "outer" else 1]:
+            pick(inside)
+            assert ops.layer.group() == FIN
+            layers.active.name = name
+            ids[name] = layers.active.id
+        pick("group")
+        assert ops.layer.parent_bone_set(bone="b", deform=deform) == FIN
+        go(10)
+        named("rig").bone_set("b", angle=2.2)
+        go(0)
+        pick(of)
+        assert ops.layer.make_reference() == FIN
+        layers.active.name = "ref"
+        ids["ref"] = layers.active.id
+        if named("ref").parent.name != "rig":
+            assert ops.layer.move_to_group(group=str(named("rig").id)) == FIN
+        reads = {"name": "r", "layer": named("leader").id, "path": "rotation", "component": -1}
+        number = {"component": "0"} if path == "position" else {}
+        assert ops.anim.driver_add(layer=str(ids[target]), path=path, expression="r" if path == "rotation" else "r * .02",
+                                   vars=json.dumps([reads]), **number) == FIN
+        if two_way:
+            assert ops.anim.driver_two_way(layer=str(ids[target]), path=path, **number) == FIN
+        reopen()
+        return ids
+
+    def drawing(layer):
+        return layer if layer.point_count else next(d for d in map(drawing, layer.children) if d)
+
+    def shows(ids):
+        out = []
+        for frame in (0, 3, 7, 10, 12):
+            go(frame)
+            out += [p[:2] for p in drawing(next(l for l in layers.all() if l.id == ids["ref"])).shown()[0]]
+        go(0)
+        return out
+
+    def broken(ids, how):
+        layers.active = next(l for l in layers.all() if l.id == ids["ref" if how == "break" else of])
+        for layer in layers.all():
+            layer.selected = layer.id == layers.active.id
+        assert (ops.layer.break_reference() if how == "break" else ops.layer.delete()) == FIN
+
+    for deform, of, target, path in (("LAYER", "ball", "ball", "rotation"), ("LAYER", "ball", "ball", "position"),
+                                     ("POINTS", "ball", "ball", "rotation"), ("LAYER", "outer", "ref", "rotation"),
+                                     ("LAYER", "outer", "ref", "position")):
+        for how in ("break", "delete"):
+            for two_way in (False, True) if target == "ball" and path == "rotation" else (False,):
+                what = (deform, of, target, path, how, two_way)
+                ids = scene(deform, of, target, path, two_way)
+                was = shows(ids)
+                broken(ids, how)
+                assert "moves with the bones" not in wm.banner_report()[3], (what, wm.banner_report())
+                now = shows(ids)
+                assert near(now, was, 2e-3), (what, max(math.dist(a, b) for a, b in zip(now, was)))
+                # (Driven still: the leader turned more, it goes along.)
+                go(10)
+                before = [p[:2] for p in drawing(named("ref")).shown()[0]]
+                named("leader").rotation = 60
+                go(9)
+                go(10)
+                assert not near([p[:2] for p in drawing(named("ref")).shown()[0]], before, .05), what
+    # Bent by the bone, turned and moved aside: the driver's number can't be keyed to keep it there, so it says so.
+    of = "ball"
+    ids = scene("POINTS", "ball", "ball", "position")
+    named("ref").rotation = 20
+    reopen()
+    was = shows(ids)
+    broken(ids, "break")
+    assert "moves with the bones" in wm.banner_report()[3], wm.banner_report()
+    assert not near(shows(ids), was, 2e-3)
+    # In a copy of a group, the drawing put outside the copy of the group on the bone: it stays, the original deleted too.
+    of = "outer"
+    for how in ("break", "delete"):
+        ids = scene("LAYER", "outer", "ball", "rotation")
+        inner = drawing(named("ref"))
+        pick_id = inner.id
+        for layer in layers.all():
+            layer.selected = layer.id == pick_id
+        layers.active = inner
+        assert ops.layer.move_to_group(group=str(ids["ref"])) == FIN
+        reopen()
+        was = shows(ids)
+        broken(ids, how)
+        now = shows(ids)
+        assert near(now, was, 2e-3), (how, max(math.dist(a, b) for a, b in zip(now, was)))
+
+
+def a_drawing_moved_to_another_group_in_a_copy_stays_where_it_showed():
+    """In a copied group a drawing shows as its original does, moves of the group that one is in included, whatever group it was put
+    in there and whatever place it has of its own. Broken, or the original deleted, it goes on showing there, a drawing drawn in the
+    copy stays too, and what no key can hold is said."""
+    def scene(moved, put, own, drawn, driven):
+        ops.wm.read_homefile(confirmed="1")
+        doc.auto_key = True
+        ops.anim.keys_deselect_all()
+        ops.anim.keys_interpolation_set(interp="LINEAR", hold="0", interval="1")
+        square("leader", 3.)
+        go(10)
+        named("leader").rotation = 25
+        go(0)
+        square("ball", .2)
+        ids = {"ball": layers.active.id}
+        for name, inside in (("inner", "ball"), ("outer", "inner")):
+            pick(inside)
+            assert ops.layer.group() == FIN
+            layers.active.name = name
+            ids[name] = layers.active.id
+        if moved == "placed":
+            named("inner").location_x = .3
+        elif moved == "driven":
+            reads = {"name": "r", "layer": named("leader").id, "path": "rotation", "component": -1}
+            assert ops.anim.driver_add(layer=str(ids["inner"]), path="rotation", expression="r", vars=json.dumps([reads])) == FIN
+        elif moved:
+            go(10)
+            named("inner").location_x = .5
+            named("inner").rotation = 40
+            go(0)
+        pick("outer")
+        assert ops.layer.make_reference() == FIN
+        layers.active.name = "ref"
+        ids["ref"] = layers.active.id
+        inner = named("ref").children[0]
+        ids["ref inner"], ids["ref ball"] = inner.id, inner.children[0].id
+        if put:
+            alone(ids["ref ball"])
+            assert ops.layer.move_to_group(group=str(ids["ref"])) == FIN
+        if own:
+            the(ids[own]).location_y = .2
+        if drawn:
+            square("drawn", -.4)
+            ids["drawn"] = layers.active.id
+            alone(ids["drawn"])
+            assert ops.layer.move_to_group(group=str(ids["ref inner"])) == FIN
+        if driven:
+            reads = {"name": "r", "layer": named("leader").id, "path": "rotation", "component": -1}
+            assert ops.anim.driver_add(layer=str(ids["ref ball"]), path="rotation", expression="r", vars=json.dumps([reads])) == FIN
+        reopen()
+        return ids
+
+    def the(which):
+        return next(layer for layer in layers.all() if layer.id == which)
+
+    def alone(which):
+        for layer in layers.all():
+            layer.selected = layer.id == which
+        layers.active = the(which)
+
+    def shows(ids):
+        out = []
+        for frame in (0, 3, 7, 10, 12):
+            go(frame)
+            out += [p[:2] for name in ("ref ball", "drawn") if name in ids for p in the(ids[name]).shown()[0]]
+        go(0)
+        return out
+
+    for moved, put, own, drawn in (("placed", True, "", False), ("keyed", True, "", False), ("driven", True, "", False),
+                                   ("", False, "ref ball", False), ("keyed", True, "ref ball", False),
+                                   ("keyed", False, "ref inner", False), ("keyed", False, "ref inner", True)):
+        for how in ("ref", "ref ball", "outer"):
+            what = (moved, put, own, drawn, how)
+            ids = scene(moved, put, own, drawn, False)
+            was = shows(ids)
+            alone(ids[how])
+            assert (ops.layer.delete() if how == "outer" else ops.layer.break_reference()) == FIN
+            assert "check the other frames" not in wm.banner_report()[3], (what, wm.banner_report())
+            now = shows(ids)
+            assert near(now, was, 2e-3), (what, max(math.dist(a, b) for a, b in zip(now, was)))
+            if moved == "placed":
+                assert not list(the(ids["ref ball"]).key_frames), (what, "no keys for what stands still")
+    # A driver of its own, which a copy in a group doesn't show, puts it from then on: said.
+    for how in ("ref", "ref ball", "outer"):
+        ids = scene("", False, "", False, True)
+        alone(ids[how])
+        assert (ops.layer.delete() if how == "outer" else ops.layer.break_reference()) == FIN
+        assert "its driver puts it" in wm.banner_report()[3], (how, wm.banner_report())
 
 
 for test in (a_reference_follows_its_originals_bone, a_reference_changes_drawings_with_its_original,
@@ -920,7 +1147,9 @@ for test in (a_reference_follows_its_originals_bone, a_reference_changes_drawing
              one_drawing_of_a_copied_group_goes_on_following,
              a_copy_mirrored_moves_as_its_mirror_image,
              a_copy_that_bends_from_elsewhere_says_so, a_copy_of_a_text_keeps_its_words,
-             a_copy_of_a_text_turns_once_in_a_group, a_copy_in_a_group_on_a_bone_keeps_its_place):
+             a_copy_of_a_text_turns_once_in_a_group, a_copy_in_a_group_on_a_bone_keeps_its_place,
+             a_copy_beside_a_group_a_bone_carries_stays_with_its_driver,
+             a_drawing_moved_to_another_group_in_a_copy_stays_where_it_showed):
     section(test)
 assert not failed, failed
 print("test_references_go_on: ok")

@@ -14,6 +14,18 @@ namespace oanim {
 struct Document;
 struct Layer;
 
+/* From a layer's place in the scene (`from`) into the space `into` goes to: nothing at all for two that lie the same. The last
+ * digits of one place undone by the other would send what is on a fold of a bend to its other side. */
+Transform2D place_to_place(const Transform2D &into, const Transform2D &from);
+
+/* Artwork just put into a layer's drawing (its points from `point` on, its curves from `curve` on), made of artwork that was
+ * stored as `stored`, point for point, in this layer's space: where that shows the same here, it is stored just so again.
+ * What fitted its lines to the bend it was in, which their handles have in them now, is in CurvePoint::wire_fit_in there. */
+struct ArtworkMade {
+  size_t point = 0, curve = 0;
+  VectorDrawing stored;
+};
+
 /* While one is on, `doc` is on frame 0 with its drawings, points and handles, as they show on the frame it was on, and its
  * layers where they are there: what changes frame 0's artwork can work on it as it is. finish() takes what it made to
  * where it rests. */
@@ -35,6 +47,8 @@ class FrameZeroEdit {
   bool finish();
   /* Back as it was. */
   void cancel();
+  /* What `made` says of what was put into `layer`, its lines as they are to be drawn there. */
+  void made_from(uint64_t layer, std::vector<ArtworkMade> made);
 
  private:
   Document *doc_ = nullptr;
@@ -42,6 +56,7 @@ class FrameZeroEdit {
   std::unique_ptr<Document> before_;
   /* The drawings as they were given, by layer. */
   std::map<uint64_t, VectorDrawing> given_;
+  std::map<uint64_t, std::vector<ArtworkMade>> made_;
 };
 
 /* What cuts or paints on drawings a FrameZeroEdit gave does it within one. What such an edit puts in turns as what is there
@@ -90,5 +105,13 @@ bool edits_go_into_setup(const Document &doc);
 
 /* `layer`'s drawing with its points and handles where they show, as a FrameZeroEdit begun now gives it. */
 VectorDrawing drawing_given(const Document &doc, const Layer &layer);
+
+/* Artwork put into `layer` with no keys, its places and lines as they are to show on the frame shown: stored so that they do,
+ * as near as what bends the layer lets them. */
+void artwork_put_where_shown(const Document &doc, Layer &layer, const std::vector<ArtworkMade> &made);
+
+/* `layer`'s drawing as it shows, its points and handles; what each handle still needs for the line beside it as a deform
+ * draws it is in CurvePoint::wire_fit_in and wire_fit_out. */
+VectorDrawing drawing_drawn(const Document &doc, const Layer &layer);
 
 }  // namespace oanim

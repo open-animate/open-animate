@@ -1,6 +1,9 @@
 #include "anim/merge.hh"
 
 #include <algorithm>
+#include <cmath>
+#include <map>
+#include <utility>
 
 #include "anim/deform.hh"
 #include "anim/shape_tree.hh"
@@ -19,9 +22,8 @@ bool merge_takes_shape(const VectorDrawing &drawing, const Shape &shape, const s
   if (!ids.empty() && std::find(ids.begin(), ids.end(), shape.id) == ids.end()) {
     return false;
   }
-  std::vector<OrientedEdge> chain;
-  bool closed = false;
-  return !shape.edges.empty() && shape_chain(drawing, shape, chain, &closed) && closed;
+  /* (One with a hole, or in several pieces, has a run round each.) */
+  return shape_closed_all(drawing, shape);
 }
 
 /* The own shapes a Boolean takes, by index: shown, going all the way round, the first the one the others act on. */
@@ -37,10 +39,35 @@ static std::vector<int> own_taken(const VectorDrawing &drawing, const std::vecto
   return taken;
 }
 
+/* With no closed shape in `now`, what a frame-by-frame layer shows: a shape in its other drawings that a Boolean takes
+ * (`ids`; empty: any). Null: there is one now, or none in any. */
+static const Shape *frames_shape_taken(const Document &doc, const Layer &of, const VectorDrawing &now,
+                                       const std::vector<uint64_t> &ids)
+{
+  /* (A live copy shows its original's drawings, by its timing: it has none itself.) */
+  const Layer *source = of.is_reference() ? layer_find(doc, of.reference_source) : nullptr;
+  const Layer &layer = source ? *source : of;
+  if (!layer.frame_by_frame || std::any_of(now.shapes.begin(), now.shapes.end(),
+                                           [&](const Shape &shape) { return shape_closed_all(now, shape); }))
+  {
+    return nullptr;
+  }
+  for (const FrameDrawing &d : layer.frame_drawings) {
+    if (d.vector && d.id != layer.frame_loaded) {
+      for (const Shape &shape : d.vector->shapes) {
+        if (!shape.hidden && shape.shown && merge_takes_shape(*d.vector, shape, ids)) {
+          return &shape;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
 /* Puts a source's shapes into `dst` as sub shapes under shape id `parent`, at index `at` (in order): the first with the
  * source's Operation, Smoothing and Use Parent Line, the others joining it first (its own sub shapes, Union). Only the
- * curves they are on come in, with their points, moved into the layer's space (handles too). Returns how many shapes
- * went in. */
+ * curves they are on come in, with their points, moved into the layer's space (handles too). Its shapes have their own sub
+ * shapes worked in. Returns how many shapes went in. */
 static int source_put(VectorDrawing &dst, const MergeSource &source, uint64_t parent, int at)
 {
   const VectorDrawing &src = *source.drawing;
@@ -50,6 +77,26 @@ static int source_put(VectorDrawing &dst, const MergeSource &source, uint64_t pa
     if (!shape.hidden && shape.shown && merge_takes_shape(src, shape, source.shapes)) {
       picked.push_back(s);
     }
+  }
+  /* What is left where both are, of a source whose own tree leaves nothing of it on this frame, is nothing: it goes in as
+   * empty as it is. (Left out, the shape it cuts down was whole again.) */
+  if (picked.empty() && source.op == ShapeOp::Intersect) {
+    for (int s = 0; s < int(src.shapes.size()) && picked.empty(); s++) {
+      Shape shape = src.shapes[size_t(s)];
+      const bool empty = std::exchange(shape.tree_empty, false);
+      if (empty && !shape.hidden && shape.shown && merge_takes_shape(src, shape, source.shapes)) {
+        picked.push_back(s);
+      }
+    }
+  }
+  if (picked.empty() && source.blank && source.op == ShapeOp::Intersect) {
+    Shape nothing;
+    nothing.id = dst.next_id++;
+    nothing.parent = parent;
+    nothing.op = source.op;
+    nothing.tree_empty = true;
+    dst.shapes.insert(dst.shapes.begin() + std::clamp(at, 0, int(dst.shapes.size())), std::move(nothing));
+    return 1;
   }
   if (picked.empty()) {
     return 0;
@@ -71,7 +118,7 @@ static int source_put(VectorDrawing &dst, const MergeSource &source, uint64_t pa
     return point_to[size_t(k)];
   };
   std::vector<Shape> made;
-  for (const int s : picked) {
+  const auto shape_in = [&](int s) {
     Shape shape = src.shapes[size_t(s)];
     for (ShapeEdge &e : shape.edges) {
       if (curve_to[size_t(e.curve)] < 0) {
@@ -86,17 +133,21 @@ static int source_put(VectorDrawing &dst, const MergeSource &source, uint64_t pa
       }
       e.curve = curve_to[size_t(e.curve)];
     }
-    const bool first = made.empty();
     shape.id = dst.next_id++;
+    shape.smoothing_keys = {};
+    shape.merged_fill = shape.merged_line = shape.merge_made = false;
+    shape.line_edges.clear();
+    return shape;
+  };
+  for (const int s : picked) {
+    const bool first = made.empty();
+    Shape shape = shape_in(s);
     shape.parent = first ? parent : made.front().id;
     shape.op = first ? source.op : ShapeOp::Union;
     shape.smoothing = first ? std::clamp(source.smoothing, 0.0f, SHAPE_SMOOTHING_MAX) : 0.0f;
-    shape.smoothing_keys = {};
     shape.use_parent_line = first ? source.use_parent_line : true;
     shape.shown = true;
     shape.hidden = false;
-    shape.merged_fill = shape.merged_line = shape.merge_made = false;
-    shape.line_edges.clear();
     shape.name = (first ? "" : "+") + shape.name;
     made.push_back(std::move(shape));
   }
@@ -136,7 +187,23 @@ bool drawing_merge(VectorDrawing &drawing, const std::vector<uint64_t> &own, con
     copy.smoothing = 0.0f;
     copy.use_parent_line = true;
     copy.merge_made = false;
+    /* With its own sub shapes, as drawn before. */
+    std::vector<int> members = shape_tree_members(drawing, taken[k]);
+    std::sort(members.begin(), members.end());
+    std::map<uint64_t, uint64_t> id_to{{drawing.shapes[size_t(taken[k])].id, copy.id}};
+    std::vector<Shape> subs;
+    for (const int m : members) {
+      if (m != taken[k]) {
+        subs.push_back(drawing.shapes[size_t(m)]);
+        subs.back().id = id_to[subs.back().id] = drawing.next_id++;
+        drawing.shapes[size_t(m)].hidden = true;
+      }
+    }
     drawing.shapes.push_back(std::move(copy));
+    for (Shape &sub : subs) {
+      sub.parent = id_to[sub.parent];
+      drawing.shapes.push_back(std::move(sub));
+    }
   }
   for (const MergeSource &source : sources) {
     source_put(drawing, source, root_id, int(drawing.shapes.size()));
@@ -197,7 +264,13 @@ bool drawing_merge_apply(VectorDrawing &drawing, const std::vector<uint64_t> &ow
   int last = at + int(others.size()) - 1;
   int put = at + int(others.size());
   for (const MergeSource &source : sources) {
-    const int n = source_put(drawing, source, root_id, put);
+    /* (Its sub shapes worked in where it is, as while the Boolean is live: a Smoothing is a length there, and rounds
+     * otherwise in a layer sized unevenly; taken in by two layers, its edges didn't meet.) */
+    VectorDrawing shown = *source.drawing;
+    drawing_shape_tree_apply(shown);
+    MergeSource worked = source;
+    worked.drawing = &shown;
+    const int n = source_put(drawing, worked, root_id, put);
     if (n > 0) {
       last = put;
       put += n;
@@ -267,6 +340,7 @@ std::vector<MergeSource> merge_sources(const Document &doc, const Layer &layer, 
     source.op = t.op;
     source.smoothing = t.smoothing;
     source.use_parent_line = t.use_parent_line;
+    source.blank = frames_shape_taken(doc, *target, r_drawings.back(), t.shapes) != nullptr;
     sources.push_back(std::move(source));
   }
   for (size_t i = 0; i < sources.size(); i++) {
@@ -320,6 +394,39 @@ bool merge_takes_from(const Document &doc, const Layer &layer, bool render)
   return any;
 }
 
+/* The shape of its own a Boolean of `owner` merges `t`'s into, whose fill and line it draws in place of theirs; null where
+ * there is none. (A cutter is taken on the frames where there is no drawing to cut either; what would join one shows there.) */
+static const Shape *merge_look(const Document &doc, const Layer &owner, const Modifier &m, const MergeTarget &t)
+{
+  const VectorDrawing &own = layer_drawing(doc, owner);
+  const auto found = std::find_if(own.shapes.begin(), own.shapes.end(), [&](const Shape &s) {
+    return !s.hidden && merge_takes_shape(own, s, m.merge_shapes);
+  });
+  const Shape *look = found != own.shapes.end() ? &*found : nullptr;
+  return !look && t.op != ShapeOp::Union ? frames_shape_taken(doc, owner, own, m.merge_shapes) : look;
+}
+
+MergeUse merge_shape_use(const Document &doc, const Layer &layer, const Shape &shape)
+{
+  MergeUse use;
+  const VectorDrawing &drawing = layer.drawing;
+  for (const bool render : {false, true}) {
+    each_merge_into(doc, doc.layers, layer, render, [&](const Layer &owner, const Modifier &m, const MergeTarget &t) {
+      const Shape *look = merge_takes_shape(drawing, shape, t.shapes) ? merge_look(doc, owner, m, t) : nullptr;
+      if (!look) {
+        return;
+      }
+      if (!use.used) {
+        use.by = owner.name;
+      }
+      use.used = true;
+      use.fill |= look->has_fill;
+      use.line |= look->has_outline;
+    });
+  }
+  return use;
+}
+
 void merge_mark_taken(const Document &doc, const Layer &layer, VectorDrawing &drawing, bool render)
 {
   if (layer_index_no_boolean_from(doc, layer.id)) {
@@ -328,11 +435,8 @@ void merge_mark_taken(const Document &doc, const Layer &layer, VectorDrawing &dr
   each_merge_into(doc, doc.layers, layer, render, [&](const Layer &owner, const Modifier &m, const MergeTarget &t) {
     /* Only when the owner really has a shape of its own to merge them into; and only what it
      * draws (a fill layer takes the fills, an outline layer the lines). */
-    const VectorDrawing &own = layer_drawing(doc, owner);
-    const auto look = std::find_if(own.shapes.begin(), own.shapes.end(), [&](const Shape &s) {
-      return !s.hidden && merge_takes_shape(own, s, m.merge_shapes);
-    });
-    if (look == own.shapes.end()) {
+    const Shape *look = merge_look(doc, owner, m, t);
+    if (!look) {
       return;
     }
     for (Shape &shape : drawing.shapes) {

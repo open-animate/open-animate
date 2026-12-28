@@ -310,6 +310,50 @@ act("F")
 assert ops.object.modifier_apply(index="0") == FIN
 assert counts() == before, (before, counts())
 
+# --- A Boolean can't be applied where a drawing has nothing for what it adds to join: it would be gone from those frames --------------------
+def outlines():
+    """What shows of the target, or of the layer it is taken into, on each frame."""
+    out = []
+    for f in (0, 1, 2, 3, 5):
+        go(f)
+        out.append([sorted(tuple(round(v, 3) for v in p[:2]) for p in l.shown()[0]) for l in layers.all() if l.name in ("Target", "F")])
+    go(0)
+    return out
+
+
+for operation in ("UNION", "SUBTRACT"):
+    for second in ("shape", "line", "nothing", "gap"):
+        fresh()
+        assert ops.layer.new() == FIN
+        layers.active.name = "Target"
+        named("Target").add_primitive("CIRCLE", [(.5, -.2), (.9, .2)], fill=True)
+        named("Target").set_shape_style(0, fill=(1, 0, 0, 1), has_outline=False)
+        assert ops.layer.new_fbf_vector() == FIN
+        layers.active.name = "F"
+        for f in (1, 3):
+            go(f)
+            edit()
+            if f > 1:
+                assert ops.fbf.drawing_new(step="2") == FIN
+            if f == 1 or second in ("shape", "gap"):
+                named("F").add_primitive("BOX", [(-.6, -.5), (.1, .5)], fill=True)
+                named("F").set_shape_style(0, fill=(.5, .6, .7, 1), has_outline=False)
+            elif second == "line":
+                named("F").add_curve([(-.6, -.5), (-.2, .3), (.1, -.4)], closed=False, fill=False)
+        go(0)
+        act("F")
+        if second == "gap":
+            go(1)
+            assert ops.fbf.block_clear() == FIN
+            assert [b[0] for b in blocks("F")] == [3], blocks("F")
+            go(0)
+        assert ops.object.modifier_add(type="BOOLEAN", targets="Target", operation=operation) == FIN
+        before = outlines()
+        act("F")
+        said = ops.object.modifier_apply(index="0")
+        assert said == (FIN if second == "shape" else NO), (operation, second, said)
+        assert second == "shape" or (outlines() == before and len(named("F").modifiers) == 1), (operation, second)
+
 # --- Apply Pose as Rest Pose with Keep Animation: drawings stay where they showed ---------------------------------------
 fresh()
 rig()

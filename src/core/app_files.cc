@@ -1,10 +1,14 @@
 #include "core/app_files.hh"
 
+#include <algorithm>
 #include <fstream>
+#include <iterator>
+#include <optional>
 #include <string>
 
 #ifdef _WIN32
 #  include <windows.h>
+#  include <appmodel.h>
 #elif defined(__APPLE__)
 #  include <mach-o/dyld.h>
 #endif
@@ -30,6 +34,32 @@ const std::string &app_version_series()
     return version.substr(0, version.find('.', version.find('.') + 1));
   }();
   return series;
+}
+
+static std::optional<std::string> g_store_package;
+
+const std::string &app_store_package()
+{
+  if (!g_store_package) {
+    std::string family;
+#ifdef _WIN32
+    /* (A program another packaged app starts has that app's package.) */
+    wchar_t name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    UINT32 length = UINT32(std::size(name));
+    if (GetCurrentPackageFamilyName(&length, name) == ERROR_SUCCESS) {
+      for (const wchar_t *c = name; *c; c++) {
+        family += char(*c);  /* (letters, digits, dots, dashes and an underscore) */
+      }
+    }
+#endif
+    app_store_package_simulate(family);
+  }
+  return *g_store_package;
+}
+
+void app_store_package_simulate(const std::string &family)
+{
+  g_store_package = family.starts_with("OpenAnimate.") ? family : std::string();
 }
 
 const fs::path &app_program()
@@ -134,6 +164,58 @@ fs::path app_python_home()
     return packaged;
   }
   return source_paths().python;
+}
+
+/* How many bytes the UTF-8 character at `i` takes, 0 where there is none. */
+static size_t utf8_length(const std::string &text, size_t i)
+{
+  const auto at = [&](size_t k) { return k < text.size() ? static_cast<unsigned char>(text[k]) : 0u; };
+  const unsigned c = at(i);
+  const size_t more = c < 0x80 ? 0 : c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 9;
+  if (more == 9 || (c == 0xE0 && at(i + 1) < 0xA0) || (c == 0xED && at(i + 1) > 0x9F) || (c == 0xF0 && at(i + 1) < 0x90) ||
+      (c == 0xF4 && at(i + 1) > 0x8F))
+  {
+    return 0;
+  }
+  for (size_t k = 1; k <= more; k++) {
+    if ((at(i + k) & 0xC0) != 0x80) {
+      return 0;
+    }
+  }
+  return more + 1;
+}
+
+bool text_is_utf8(const std::string &text)
+{
+  for (size_t i = 0; i < text.size();) {
+    const size_t length = utf8_length(text, i);
+    if (length == 0) {
+      return false;
+    }
+    i += length;
+  }
+  return true;
+}
+
+std::string text_readable(const std::string &text)
+{
+  std::string out;
+  for (size_t i = 0; i < text.size();) {
+    const size_t length = utf8_length(text, i);
+    out += length > 0 ? text.substr(i, length) : "\xEF\xBF\xBD";
+    i += std::max<size_t>(length, 1);
+  }
+  return out;
+}
+
+std::string name_for_file(std::string name)
+{
+  for (char &c : name) {
+    if (static_cast<unsigned char>(c) < 32 || std::string("<>:\"/\\|?*").find(c) != std::string::npos) {
+      c = '_';
+    }
+  }
+  return name.empty() ? "Untitled" : name;
 }
 
 bool file_replace(const fs::path &path, const std::string &text)

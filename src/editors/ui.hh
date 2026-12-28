@@ -29,10 +29,16 @@ struct WindowManager;
 /* Esc or a right click, in a drag: it is let go of, everything as it was. The click is the drag's: its release opens no
  * menu, wherever the mouse is. */
 bool ui_drag_let_go();
+/* A window's first place and size: in the middle of the app's window, no larger than that, so its title bar shows. */
+void ui_window_first_place(ImVec2 size);
+/* Whether a number field is being dragged (pressed, not typed in). */
+bool ui_number_dragged();
 /* The right click going on is used up: nothing sees its release (ui_right_click_frame_begin, called once a frame as it
  * begins, takes it away). */
 void ui_right_click_spend();
 void ui_right_click_frame_begin();
+/* Once a frame before the editors: a number field's drag let go of while it plays takes back the keys it set. */
+void ui_drags_frame_begin(struct Context &C);
 /* A move going on with no button held (G, R, S), each frame from its editor: the next click is its own, wherever the mouse
  * is. It reads it here, a button's press on this frame; no editor or widget under the mouse sees it. */
 void ui_modal_clicks_take();
@@ -278,6 +284,9 @@ void ui_flash_row(uint64_t layer, const std::string &path);
 /* Once a frame, after the editors drew: ends a flash after its second, or, with no Properties
  * editor to show it in, says so at the mouse. */
 void ui_flash_update(WindowManager &wm);
+/* ImGui::BeginCombo for a field that can be keyed: on its tint in a high contrast theme, what it says is in a colour that shows
+ * there (the arrow's is its button's). */
+bool ui_begin_keyed_combo(const char *id, const char *preview, int flags = 0);
 /* For rows drawn by hand: the tint (pop with ImGui::PopStyleColor(ui_key_tint_push(...))) and
  * the button itself, after the field (returns true when pressed). */
 int ui_key_tint_push(int state);
@@ -438,6 +447,14 @@ bool ui_color(Context &C, const char *label, float rgba[4], bool *r_finished, bo
  * `left` in from its edge: the last operation done in the editor named `area` ("Viewport", "Timeline"),
  * its options to change and run it again with; folded or open as `fold_key` keeps it. */
 void ui_action_panel_draw(Context &C, const char *area, const char *fold_key, ImVec2 origin, ImVec2 size, float left);
+/* Whether one of its fields is being typed in: Tab then goes to the next, though it lies over the viewport. */
+bool ui_action_panel_typing();
+/* Test hook: where its fields were last drawn, (x0, y0, x1, y1) each. */
+std::vector<ImVec4> ui_action_panel_fields();
+/* Whether a menu or a drop-down's list is open (a popover, which stays open while the drawing is worked on, isn't one). */
+bool ui_menu_open();
+/* The popup being drawn is a menu though its rows aren't menu items: said each time it is drawn, for ui_menu_open. */
+void ui_popup_is_menu();
 bool ui_color_edit(const char *id, float rgba[4], bool hex, bool *r_finished = nullptr, float right_space = 0.0f,
                    float swatch_width = 0.0f, bool alpha = true);
 
@@ -453,6 +470,12 @@ void ui_color_eyedropper_start(const char *color_id);
 bool ui_color_eyedropper_running(const char *color_id);
 /* Whether the last ui_color_edit's change was an eyedropper's pick (its undo step named after it). */
 bool ui_color_edit_eyedropped();
+/* Whether an edit of the colour began with the last ui_color_edit (its picker opened, or its code clicked into), and whether
+ * its change gave back the colour that edit began with (Esc): what else the changes set is then the caller's to put back. */
+bool ui_color_edit_began();
+bool ui_color_edit_given_back();
+/* Whether its change was the picker's Alpha row alone, all since it opened. */
+bool ui_color_edit_alpha_only();
 /* While a colour eyedropper runs with Alt held: where the cursor is in this window (false when it isn't over it). A
  * viewport under it says what a click there would take: a shape's colour, or why there's none. */
 bool ui_color_eyedropper_alt(ImVec2 *r_pos);

@@ -662,7 +662,9 @@ template<typename T> Key<T> &channel_setup_key(Channel<T> &ch, const T &setup)
   return key;
 }
 
-/* What new keys get (the timeline's Interpolation menu with no keys selected sets it). With
+/* Why a Cycle isn't among the modes for new keys: a key added between others would start the loop on its own frame. */
+inline constexpr const char *NO_NEW_CYCLES = "A Cycle is only for a key made already, the last of its channel: select it first";
+/* What new keys get (the timeline's Interpolation menu with no keys selected sets it; never Cycle). With
  * `copy_previous`, a new key copies the key before it instead, when there is one. Saved with the
  * preferences. */
 struct NewKeySettings {

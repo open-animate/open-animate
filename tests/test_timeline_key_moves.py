@@ -95,4 +95,35 @@ assert wm.undo_history()[1] == steps + 1
 assert ops.ed.undo() == {'FINISHED'}
 assert [k['interp'] for k in lay.keyframes('position') if k['frame'] == 10] == ['LINEAR']
 
+# --- A Cycle that goes some frames back, scaled with the keys it goes back over: it loops the same stretch, slower -----------------
+for factor in ("2", "0.5"):
+    lay = scene(((5, 9.0), (10, 0.0), (20, 1.0), (30, 3.0)))
+    for frame in (5, 10, 20, 30):
+        lay.keyframe_set("position", frame, interp="LINEAR")
+    lay.keyframe_set("position", 30, interp="CYCLE", cycle_back=20)
+
+
+    def at(frame):
+        doc.frame_current = frame
+        return lay.location_x
+
+
+    back = lambda: [k["cycle_back"] for k in lay.keyframes("position") if k["interp"] == "CYCLE"]
+    was = [at(f) for f in range(30, 80, 2)]
+    doc.frame_current = 0
+    assert ops.anim.keys_select(frame_start="5", frame_end="30", layers=str(lay.id), path="position") == {'FINISHED'}
+    assert ops.anim.keys_scale(factor=factor) == {'FINISHED'}
+    assert back() == [int(20 * float(factor))], back()
+    now = [at(round(f * float(factor))) for f in range(30, 80, 2)]
+    assert max(abs(a - b) for a, b in zip(was, now)) < 1e-4, (was, now)
+    # Moved it goes back as far, and so it does scaled by itself, the keys before it staying.
+    doc.frame_current = 0
+    assert ops.anim.keys_offset(frames="3") == {'FINISHED'}
+    assert back() == [int(20 * float(factor))]
+    ops.anim.keys_deselect_all()
+    last = max(k["frame"] for k in lay.keyframes("position"))
+    assert ops.anim.keys_select(frame_start=str(last), frame_end=str(last), layers=str(lay.id), path="position") == {'FINISHED'}
+    assert ops.anim.keys_scale(factor="1.5") == {'FINISHED'}
+    assert back() == [int(20 * float(factor))]
+
 print("test_timeline_key_moves: ok")

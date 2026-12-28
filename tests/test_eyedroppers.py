@@ -65,6 +65,19 @@ assert wm.shape_card_edit(layer, 1, "line_eyedropper", (1.0, 1.0, 0.0, 1.0))
 assert wm.undo_history()[0][-1] == "Eyedropper Line Color"
 assert close(layer.shape_style(0)["line"], (1, 1, 0, 1)), "the other picked shape takes the line too"
 
+# The colour the shape shown has already, given again: the other takes it all the same, in one step.
+layer = scene()
+steps = len(wm.undo_history()[0])
+assert wm.shape_card_edit(layer, 0, "fill_eyedropper", (0.9, 0.2, 0.1, 1.0))
+assert close(layer.shape_style(1)["fill"], (0.9, 0.2, 0.1, 1.0)), layer.shape_style(1)["fill"]
+assert len(wm.undo_history()[0]) == steps + 1
+ops.ed.undo()
+assert close(layer.shape_style(1)["fill"], (0.2, 0.4, 0.9, 1.0))
+# With only its Alpha other: the other's colour stays.
+layer.select_points(list(range(8)))
+assert wm.shape_card_edit(layer, 0, "fill_eyedropper", (0.9, 0.2, 0.1, 0.5))
+assert close(layer.shape_style(1)["fill"], (0.2, 0.4, 0.9, 0.5)), layer.shape_style(1)["fill"]
+
 # --- Alt: the topmost shape's fill or line, as stored ------------------------------------------------------------------
 layer = scene()
 under = _oanim.color_under(-0.8, 0.2)

@@ -264,6 +264,34 @@ assert place[3] > 0.5 or art.raster_pixel(-0.5, 0.0)[3] > 0.5, place
 go(0)
 assert art.location_x == 0.0 and art.raster_pixel(0.0, 0.0) == place
 
+# --- Shapes pasted with their keys show where the ones copied do, on every frame, as in Pose; without, as copied on this one -------
+for keyed in ("1", "0"):
+    for mode in ("POSE", "EDIT_FRAME_0"):
+        fresh()
+        art = layers.active
+        art.name = "Source"
+        art.add_curve([(.1, .1), (.3, .3), (.6, .1)], closed=False)
+        go(10)
+        art.select_points([1, 2])
+        assert ops.mesh.rotate(angle="25") == {'FINISHED'} and ops.mesh.translate(move_x=".1", move_y="-.08") == {'FINISHED'}
+        go(0)
+        ops.layer.select_none()
+        assert ops.layer.new() == {'FINISHED'}
+        layers.active.name = "Copy"
+        shown = lambda name: [next(l for l in layers.all() if l.name == name).evaluated_outline(0, 24)[0] for doc.frame_current in (0, 10)]
+        want = shown("Source")
+        go(10)
+        layers.active = next(l for l in layers.all() if l.name == "Source")
+        wm.set_edit_mode(mode)
+        ops.mesh.select_all()
+        assert ops.mesh.copy() == {'FINISHED'}
+        layers.active = next(l for l in layers.all() if l.name == "Copy")
+        wm.set_edit_mode(mode)
+        assert ops.mesh.paste(keyframes=keyed) == {'FINISHED'}
+        got = shown("Copy")
+        off = [max(math.dist(p[:2], q[:2]) for p, q in zip(a, b)) for a, b in zip(want, got)]
+        assert off[1] < 1e-3 and (keyed == "0" or off[0] < 1e-3), (keyed, mode, off)
+
 # --- It ends with the frame or the layer ------------------------------------------------------------------------------
 fresh()
 art = layers.active

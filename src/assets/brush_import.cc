@@ -129,6 +129,10 @@ std::vector<std::string> brush_import_save(const BrushImportResult &result, cons
     if (!brush.dual_shape_data.empty() && !preset.settings.dual.tip.empty()) {
       BrushSettings &tip = preset.settings.dual.tip[0];
       tip.name = library_brush_shape_add(tip.name, brush.dual_shape_files, brush.dual_shape_data);
+      if (tip.name.empty()) {
+        *r_error = "Couldn't write the second tip of " + brush.name + " into " + asset_library_shapes_dir();
+        return saved;
+      }
     }
     for (const ImportedGrain &grain : brush.grains) {
       const std::string name = grain_save(grain, path_from_utf8(grains_dir));

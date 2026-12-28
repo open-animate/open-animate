@@ -850,7 +850,7 @@ static bool shape_rest(const Document &doc, const Layer &layer, const Modifier &
   if (!target || target->id == layer.id || !target->has_drawing() || target->frame_by_frame || m.deform_shape == 0) {
     return false;
   }
-  r_rest = layer_setup_drawing(doc, *target, render);
+  r_rest = layer_setup_drawing_placed(doc, *target, render);
   if (m.deform_rest_posed) {
     layer_pose_drawing(doc, *target, r_rest);
   }
@@ -7006,7 +7006,7 @@ std::vector<float> vector_deform_follow_share(const Document &doc, const Layer &
 
 float2 vector_deform_follow_middle(const Document &doc, const Layer &layer, const Modifier &m)
 {
-  const VectorDrawing setup = layer_setup_drawing(doc, layer, false);
+  const VectorDrawing setup = layer_setup_drawing_placed(doc, layer, false);
   const std::vector<float> share = vector_deform_follow_share(doc, layer, m, setup);
   const auto middle = [&](bool all) {
     float2 lo{1e30f, 1e30f}, hi{-1e30f, -1e30f};

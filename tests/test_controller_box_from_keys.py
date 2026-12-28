@@ -6,6 +6,9 @@ keyed there, with even timing (else its action's length, as before); a side keye
 Run with:  OpenAnimate --background --python tests/test_controller_box_from_keys.py
 """
 
+import os
+import tempfile
+
 import oanim
 
 ops, doc, layers = oanim.ops, oanim.data.document, oanim.data.layers
@@ -152,5 +155,50 @@ go(50)
 doc.action = ""
 go(0)
 assert close(brow()["controller_box"][1][1], 50), ("fitted to its longer action: a key at rest is no key", brow()["controller_box"])
+
+# --- An action a hundred thousand frames long: the knob's keys are the same each time the file is opened ---------------------------
+ops.wm.read_homefile()
+doc.auto_key = True
+doc.frame_current = 0
+ops.layer.new_bone()
+rig = layers.active
+rig.name = "Long"
+assert ops.armature.bone_add(name="eye", head_x="0", head_y="0", tail_x="0.1", tail_y="0") == {'FINISHED'}
+ops.layer.new()
+layers.active.add_curve([(0.0, 0.0), (0.2, 0.0)])
+line = layers.active
+ops.layer.move_to_group(group=str(rig.id))
+layers.active = line
+assert ops.anim.action_new(name="long_r") == {'FINISHED'}
+doc.frame_current = 99999
+line.set_point(1, (.3, 0.0))
+go(99999)
+doc.action = ""
+go(0)
+layers.active = rig
+ops.armature.select_none()
+rig.select_bone("eye")
+assert ops.armature.bone_convert(type="CONTROLLER_2D") == {'FINISHED'}
+assert ops.armature.controller_side(side="RIGHT", action="long_r") == {'FINISHED'}
+doc.frame_current = 20
+rig.bone_set("eye", knob=(5000.0, 0.0))
+go(20)
+
+
+def knob_now():
+    global rig
+    rig = next(l for l in layers.all() if l.name == "Long")
+    return bone("eye")["position"][0] / size(), size()
+
+
+was = knob_now()
+with tempfile.TemporaryDirectory() as folder:
+    for time in range(2):
+        path = os.path.join(folder, "long%d.oanim" % time)
+        assert ops.wm.save_as_mainfile(filepath=path) == {'FINISHED'}
+        assert ops.wm.open_mainfile(filepath=path, confirmed="1") == {'FINISHED'}
+        go(20)
+        now = knob_now()
+        assert abs(now[1] / was[1] - 1) < 1e-3 and abs(now[0] / was[0] - 1) < 1e-2, ("opened again", time, was, now)
 
 print("controller box from keys OK")

@@ -15,6 +15,7 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -91,6 +92,13 @@ struct ReferenceSwap {
   bool operator==(const ReferenceSwap &) const = default;
 };
 
+/* The layer channels a reference took over in an edit not recorded yet (a number being dragged), with what each showed
+ * before: given up, back at that, it follows its original again. Runtime, so no difference between two layers. */
+struct ReferenceTaken {
+  std::map<std::string, float2> channels;
+  bool operator==(const ReferenceTaken &) const { return true; }
+};
+
 struct ReferenceSettings {
   /* Its points can be moved (as offsets); off, only its shapes' looks can change. */
   bool edit_points = false;
@@ -126,6 +134,7 @@ struct ReferenceSettings {
   std::vector<Curve> built_curves;
   float2 built_position, built_scale, built_shear;
   float built_rotation = 0.0f, built_opacity = 1.0f;
+  ReferenceTaken taken;
   bool operator==(const ReferenceSettings &) const = default;
 };
 
@@ -319,6 +328,9 @@ struct MaskStep {
   bool show_expanded = false;
   /* Not saved: Clip to Below's (layer_mask_cards), which masks with what its base shows. */
   bool clip = false;
+  /* Not saved: in an Alpha Mask with Masks While Hidden off, the hidden layers inside its groups, left out of their pictures
+   * (layer_mask_cards; only where the group must stay whole, for its Opacity). */
+  std::vector<uint64_t> left_out;
   /* A group: `children` build a shape of their own from nothing, as a layer's would be, for this step
    * to paint (mask_card_flatten). */
   bool group = false;
@@ -339,7 +351,7 @@ struct MaskStep {
     return mode == o.mode && invert == o.invert && layers == o.layers && combine == o.combine && grow == o.grow &&
            fills_only == o.fills_only &&
            strokes_only == o.strokes_only && filled == o.filled && inside_stroke == o.inside_stroke && under == o.under &&
-           extend == o.extend && hidden_masks == o.hidden_masks && muted == o.muted && clip == o.clip && group == o.group && children == o.children && name == o.name &&
+           extend == o.extend && hidden_masks == o.hidden_masks && muted == o.muted && clip == o.clip && left_out == o.left_out && group == o.group && children == o.children && name == o.name &&
            global == o.global && whole == o.whole;
   }
 };
@@ -772,6 +784,19 @@ enum ControllerSide { CONTROLLER_RIGHT, CONTROLLER_LEFT, CONTROLLER_UP, CONTROLL
 enum class BoneDrive : uint8_t { Turn, SlideX, SlideY, Size };
 constexpr int BONE_DRIVES = 4;
 
+/* Where a bone hung from a bone of a bone layer around it has that bone (Bone::outer_keyed). */
+struct BoneOuterAt {
+  Transform2D pose, carry, flip;
+  float stretch = 1.0f;
+  bool operator==(const BoneOuterAt &) const = default;
+};
+
+/* A turn noted along the way (Bone::ik_turned): no part of what a bone is, so never a difference between two. */
+struct BoneTurnNoted {
+  float by = 0.0f;
+  bool operator==(const BoneTurnNoted &) const { return true; }
+};
+
 struct Bone {
   uint64_t id = 0;
   std::string name;
@@ -794,15 +819,15 @@ struct Bone {
   /* That bone's frame as its keys alone put it on the frames this bone layer's IK works keyed poses out on (its pins'
    * and its bones' keys), so a keyed pose has it as it was then, not as it is on the frame shown; worked out with the
    * rest, only in a bone layer with IK. */
-  struct OuterAt {
-    Transform2D pose, carry, flip;
-    float stretch = 1.0f;
-    bool operator==(const OuterAt &) const = default;
-  };
-  std::map<int, OuterAt> outer_keyed;
+  std::map<int, BoneOuterAt> outer_keyed;
+  /* That bone's frame now as it would be with no springs, where any sway it; worked out with the rest. */
+  std::optional<BoneOuterAt> outer_still;
   /* Set as a move starts (bones_mark_carried), never saved: it comes along with a bone moving in a bone layer around
    * this one, so picked or not it isn't moved itself. */
   bool outer_carried = false;
+  /* How far IK reaching for its end has turned this bone back, all in all, where that keeps the angle of what hangs from it
+   * (Keep Angle): so as to turn what hangs from it in bone layers inside too, never saved. */
+  BoneTurnNoted ik_turned;
   /* A bone swap (anim/bone_family.hh): this bone stands in for bone `swap_bone` of bone layer
    * `swap_layer`, its counterpart in another child of a switch (a bent leg's shin for the straight
    * leg's). 0: none. Swaps don't share poses; they say which bone is which across children. */
@@ -959,6 +984,10 @@ struct Bone {
    * saved). */
   Transform2D controller_frames_to_keys;
   float2 controller_knob_pull_now;
+  /* Pulled by constraints, how far the knob is seen to go for a move of its keys' place (a part Copy Location gives way by its
+   * share), from the place its keys had it then. */
+  Transform2D controller_knob_gives;
+  float2 controller_knob_gives_from;
   /* Each side's timing: the knob's keys in its action as (frame, how far along the side), past frame 0, never going
    * back; empty, frame N is N out (worked out, never saved). */
   std::array<std::vector<float2>, CONTROLLER_SIDES> controller_timing;
@@ -1294,6 +1323,12 @@ struct Revision {
   bool operator==(const Revision &) const { return true; }
 };
 
+/* Layer::switch_held: found out again as edits are recorded, so no difference between two layers. */
+struct SwitchHeld {
+  std::map<uint64_t, uint64_t> by;
+  bool operator==(const SwitchHeld &) const { return true; }
+};
+
 /* A drawing's place in the animator's order of work, marked on the timeline. */
 enum class FrameMark : unsigned char { None, Key, Breakdown, InBetween };
 
@@ -1384,6 +1419,9 @@ struct Layer {
    * same-named switches at the same place inside its different children link (a Mouth in each view of
    * Heads). A switch's child: the other names it answers to (an alias: the profile "Oh" for O). */
   uint64_t switch_link = 0;
+  /* A linked switch's own child, shown on frame 0 before it was linked: what it shows where it has none of the names picked.
+   * (Its keys and value are the group's names.) 0: its first. */
+  uint64_t switch_own = 0;
   bool switch_link_off = false;
   bool link_same_named = true;
   std::vector<std::string> switch_aliases;
@@ -1391,6 +1429,9 @@ struct Layer {
    * the keys want that it has no child for, now (it keeps its last match). */
   std::string link_name_seen;
   std::string switch_missing;
+  /* Runtime: the drawings a switch's keys name that were grouped or wrapped since, inside it, each with its layer that holds
+   * it now (switch_links_update): what they show once one is deleted or moved out. */
+  SwitchHeld switch_held;
   uint64_t switch_shown = 0;
   float switch_rig = 0.0f;
   bool switch_rig_set = false;

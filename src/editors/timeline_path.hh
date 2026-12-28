@@ -28,9 +28,10 @@ struct Context;
 struct KeySettings;
 
 /* The timeline's Interpolation menu's modes (with their curves and Strength), `current` ticked unless `mixed`; a
- * choice calls `set` with anim.keys_interpolation_set's arguments for it (interp= or ease=). In timeline.cc. */
+ * choice calls `set` with anim.keys_interpolation_set's arguments for it (interp= or ease=). `new_keys`: for the keys made next,
+ * which can't be Cycles. In timeline.cc. */
 void timeline_interp_modes(const KeySettings &current, bool mixed, bool mixed_ease, bool separators,
-                           const std::function<void(const OpArgs &)> &set);
+                           const std::function<void(const OpArgs &)> &set, bool new_keys = false);
 
 /* What the strip shows: the path of the stretch picked (teal), else nothing (it is hidden). */
 std::vector<MotionPathTarget> timeline_path_strip_targets(Context &C);

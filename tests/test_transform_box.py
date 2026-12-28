@@ -1072,4 +1072,30 @@ up, side_on = wm.cursor_image("shear", 0.0), wm.cursor_image("shear", 90.0)
 assert up[(4 * 32 + 16) * 4 + 3] > 0 and up[(16 * 32 + 4) * 4 + 3] == 0, "up and down"
 assert side_on[(16 * 32 + 4) * 4 + 3] > 0 and side_on[(4 * 32 + 16) * 4 + 3] == 0, "turned: sideways"
 
+# --- Auto Keying switched off and on between two drags of a kept box stays as it was switched ---------------------------
+for kind in ("points", "bones"):
+    assert ops.wm.read_homefile(confirmed="1") == OK
+    if kind == "bones":
+        assert ops.layer.new_bone() == OK
+        assert ops.armature.bone_add(name="Arm", head_x="0", head_y="0", tail_x="1", tail_y="0.5") == OK
+        assert ops.armature.bone_add(name="Hand", head_x="0", head_y="1", tail_x="1", tail_y="1") == OK
+        ops.armature.select_all()
+        assert ops.wm.tool_transform_bones() == OK
+    else:
+        layers.active.add_primitive("BOX", [(0.0, 0.0), (1.0, 1.0)], fill=True)
+        assert ops.mesh.select_all() == OK
+        assert ops.wm.tool_transform_points() == OK
+    doc.auto_key = True
+    box = shown()
+    assert box["drawn"], kind
+    press(box["handles"][TR], tuple(v + 30.0 for v in box["handles"][TR]), ctrl=True)
+    # (After an undo too, which brings the box back as the first drag left it.)
+    for on, undo in ((False, False), (False, True), (True, False), (True, True)):
+        doc.auto_key, doc.motion_paths = on, on
+        if undo:
+            assert ops.ed.undo() == OK
+        box = shown()
+        press(box["handles"][BR], (box["handles"][BR][0] + 20.0, box["handles"][BR][1]))
+        assert (doc.auto_key, doc.motion_paths) == (on, on), (kind, "switched", on, "and dragged:", doc.auto_key, doc.motion_paths)
+
 print("transform box: ok")

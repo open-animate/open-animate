@@ -99,8 +99,8 @@ assert oanim.ops.object.modifier_duplicate(index=str(k)) == {'CANCELLED'}
 assert sum(m["type"] == "ARMATURE" for m in art.modifiers) == 1
 
 # A target drawing its own line along what it gives (Use Parent Line off) loses it to the layer's, which is said, in the
-# words an applied sub shape has; not where the target has no line, or follows the parent's, or where the layer has none
-# to give and leaves the target its own.
+# words an applied sub shape has; not where the target has no line, or follows the parent's. Where the layer has none to
+# give the target keeps its own in its layer, no longer along the edge in front: said too.
 for own, target_line, layer_line in ((True, True, True), (False, True, True), (True, False, True), (True, True, False)):
     assert oanim.ops.wm.read_homefile(confirmed="1") == {'FINISHED'}
     layers = oanim.data.layers
@@ -121,5 +121,7 @@ for own, target_line, layer_line in ((True, True, True), (False, True, True), (T
     told = oanim.wm.banner_report()
     went = "Applied: Cutter's own line went, the edges take the parent's line"
     assert (told[0] != said and told[3] == went) == (own and target_line and layer_line), (own, target_line, layer_line, told)
+    stays = "Applied: Cutter's own line stays in its layer: where that is below, the fill covers part of it"
+    assert (told[0] != said and told[3] == stays) == (not layer_line), (own, target_line, layer_line, told)
 
 print("modifier_apply: ok")

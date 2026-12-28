@@ -3,7 +3,9 @@
 #include <set>
 #include <algorithm>
 #include <cfloat>
+#include <climits>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <optional>
 
@@ -28,6 +30,23 @@ Layer *layer_mirror_partner(Document &doc, uint64_t id)
       if (l.name == other && l.id != id && l.has_drawing()) {
         return &l;
       }
+    }
+  }
+  /* Then the nearest group's around it that has one: a character's own, not that of another with the same names. */
+  const std::function<Layer *(Layer &)> among = [&](Layer &group) -> Layer * {
+    for (Layer &l : group.children) {
+      if (l.name == other && l.id != id && l.has_drawing()) {
+        return &l;
+      }
+      if (Layer *found = among(l)) {
+        return found;
+      }
+    }
+    return nullptr;
+  };
+  for (Layer *around = layer_parent(doc, id); around; around = layer_parent(doc, around->id)) {
+    if (Layer *found = among(*around)) {
+      return found;
     }
   }
   for (const Layer *flat : document_layers_flat(doc)) {
@@ -363,7 +382,7 @@ static int partner_image(const VectorDrawing &src, int point, const VectorDrawin
       best_d = dd;
     }
   }
-  return best;
+  return drawing_image_among(src, point, dst, to_partner, best, tolerance);
 }
 
 std::vector<int> layer_mirror_images(Document &doc, const Layer &layer, const Layer &partner,
@@ -401,6 +420,8 @@ int layer_mirror_partners_end(Document &doc, const PartnerMirror &mirror)
     const auto image = [&](int src) { return partner_image(before, src, dst, to_partner, tolerance); };
     /* What the edit changed: a point's place, or a handle of it. */
     std::vector<bool> moved(now.points.size(), false);
+    /* (Its corner alone, made sharp or smooth.) */
+    std::vector<bool> bent(now.points.size(), false);
     for (size_t i = 0; i < now.points.size(); i++) {
       moved[i] = now.points[i].pos != before.points[i].pos;
     }
@@ -410,10 +431,13 @@ int layer_mirror_partners_end(Document &doc, const PartnerMirror &mirror)
         if (a.handle_in != b.handle_in || a.handle_out != b.handle_out || a.aligned != b.aligned) {
           moved[a.point] = true;
         }
+        else if (a.curvature != b.curvature) {
+          bent[a.point] = true;
+        }
       }
     }
     for (int src = 0; src < int(now.points.size()); src++) {
-      if (!moved[src]) {
+      if (!moved[src] && !bent[src]) {
         continue;
       }
       const int j = image(src);
@@ -444,6 +468,12 @@ int layer_mirror_partners_end(Document &doc, const PartnerMirror &mirror)
           const Curve &curve = now.curves[from.curve];
           const CurvePoint &a = curve.points[from.index];
           CurvePoint &b = dst.curves[to.curve].points[to.index];
+          if (!moved[src] && !a.handles_set) {
+            /* Worked out from its curvature there as here. */
+            b.curvature = a.curvature;
+            b.handles_set = false;
+            continue;
+          }
           /* As they show (worked out from the neighbours while not set yet), stored from now on. */
           const float2 here = now.points[src].pos;
           const float2 in = curve_handle(now, curve, from.index, true) - here;
@@ -684,10 +714,55 @@ bool layer_mirror_shape(Document &doc, Layer &layer, int shape, Layer **r_layer,
   return false;
 }
 
-static bool same_look(const Shape &a, const Shape &b)
+/* Whether two colours have the same keys, whichever of them are picked. */
+static bool same_color_keys(const ColorKeys &a, const ColorKeys &b)
 {
-  return a.has_fill == b.has_fill && a.has_outline == b.has_outline && a.style == b.style &&
-         a.material == b.material;
+  if (a.blank() || b.blank()) {
+    return a.blank() == b.blank();
+  }
+  const auto alike = [](std::vector<Key<float>> x, const std::vector<Key<float>> &y) {
+    for (size_t i = 0; i < x.size() && i < y.size(); i++) {
+      x[i].selected = y[i].selected;
+    }
+    return x == y;
+  };
+  for (size_t i = 0; i < COLOR_PARTS; i++) {
+    if (!alike(a[i].keys, b[i].keys) || !(a[i].actions == b[i].actions)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Whether `color`, one with keys, was changed by hand on the frame shown, not recorded yet: it isn't what they gave. */
+static bool color_edited(const ColorKeys &keys, Color color)
+{
+  for (size_t i = 0; i < COLOR_PARTS && !keys.blank(); i++) {
+    if (color_part(color, i) != keys[i].last) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* (`other_frame`: `b` is as it was on another frame, where a colour with keys is another without having been changed.) */
+static bool same_look(const Shape &a, const Shape &b, bool other_frame)
+{
+  if (a.has_fill != b.has_fill || a.has_outline != b.has_outline || a.material != b.material ||
+      !same_color_keys(a.fill_color_keys, b.fill_color_keys) || !same_color_keys(a.line_color_keys, b.line_color_keys))
+  {
+    return false;
+  }
+  if (!other_frame || !shape_colors_keyed(a)) {
+    return a.style == b.style;
+  }
+  Style style = a.style;
+  if (color_edited(a.fill_color_keys, style.fill) || color_edited(a.line_color_keys, style.line)) {
+    return false;
+  }
+  style.fill = a.fill_color_keys.blank() ? style.fill : b.style.fill;
+  style.line = a.line_color_keys.blank() ? style.line : b.style.line;
+  return style == b.style;
 }
 
 BrushSettings brush_mirrored(const BrushSettings &brush)
@@ -799,6 +874,7 @@ void document_mirror_looks(Document &doc, const Document &previous)
       ids.push_back(flat->id);
     }
   }
+  const bool other_frame = doc.frame_current != previous.frame_current;
   for (const uint64_t id : ids) {
     Layer *layer = layer_find(doc, id);
     std::optional<Layer> made, other_made;
@@ -809,7 +885,7 @@ void document_mirror_looks(Document &doc, const Document &previous)
     for (int s = 0; s < int(layer->drawing.shapes.size()); s++) {
       const Shape &shape = layer->drawing.shapes[s];
       const Shape *before = shape_before(was, shape, s);
-      if (!before || same_look(shape, *before)) {
+      if (!before || same_look(shape, *before, other_frame)) {
         continue;
       }
       Layer *other = nullptr;
@@ -819,14 +895,31 @@ void document_mirror_looks(Document &doc, const Document &previous)
       }
       Shape &to = other->drawing.shapes[image];
       const Shape *to_before = shape_before(layer_before(previous, *other, other_made), to, image);
-      if (to_before && !same_look(to, *to_before)) {
+      if (to_before && !same_look(to, *to_before, other_frame)) {
         continue; /* Changed too (both sides edited): it keeps its own. */
       }
       to.has_fill = shape.has_fill;
       to.has_outline = shape.has_outline;
       /* Its brush reflected, where the two were each other's reflections. */
       const bool reflected = to.style.brush == brush_mirrored(before->style.brush);
+      const Color own_fill = to.style.fill, own_line = to.style.line;
+      const bool fill_with = same_color_keys(to.fill_color_keys, before->fill_color_keys);
+      const bool line_with = same_color_keys(to.line_color_keys, before->line_color_keys);
       to.style = shape.style;
+      /* Its colours' keys too, where the two had the same ones; keyed on its own, it takes only an edit made on the frame
+       * shown, for its own keys to record. */
+      if (fill_with) {
+        to.fill_color_keys = shape.fill_color_keys;
+      }
+      else if (other_frame && !color_edited(shape.fill_color_keys, shape.style.fill)) {
+        to.style.fill = own_fill;
+      }
+      if (line_with) {
+        to.line_color_keys = shape.line_color_keys;
+      }
+      else if (other_frame && !color_edited(shape.line_color_keys, shape.style.line)) {
+        to.style.line = own_line;
+      }
       if (reflected) {
         to.style.brush = brush_mirrored(shape.style.brush);
       }
@@ -844,6 +937,8 @@ struct MirrorTarget {
   Layer *layer = nullptr;
   Transform2D to;
   bool self = false;
+  /* How many points it had before. */
+  int points_before = 0;
 };
 
 float place_eps(float2 p)
@@ -851,9 +946,9 @@ float place_eps(float2 p)
   return 1e-4f + 1e-4f * (std::fabs(p.x) + std::fabs(p.y));
 }
 
-int point_at(const VectorDrawing &d, float2 pos)
+int point_at(const VectorDrawing &d, float2 pos, int first = 0)
 {
-  for (int i = 0; i < int(d.points.size()); i++) {
+  for (int i = first; i < int(d.points.size()); i++) {
     if (distance(d.points[i].pos, pos) <= place_eps(pos)) {
       return i;
     }
@@ -878,7 +973,57 @@ bool segment_between(const VectorDrawing &d, int a, int b, ShapeEdge *r_edge, bo
   return false;
 }
 
+/* How many segments join points a and b: a line can lie over another between the same two. */
+int segments_between(const VectorDrawing &d, int a, int b)
+{
+  int found = 0;
+  for (const Curve &curve : d.curves) {
+    for (int s = 0; s < curve.segment_count(); s++) {
+      int f, t;
+      curve_segment_points(curve, s, &f, &t);
+      found += (f == a && t == b) || (f == b && t == a);
+    }
+  }
+  return found;
+}
+
+/* Those segments, in the drawing's order. */
+std::vector<ShapeEdge> segments_joining(const VectorDrawing &d, int a, int b)
+{
+  std::vector<ShapeEdge> found;
+  for (int c = 0; c < int(d.curves.size()); c++) {
+    for (int s = 0; s < d.curves[size_t(c)].segment_count(); s++) {
+      int f, t;
+      curve_segment_points(d.curves[size_t(c)], s, &f, &t);
+      if ((f == a && t == b) || (f == b && t == a)) {
+        found.push_back({c, s});
+      }
+    }
+  }
+  return found;
+}
+
+/* The pairs of points a shape's segments join, in order: which lines it is drawn on, whichever of those lying over one
+ * another. */
+std::vector<std::pair<int, int>> shape_pairs(const VectorDrawing &d, const std::vector<ShapeEdge> &edges)
+{
+  std::vector<std::pair<int, int>> pairs;
+  for (const ShapeEdge &e : edges) {
+    int a, b;
+    curve_segment_points(d.curves[size_t(e.curve)], e.segment, &a, &b);
+    pairs.push_back({std::min(a, b), std::max(a, b)});
+  }
+  std::sort(pairs.begin(), pairs.end());
+  return pairs;
+}
+
 /* The handles of point `i` of a curve as they show, as offsets. */
+/* Whether they are in line: worked out from its neighbours, they are, though it isn't Align yet. */
+bool shown_aligned(const CurvePoint &cp)
+{
+  return cp.handles_set ? cp.aligned : cp.curvature > 0.0f;
+}
+
 std::pair<float2, float2> shown_handles(const VectorDrawing &d, const Curve &curve, int i)
 {
   const float2 here = d.points[curve.points[i].point].pos;
@@ -890,6 +1035,9 @@ MeshPoint image_point(const MeshPoint &p, const Transform2D &to)
   MeshPoint q = p;
   q.pos = to.apply(p.pos);
   q.setup_pos = to.apply(p.setup_pos);
+  /* What it does on other frames (a fill taking its lines' keys, a keyed shape pasted), turned over with it. */
+  q.transform = to.apply_vector(p.transform);
+  place_keys_carry(q.pos_keys, to);
   /* The way the pen leaned, and the stamps' own turn, the other way round. */
   const float2 leans = to.apply_vector({std::cos(p.azimuth), std::sin(p.azimuth)});
   q.azimuth = p.tilt > 0.0f && length(leans) > 0.0f ? std::atan2(leans.y, leans.x) : p.azimuth;
@@ -899,6 +1047,24 @@ MeshPoint image_point(const MeshPoint &p, const Transform2D &to)
   /* Weighted afresh (automatic weights) where it lands. */
   q.weights.clear();
   return q;
+}
+
+/* The image of point `i` of `curve`, on point `point` of the target: its handles as they show, and their keys. */
+CurvePoint image_curve_point(const VectorDrawing &d, const Curve &curve, int i, int point, const Transform2D &to)
+{
+  CurvePoint cp = curve.points[size_t(i)];
+  Transform2D turn = to;
+  turn.tx = turn.ty = 0.0f;
+  handle_keys_carry(cp, true, turn);
+  handle_keys_carry(cp, false, turn);
+  const auto [in, out] = shown_handles(d, curve, i);
+  cp.point = point;
+  cp.handle_in = to.apply_vector(in);
+  cp.handle_out = to.apply_vector(out);
+  cp.aligned = shown_aligned(curve.points[size_t(i)]);
+  cp.handles_set = true;
+  cp.select_in = cp.select_out = false;
+  return cp;
 }
 
 }  // namespace
@@ -912,22 +1078,88 @@ static int old_image(Document &doc, Layer &layer, const MirrorTarget &target, in
   return layer_mirror_images(doc, layer, *target.layer, {point})[0];
 }
 
-static void mirror_new_geometry(Document &doc, Layer &layer, const Layer &was, const MirrorTarget &target)
+/* The pairs of points a drawing's segments join, each both ways round. */
+static std::set<std::pair<int, int>> joined_pairs(const VectorDrawing &d)
 {
-  VectorDrawing &src = layer.drawing;
-  const int n0 = int(was.drawing.points.size());
-  const int s0 = int(was.drawing.shapes.size());
-  const bool closed_one = [&] {
-    for (int c = 0; c < int(src.curves.size()) && c < int(was.drawing.curves.size()); c++) {
-      if (src.curves[c].closed && !was.drawing.curves[c].closed) {
+  std::set<std::pair<int, int>> out;
+  for (const Curve &curve : d.curves) {
+    for (int s = 0; s < curve.segment_count(); s++) {
+      int a, b;
+      curve_segment_points(curve, s, &a, &b);
+      out.insert({a, b});
+      out.insert({b, a});
+    }
+  }
+  return out;
+}
+
+/* What an old line of `was` went on into in curve `now`, from its open ends: it is the `r_count` points from `r_first` on.
+ * False where it didn't go on, or into another line (`joined`: the pairs of points joined before). */
+static bool curve_grown_from(const VectorDrawing &was, const std::set<std::pair<int, int>> &joined, const Curve &now, int *r_first,
+                             int *r_count)
+{
+  const int m = int(now.points.size());
+  if (now.closed) {
+    return false;
+  }
+  const auto joined_between = [&](int a, int b) {
+    for (int i = a; i < b; i++) {
+      if (joined.count({now.points[size_t(i)].point, now.points[size_t(i + 1)].point}) > 0) {
         return true;
       }
     }
     return false;
-  }();
-  if (int(src.points.size()) <= n0 && int(src.shapes.size()) <= s0 && !closed_one) {
+  };
+  for (const Curve &before : was.curves) {
+    const int n = int(before.points.size());
+    if (before.closed || n == 0 || n >= m) {
+      continue;
+    }
+    for (int first = 0; first + n <= m; first++) {
+      bool forward = true, back = true;
+      for (int i = 0; i < n && (forward || back); i++) {
+        const int p = now.points[size_t(first + i)].point;
+        forward = forward && p == before.points[size_t(i)].point;
+        back = back && p == before.points[size_t(n - 1 - i)].point;
+      }
+      if ((forward || back) && !joined_between(0, first) && !joined_between(first + n - 1, m - 1)) {
+        *r_first = first;
+        *r_count = n;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool curve_same_points(const Curve &a, const Curve &b)
+{
+  return a.closed == b.closed && std::equal(a.points.begin(), a.points.end(), b.points.begin(), b.points.end(),
+                                            [](const CurvePoint &p, const CurvePoint &q) { return p.point == q.point; });
+}
+
+/* (A line between points that were there, the pen from one line's end to another's, is new too.) */
+static bool drawing_curves_changed(const VectorDrawing &now, const VectorDrawing &was)
+{
+  return !std::equal(now.curves.begin(), now.curves.end(), was.curves.begin(), was.curves.end(), curve_same_points);
+}
+
+/* Whether anything may have been added to a drawing. */
+static bool drawing_gained(const VectorDrawing &now, const VectorDrawing &was)
+{
+  return now.points.size() > was.points.size() || now.shapes.size() > was.shapes.size() || drawing_curves_changed(now, was);
+}
+
+static void mirror_new_geometry(Document &doc, Layer &layer, const Layer &was, const MirrorTarget &target, bool into_setup)
+{
+  VectorDrawing &src = layer.drawing;
+  const int n0 = int(was.drawing.points.size());
+  const int s0 = int(was.drawing.shapes.size());
+  if (!drawing_gained(src, was.drawing)) {
     return;
   }
+  const auto same_points = curve_same_points;
+  const bool curves_changed = drawing_curves_changed(src, was.drawing);
   /* Only a step that added to what was there (the old points still first, in order): one that
    * rebuilt the drawing (a Boolean applied, levels rebuilt) isn't drawing new geometry. */
   for (int i = 0; i < n0; i++) {
@@ -939,43 +1171,180 @@ static void mirror_new_geometry(Document &doc, Layer &layer, const Layer &was, c
   /* Work from a copy of this layer as it is, as the target may be the layer itself. */
   const VectorDrawing from = src;
   const auto is_new = [&](int p) { return p >= n0; };
-  /* (a) Curves of new points only: a reflected copy, unless their image is there already. Its points are its own but where
-   * a curve is joined to another here: on the axis, where a point is its own image, and on a point both have. One that only
-   * happens to be at the place of another line's stays apart, as the two do on this side. */
+  /* The shapes that weren't there: by their ids, as one can go in under the others (a Fill Bucket's), else those past the
+   * ones there were. */
+  std::vector<bool> shape_new(from.shapes.size(), false);
+  {
+    std::set<uint64_t> ids;
+    for (const Shape &shape : was.drawing.shapes) {
+      ids.insert(shape.id);
+    }
+    for (size_t s = 0; s < from.shapes.size(); s++) {
+      shape_new[s] = ids.contains(0) || int(from.shapes.size()) <= s0 ? int(s) >= s0 : !ids.contains(from.shapes[s].id);
+    }
+  }
+  /* The images of those that went in under what was there, kept to go under it on the other side too. */
+  int old_from = 0;
+  while (old_from < int(shape_new.size()) && shape_new[size_t(old_from)]) {
+    old_from++;
+  }
+  const bool under = old_from > 0 && old_from < int(shape_new.size());
+  std::vector<std::pair<int, size_t>> under_copies;
+  using Pairs = std::set<std::pair<int, int>>;
+  Pairs were_joined = curves_changed ? joined_pairs(was.drawing) : Pairs();
+  const Pairs are_joined = curves_changed ? joined_pairs(from) : Pairs();
+  /* (Two points a line was laid over another between are joined anew.) */
+  std::erase_if(were_joined, [&](const std::pair<int, int> &pair) {
+    return segments_between(from, pair.first, pair.second) > segments_between(was.drawing, pair.first, pair.second);
+  });
+  const auto as_it_was = [&](size_t c) { return c < was.drawing.curves.size() && same_points(from.curves[c], was.drawing.curves[c]); };
+  /* A point's image: itself on the axis, where its copy went (point_image), or, one that was there, the one it had; else -1. */
   std::map<int, int> curve_image, point_image;
+  const auto place_of = [&](int p) { return target.to.apply(from.points[size_t(p)].pos); };
+  const auto image_of = [&](int p) {
+    if (const auto it = point_image.find(p); it != point_image.end()) {
+      return it->second;
+    }
+    if (target.self && distance(from.points[size_t(p)].pos, place_of(p)) <= place_eps(place_of(p))) {
+      return p;
+    }
+    return is_new(p) ? -1 : old_image(doc, layer, target, p);
+  };
+  /* The same, made where there is none. */
+  const auto image_made = [&](int p) {
+    int image = image_of(p);
+    if (image < 0) {
+      target.layer->drawing.points.push_back(image_point(from.points[size_t(p)], target.to));
+      image = int(target.layer->drawing.points.size()) - 1;
+    }
+    point_image[p] = image;
+    return image;
+  };
+  /* Whether the image of segment a-b is there: between their images, or points where those would be (for a new one, a point
+   * as new: one that was there is another's, whose place it was clicked at). A line begun or ended slowly has several points
+   * in one place: any of them can be the one. */
+  const auto images_at = [&](int p) {
+    std::vector<int> images;
+    const VectorDrawing &dst = target.layer->drawing;
+    if (const int image = image_of(p); image >= 0) {
+      images.push_back(image);
+      return images;
+    }
+    for (int i = point_at(dst, place_of(p), is_new(p) ? target.points_before : 0); i >= 0; i = point_at(dst, place_of(p), i + 1)) {
+      images.push_back(i);
+    }
+    return images;
+  };
+  const auto segment_there = [&](int a, int b) {
+    std::set<std::pair<int, int>> pairs;
+    for (const int ia : images_at(a)) {
+      for (const int ib : images_at(b)) {
+        pairs.insert({std::min(ia, ib), std::max(ia, ib)});
+      }
+    }
+    int found = 0;
+    for (const auto &[ia, ib] : pairs) {
+      found += ia != ib || a == b ? segments_between(target.layer->drawing, ia, ib) : 0;
+    }
+    return !pairs.empty() && found >= segments_between(from, a, b);
+  };
+  /* The open curve through the images of `count` points of `curve` from `first` on, in either direction, or -1. */
+  const auto image_curve = [&](const Curve &curve, int first, int count) {
+    std::vector<int> images;
+    for (int i = first; i < first + count; i++) {
+      images.push_back(image_of(curve.points[size_t(i)].point));
+    }
+    const VectorDrawing &dst = target.layer->drawing;
+    const auto same = [](const CurvePoint &cp, int image) { return cp.point == image; };
+    for (int c = 0; c < int(dst.curves.size()); c++) {
+      const std::vector<CurvePoint> &there = dst.curves[size_t(c)].points;
+      if (!dst.curves[size_t(c)].closed && (std::equal(there.begin(), there.end(), images.begin(), images.end(), same) ||
+                                            std::equal(there.rbegin(), there.rend(), images.begin(), images.end(), same)))
+      {
+        return c;
+      }
+    }
+    return -1;
+  };
+  /* A curve that wasn't there, some of whose points were: a line drawn from another's end, or up to one, nothing cut for it.
+   * (Not one that a line begun before went on into, which its image goes on into too.) */
+  const auto drawn_on_old = [&](size_t c) {
+    const Curve &curve = from.curves[c];
+    if (as_it_was(c) || curve.segment_count() == 0) {
+      return false;
+    }
+    for (int s = 0; s < curve.segment_count(); s++) {
+      int a, b;
+      curve_segment_points(curve, s, &a, &b);
+      if (were_joined.count({a, b}) > 0) {
+        return false;
+      }
+    }
+    for (const CurvePoint &cp : curve.points) {
+      for (auto it = were_joined.lower_bound({cp.point, INT_MIN}); it != were_joined.end() && it->first == cp.point; ++it) {
+        if (are_joined.count(*it) == 0) {
+          return false;
+        }
+      }
+    }
+    int first = 0, count = 0;
+    return !curve_grown_from(was.drawing, were_joined, curve, &first, &count) || image_curve(curve, first, count) < 0;
+  };
+  /* Whether lines that were there before any image was made have as many segments between the images of points a and b as
+   * there are between those two here, by place: over a line that was there with its image (a copy pasted in place, a fill
+   * along it), that is its image, and the new one's is still to be made. */
+  const size_t lines_there = target.layer->drawing.curves.size();
+  const auto segments_at = [](const VectorDrawing &d, size_t lines, float2 from_place, float2 to_place) {
+    int found = 0;
+    for (size_t c = 0; c < lines; c++) {
+      for (int s = 0; s < d.curves[c].segment_count(); s++) {
+        int a, b;
+        curve_segment_points(d.curves[c], s, &a, &b);
+        const float2 pa = d.points[size_t(a)].pos, pb = d.points[size_t(b)].pos;
+        const auto at = [](float2 p, float2 place) { return distance(p, place) <= place_eps(place); };
+        found += (at(pa, from_place) && at(pb, to_place)) || (at(pa, to_place) && at(pb, from_place));
+      }
+    }
+    return found;
+  };
+  const auto image_there = [&](int a, int b) {
+    const int found = segments_at(target.layer->drawing, lines_there, place_of(a), place_of(b));
+    return found > 0 &&
+           found >= segments_at(from, from.curves.size(), from.points[size_t(a)].pos, from.points[size_t(b)].pos);
+  };
+  /* (a) New curves, of new points or joined to old ones too: a reflected copy, unless their image is there already. Its
+   * points are its own but where a curve is joined to another here: on the axis, where a point is its own image, and on a
+   * point both have. One that only happens to be at the place of another line's stays apart, as the two do on this side. */
   for (int c = 0; c < int(from.curves.size()); c++) {
     const Curve &curve = from.curves[c];
-    if (curve.points.empty() ||
-        !std::all_of(curve.points.begin(), curve.points.end(), [&](const CurvePoint &cp) { return is_new(cp.point); }))
-    {
+    if (curve.points.empty()) {
       continue;
     }
     VectorDrawing &dst = target.layer->drawing;
     bool there = true;
-    for (const CurvePoint &cp : curve.points) {
-      there = there && point_at(dst, target.to.apply(from.points[cp.point].pos)) >= 0;
+    if (std::all_of(curve.points.begin(), curve.points.end(), [&](const CurvePoint &cp) { return is_new(cp.point); })) {
+      if (curve.segment_count() == 0) {
+        there = point_at(dst, place_of(curve.points.front().point)) >= 0;
+      }
+      for (int s = 0; s < curve.segment_count() && there; s++) {
+        int a, b;
+        curve_segment_points(curve, s, &a, &b);
+        there = image_there(a, b);
+      }
+    }
+    else if (drawn_on_old(size_t(c))) {
+      for (int s = 0; s < curve.segment_count() && there; s++) {
+        int a, b;
+        curve_segment_points(curve, s, &a, &b);
+        there = segment_there(a, b);
+      }
     }
     if (there) {
       continue;
     }
     Curve copy = curve;
     for (int i = 0; i < int(curve.points.size()); i++) {
-      const int p = curve.points[i].point;
-      if (!point_image.count(p)) {
-        const float2 at = target.to.apply(from.points[p].pos);
-        const bool on_axis = target.self && distance(from.points[p].pos, at) <= place_eps(at);
-        if (!on_axis) {
-          dst.points.push_back(image_point(from.points[p], target.to));
-        }
-        point_image[p] = on_axis ? p : int(dst.points.size()) - 1;
-      }
-      CurvePoint &cp = copy.points[i];
-      cp.point = point_image[p];
-      const auto [in, out] = shown_handles(from, curve, i);
-      cp.handle_in = target.to.apply_vector(in);
-      cp.handle_out = target.to.apply_vector(out);
-      cp.handles_set = true;
-      cp.select_in = cp.select_out = false;
+      copy.points[size_t(i)] = image_curve_point(from, curve, i, image_made(curve.points[size_t(i)].point), target.to);
     }
     dst.curves.push_back(std::move(copy));
     curve_image[c] = int(dst.curves.size()) - 1;
@@ -983,9 +1352,9 @@ static void mirror_new_geometry(Document &doc, Layer &layer, const Layer &was, c
   std::vector<bool> shape_done(from.shapes.size(), false);
   const size_t first_copy = target.layer->drawing.shapes.size();
   std::vector<uint64_t> copied_from;
-  for (int s = s0; s < int(from.shapes.size()); s++) {
+  for (int s = 0; s < int(from.shapes.size()); s++) {
     const Shape &shape = from.shapes[s];
-    if (shape.edges.empty() || !std::all_of(shape.edges.begin(), shape.edges.end(),
+    if (!shape_new[size_t(s)] || shape.edges.empty() || !std::all_of(shape.edges.begin(), shape.edges.end(),
                                             [&](const ShapeEdge &e) { return curve_image.count(e.curve) > 0; }))
     {
       continue;
@@ -997,13 +1366,157 @@ static void mirror_new_geometry(Document &doc, Layer &layer, const Layer &was, c
     }
     copy.style.brush = brush_mirrored(shape.style.brush);
     copied_from.push_back(shape.id);
+    under_copies.push_back({s, target.layer->drawing.shapes.size()});
     target.layer->drawing.shapes.push_back(std::move(copy));
     shape_done[s] = true;
   }
 
-  /* (b) New points in curves that were there: a knife's cut (one point between two old ones) cuts
-   * the image segment at the reflected spot; points added at an open end (Extrude, the pen going on)
-   * extend the image curve's end. */
+  /* A line drawn on from the middle of one that was there, by the shape that was there (Extrude): its image's shape goes on
+   * into the copy too. */
+  for (int s = 0; s < int(from.shapes.size()); s++) {
+    const Shape &shape = from.shapes[size_t(s)];
+    if (shape_new[size_t(s)] ||
+        std::none_of(shape.edges.begin(), shape.edges.end(), [&](const ShapeEdge &e) { return curve_image.count(e.curve) > 0; }))
+    {
+      continue;
+    }
+    VectorDrawing &dst = target.layer->drawing;
+    std::vector<ShapeEdge> gained;
+    std::vector<int> on(first_copy, 0);
+    for (const ShapeEdge &e : shape.edges) {
+      if (const auto it = curve_image.find(e.curve); it != curve_image.end()) {
+        gained.push_back({it->second, e.segment});
+        continue;
+      }
+      int a, b;
+      curve_segment_points(from.curves[size_t(e.curve)], e.segment, &a, &b);
+      const int ia = image_of(a), ib = image_of(b);
+      ShapeEdge image;
+      bool reversed = false;
+      if (ia < 0 || ib < 0 || !segment_between(dst, ia, ib, &image, &reversed)) {
+        continue;
+      }
+      for (size_t k = 0; k < first_copy; k++) {
+        const Shape &other = dst.shapes[k];
+        if (other.has_fill == shape.has_fill && other.has_outline == shape.has_outline &&
+            std::find(other.edges.begin(), other.edges.end(), image) != other.edges.end())
+        {
+          on[k]++;
+        }
+      }
+    }
+    if (const auto most = std::max_element(on.begin(), on.end()); most != on.end() && *most > 0) {
+      std::vector<ShapeEdge> &edges = dst.shapes[size_t(most - on.begin())].edges;
+      edges.insert(edges.end(), gained.begin(), gained.end());
+    }
+  }
+
+  /* (b) Points added at the open end of a curve that was there (Extrude, the pen going on, or to another line's end) extend
+   * the image curve's end. */
+  for (int c = 0; c < int(from.curves.size()); c++) {
+    const Curve &curve = from.curves[c];
+    const int m = int(curve.points.size());
+    int first = 0, count = 0;
+    if (curve_image.count(c) || as_it_was(size_t(c)) || !curve_grown_from(was.drawing, were_joined, curve, &first, &count)) {
+      continue;
+    }
+    VectorDrawing &dst = target.layer->drawing;
+    for (const bool after : {true, false}) {
+      const int step = after ? 1 : -1, end_i = after ? first + count - 1 : first;
+      if (end_i + step < 0 || end_i + step >= m) {
+        continue;
+      }
+      const int e = image_of(curve.points[size_t(end_i)].point);
+      if (e < 0 || segment_there(curve.points[size_t(end_i)].point, curve.points[size_t(end_i + step)].point)) {
+        continue; /* (Mirrored already.) */
+      }
+      /* The line's own image, or, where that is another shape, whichever line ends there. */
+      CurveEnd end{image_curve(curve, first, count), false};
+      if (end.curve >= 0) {
+        end.at_end = dst.curves[size_t(end.curve)].points.back().point == e;
+      }
+      else {
+        end = drawing_curve_end_at(dst, e);
+      }
+      /* Where none does (this line goes along the axis and then off it, both sides sharing it there), a line of its own from
+       * that point on. */
+      const bool branches = end.curve < 0;
+      if (branches) {
+        end = {int(dst.curves.size()), true};
+        CurvePoint from_here;
+        from_here.point = e;
+        Curve branch;
+        branch.points.push_back(from_here);
+        dst.curves.push_back(std::move(branch));
+      }
+      if (!end.at_end) {
+        drawing_reverse_curve(dst, end.curve);
+      }
+      const int segments_before = dst.curves[size_t(end.curve)].segment_count();
+      /* Grown at its end, the image runs outward as this side does when this side grows at its end too. */
+      const auto handles_put = [&](CurvePoint &cp, int k) {
+        const auto [in, out] = shown_handles(from, curve, k);
+        cp.handle_in = target.to.apply_vector(after ? in : out);
+        cp.handle_out = target.to.apply_vector(after ? out : in);
+        cp.handles_set = true;
+        cp.curvature = curve.points[size_t(k)].curvature;
+        cp.aligned = shown_aligned(curve.points[size_t(k)]);
+      };
+      /* The end it grows from bends to its new neighbour, as on this side. */
+      handles_put(dst.curves[size_t(end.curve)].points.back(), end_i);
+      for (int k = end_i + step; k >= 0 && k < m; k += step) {
+        CurvePoint cp;
+        cp.point = image_made(curve.points[size_t(k)].point);
+        handles_put(cp, k);
+        dst.curves[size_t(end.curve)].points.push_back(cp);
+      }
+      const int segments_after = dst.curves[size_t(end.curve)].segment_count();
+      if (branches) {
+        const ShapeEdge went_on{c, after ? end_i : end_i - 1};
+        for (int s = 0; s < int(from.shapes.size()); s++) {
+          const Shape &shape = from.shapes[size_t(s)];
+          if (!shape_new[size_t(s)] && std::find(shape.edges.begin(), shape.edges.end(), went_on) != shape.edges.end()) {
+            Shape copy = shape;
+            copy.id = 0;
+            copy.has_fill = false;
+            copy.edges.clear();
+            for (int sgm = 0; sgm < segments_after; sgm++) {
+              copy.edges.push_back({end.curve, sgm});
+            }
+            copy.style.brush = brush_mirrored(shape.style.brush);
+            copied_from.resize(dst.shapes.size() - first_copy, 0);
+            copied_from.push_back(0);
+            dst.shapes.push_back(std::move(copy));
+          }
+        }
+        continue;
+      }
+      /* Lines along the whole curve grow with it, as Extrude grows them; not where the pen went on in another look here,
+       * which is a line of its own on what is new. */
+      const ShapeEdge grew{c, after ? end_i : end_i - 1};
+      const bool new_look = std::none_of(from.shapes.begin(), from.shapes.end(), [&](const Shape &shape) {
+        return !shape_new[size_t(&shape - from.shapes.data())] &&
+               std::find(shape.edges.begin(), shape.edges.end(), grew) != shape.edges.end();
+      });
+      for (Shape &shape : dst.shapes) {
+        if (new_look) {
+          break;
+        }
+        int on_curve = 0;
+        for (const ShapeEdge &edge : shape.edges) {
+          on_curve += edge.curve == end.curve;
+        }
+        if (on_curve == segments_before && !shape.has_fill) {
+          for (int sgm = segments_before; sgm < segments_after; sgm++) {
+            shape.edges.push_back({end.curve, sgm});
+          }
+        }
+      }
+    }
+  }
+
+  /* New points in curves that were there: a knife's cut (one point between two old ones) cuts the image segment at the
+   * reflected spot. */
   for (int c = 0; c < int(from.curves.size()); c++) {
     const Curve &curve = from.curves[c];
     const int m = int(curve.points.size());
@@ -1046,6 +1559,21 @@ static void mirror_new_geometry(Document &doc, Layer &layer, const Layer &was, c
             best_t = t;
           }
         }
+        /* On a segment that moves, it goes on as the one cut does: an exact cut of it, moved as it is on every frame. */
+        for (float step = 1.0f / 512.0f; step > 1e-7f; step *= 0.5f) {
+          for (const float t : {best_t - step, best_t + step}) {
+            if (const float dd = distance(bezier_eval(ctrl, std::clamp(t, 0.0f, 1.0f)), at); dd < best_d) {
+              best_d = dd;
+              best_t = std::clamp(t, 0.0f, 1.0f);
+            }
+          }
+        }
+        if (best_d <= 4.0f * place_eps(at) && drawing_points_move(dst)) {
+          const VectorDrawing uncut = dst;
+          drawing_split_segment(dst, edge, best_t);
+          drawing_splits_follow(dst, uncut, edge, {best_t}, doc.frame_current, into_setup);
+          continue;
+        }
         const int q = drawing_split_segment(dst, edge, best_t);
         dst.points[q].pos = at;
         dst.points[q].setup_pos = target.to.apply(from.points[p].setup_pos);
@@ -1083,85 +1611,77 @@ static void mirror_new_geometry(Document &doc, Layer &layer, const Layer &was, c
         }
         continue;
       }
-      /* At an open end: the old point it grows from. */
-      const bool after_old = prev >= 0 && !is_new(prev) && next < 0;
-      const bool before_old = next >= 0 && !is_new(next) && prev < 0;
-      if (!after_old && !before_old) {
-        continue;
-      }
-      const int e = old_image(doc, layer, target, after_old ? prev : next);
-      if (e < 0) {
-        continue;
-      }
-      CurveEnd end = drawing_curve_end_at(dst, e);
-      if (end.curve < 0) {
-        continue;
-      }
-      if (!end.at_end) {
-        drawing_reverse_curve(dst, end.curve);
-      }
-      /* The run of new points from that end outward, in order. */
-      std::vector<int> run;
-      if (after_old) {
-        for (int k = i; k < m && is_new(curve.points[k].point); k++) {
-          run.push_back(k);
-        }
-      }
-      else {
-        for (int k = i; k >= 0 && is_new(curve.points[k].point); k--) {
-          run.push_back(k);
-        }
-      }
-      Curve &grown = dst.curves[end.curve];
-      const int segments_before = grown.segment_count();
-      for (const int k : run) {
-        dst.points.push_back(image_point(from.points[curve.points[k].point], target.to));
-        CurvePoint cp;
-        cp.point = int(dst.points.size()) - 1;
-        const auto [kin, kout] = shown_handles(from, curve, k);
-        /* Grown at its end, the image runs outward as this side does when this side grows at its end too. */
-        cp.handle_in = target.to.apply_vector(after_old ? kin : kout);
-        cp.handle_out = target.to.apply_vector(after_old ? kout : kin);
-        cp.handles_set = true;
-        cp.curvature = curve.points[k].curvature;
-        cp.aligned = curve.points[k].aligned;
-        grown.points.push_back(cp);
-      }
-      /* Lines along the whole curve grow with it, as Extrude grows them. */
-      const int segments_after = grown.segment_count();
-      for (Shape &shape : dst.shapes) {
-        int on_curve = 0;
-        for (const ShapeEdge &edge : shape.edges) {
-          on_curve += edge.curve == end.curve;
-        }
-        if (on_curve == segments_before && !shape.has_fill) {
-          for (int sgm = segments_before; sgm < segments_after; sgm++) {
-            shape.edges.push_back({end.curve, sgm});
-          }
-        }
-      }
-      i += int(run.size()) - 1;
     }
   }
 
-  /* (d) A curve closed (Close Curve, F on its ends): the image curve closes too. */
+  /* (d) A curve closed (Close Curve, F on its ends, the pen from one to the other, which can turn it round): the image
+   * curve closes too. */
   for (int c = 0; c < int(from.curves.size()) && c < int(was.drawing.curves.size()); c++) {
     const Curve &now = from.curves[c], &before = was.drawing.curves[c];
     if (!now.closed || before.closed || now.points.size() < 2 || before.points.empty() ||
-        now.points.front().point != before.points.front().point)
+        (now.points.front().point != before.points.front().point && now.points.front().point != before.points.back().point))
     {
       continue;
     }
-    const int a = old_image(doc, layer, target, now.points.front().point);
-    const int b = old_image(doc, layer, target, now.points.back().point);
-    if (a >= 0 && b >= 0 && a != b) {
-      drawing_make_segment(target.layer->drawing, a, b);
+    VectorDrawing &dst = target.layer->drawing;
+    const int a = image_of(now.points.front().point), b = image_of(now.points.back().point);
+    /* The image as it is, another line between the same two ends or not. */
+    if (const int image = a != b ? image_curve(now, 0, int(now.points.size())) : -1; image >= 0) {
+      Curve &curve = dst.curves[size_t(image)];
+      const bool same_way = curve.points.front().point == a;
+      const int segments_before = curve.segment_count();
+      curve.closed = true;
+      curve.points.back().edge_hidden = false;
+      for (const size_t i : {size_t(0), now.points.size() - 1}) {
+        const auto [in, out] = shown_handles(from, now, int(i));
+        CurvePoint &cp = (i == 0) == same_way ? curve.points.front() : curve.points.back();
+        cp.handle_in = target.to.apply_vector(same_way ? in : out);
+        cp.handle_out = target.to.apply_vector(same_way ? out : in);
+        cp.handles_set = true;
+        cp.curvature = now.points[i].curvature;
+        cp.aligned = shown_aligned(now.points[i]);
+      }
+      const ShapeEdge closing{c, now.segment_count() - 1};
+      const auto shape_on = std::find_if(from.shapes.begin(), from.shapes.end(), [&](const Shape &shape) {
+        return std::find(shape.edges.begin(), shape.edges.end(), closing) != shape.edges.end();
+      });
+      if (shape_on != from.shapes.end()) {
+        for (Shape &shape : dst.shapes) {
+          if (std::count_if(shape.edges.begin(), shape.edges.end(), [&](const ShapeEdge &e) { return e.curve == image; }) ==
+              segments_before)
+          {
+            shape.edges.push_back({image, segments_before});
+            shape.has_fill = shape_on->has_fill;
+          }
+        }
+      }
+      continue;
+    }
+    ShapeEdge edge;
+    bool reversed = false;
+    if (a < 0 || b < 0 || a == b || segment_between(dst, a, b, &edge, &reversed) || !drawing_make_segment(dst, a, b) ||
+        !segment_between(dst, a, b, &edge, &reversed))
+    {
+      continue;
+    }
+    /* The two ends bend into one another as on this side, where the new segment runs from the back to the front. */
+    for (const size_t i : {size_t(0), now.points.size() - 1}) {
+      const auto [in, out] = shown_handles(from, now, int(i));
+      for (CurvePoint &cp : dst.curves[size_t(edge.curve)].points) {
+        if (cp.point == (i == 0 ? a : b)) {
+          cp.handle_in = target.to.apply_vector(reversed ? in : out);
+          cp.handle_out = target.to.apply_vector(reversed ? out : in);
+          cp.handles_set = true;
+          cp.curvature = now.points[i].curvature;
+          cp.aligned = shown_aligned(now.points[i]);
+        }
+      }
     }
   }
 
   /* (c) New shapes over curves that were there (Fill): the same over the image segments. */
-  for (int s = s0; s < int(from.shapes.size()); s++) {
-    if (shape_done[s]) {
+  for (int s = 0; s < int(from.shapes.size()); s++) {
+    if (shape_done[s] || !shape_new[size_t(s)]) {
       continue;
     }
     const Shape &shape = from.shapes[s];
@@ -1174,27 +1694,23 @@ static void mirror_new_geometry(Document &doc, Layer &layer, const Layer &was, c
       }
       int a, b;
       curve_segment_points(from.curves[e.curve], e.segment, &a, &b);
-      const int ia = is_new(a) ? point_at(dst, target.to.apply(from.points[a].pos)) : old_image(doc, layer, target, a);
-      const int ib = is_new(b) ? point_at(dst, target.to.apply(from.points[b].pos)) : old_image(doc, layer, target, b);
-      ShapeEdge edge;
-      bool reversed;
-      ok = ia >= 0 && ib >= 0 && segment_between(dst, ia, ib, &edge, &reversed);
-      edges.push_back(edge);
+      int ia = image_of(a), ib = image_of(b);
+      ia = ia < 0 && is_new(a) ? point_at(dst, place_of(a)) : ia;
+      ib = ib < 0 && is_new(b) ? point_at(dst, place_of(b)) : ib;
+      const std::vector<ShapeEdge> images = ia >= 0 && ib >= 0 ? segments_joining(dst, ia, ib) : std::vector<ShapeEdge>();
+      ok = !images.empty();
+      edges.push_back(ok ? images.front() : ShapeEdge());
     }
     if (!ok) {
       continue;
     }
-    std::vector<ShapeEdge> sorted = edges;
-    const auto edge_less = [](const ShapeEdge &x, const ShapeEdge &y) {
-      return x.curve != y.curve ? x.curve < y.curve : x.segment < y.segment;
+    /* There already: as many shapes on those lines as there are here. */
+    const auto shapes_on = [&](const VectorDrawing &d, const std::vector<std::pair<int, int>> &pairs) {
+      return std::count_if(d.shapes.begin(), d.shapes.end(), [&](const Shape &other) {
+        return other.has_fill == shape.has_fill && other.edges.size() == pairs.size() && shape_pairs(d, other.edges) == pairs;
+      });
     };
-    std::sort(sorted.begin(), sorted.end(), edge_less);
-    bool there = false;
-    for (const Shape &other : dst.shapes) {
-      std::vector<ShapeEdge> theirs = other.edges;
-      std::sort(theirs.begin(), theirs.end(), edge_less);
-      there = there || (theirs == sorted && other.has_fill == shape.has_fill);
-    }
+    const bool there = shapes_on(dst, shape_pairs(dst, edges)) >= shapes_on(from, shape_pairs(from, shape.edges));
     if (there) {
       continue;
     }
@@ -1206,6 +1722,19 @@ static void mirror_new_geometry(Document &doc, Layer &layer, const Layer &was, c
   }
   /* Sub shapes copied with their parent go under its copy. */
   drawing_shapes_copied(target.layer->drawing, first_copy, copied_from, false);
+  if (under) {
+    /* Moved from the back of the list (the last of them first, so the places before stay). */
+    std::vector<Shape> &shapes = target.layer->drawing.shapes;
+    std::vector<Shape> back;
+    for (size_t k = under_copies.size(); k-- > 0;) {
+      const auto &[s, at] = under_copies[k];
+      if (s < old_from && at < shapes.size()) {
+        back.insert(back.begin(), std::move(shapes[at]));
+        shapes.erase(shapes.begin() + std::ptrdiff_t(at));
+      }
+    }
+    shapes.insert(shapes.begin(), std::make_move_iterator(back.begin()), std::make_move_iterator(back.end()));
+  }
   drawing_ensure_ids(target.layer->drawing);
 }
 
@@ -1293,25 +1822,26 @@ void document_mirror_new_done(const Document &doc, uint64_t layer)
   g_mirrored_layers.insert({&doc, layer});
 }
 
-bool layer_mirror_new_geometry(Document &doc, uint64_t id, const Layer &previous)
+bool layer_mirror_new_geometry(Document &doc, uint64_t id, const Layer &previous, bool into_setup, int partner_points)
 {
   Layer *layer = layer_find(doc, id);
   if (!layer || !layer->mirror_x) {
     return false;
   }
   const Transform2D flip{-1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-  MirrorTarget target{layer, flip, true};
+  MirrorTarget target{layer, flip, true, int(previous.drawing.points.size())};
   if (Layer *partner = layer_mirror_partner(doc, id)) {
     if (partner->type != LayerType::Vector || partner->is_reference()) {
       return false;
     }
-    target = {partner, layer_mirror_to_partner(doc, id, partner->id), false};
+    target = {partner, layer_mirror_to_partner(doc, id, partner->id), false,
+              partner_points >= 0 ? partner_points : int(partner->drawing.points.size())};
   }
-  mirror_new_geometry(doc, *layer, previous, target);
+  mirror_new_geometry(doc, *layer, previous, target, into_setup);
   return true;
 }
 
-void document_mirror_new_geometry(Document &doc, const Document &previous)
+void document_mirror_new_geometry(Document &doc, const Document &previous, bool into_setup)
 {
   std::set<uint64_t> done;
   for (const auto &[in, layer] : std::exchange(g_mirrored_layers, {})) {
@@ -1326,7 +1856,12 @@ void document_mirror_new_geometry(Document &doc, const Document &previous)
   for (const Layer *flat : document_layers_flat(doc)) {
     if (flat->type == LayerType::Vector && flat->mirror_x && !flat->is_reference() && !done.contains(flat->id))
     {
-      ids.push_back(flat->id);
+      /* (One of a pair that gained nothing itself is left out: what its other side puts in it isn't mirrored back.) */
+      std::optional<Layer> made;
+      const Layer *was = layer_before(previous, *flat, made);
+      if (!was || drawing_gained(flat->drawing, was->drawing)) {
+        ids.push_back(flat->id);
+      }
     }
   }
   for (const uint64_t id : ids) {
@@ -1335,8 +1870,9 @@ void document_mirror_new_geometry(Document &doc, const Document &previous)
     const Layer *was = layer ? layer_before(previous, *layer, made) : nullptr;
     const Layer *partner = layer_mirror_partner(doc, id);
     /* (Nothing is new in what was a live copy until now: its drawing was its original's.) */
-    if (was && !was->is_reference() && (!partner || layer_find(previous, partner->id))) {
-      layer_mirror_new_geometry(doc, id, *was);
+    const Layer *partner_was = partner ? layer_find(previous, partner->id) : nullptr;
+    if (was && !was->is_reference() && (!partner || partner_was)) {
+      layer_mirror_new_geometry(doc, id, *was, into_setup, partner_was ? int(partner_was->drawing.points.size()) : -1);
     }
   }
 }

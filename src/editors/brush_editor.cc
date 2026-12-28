@@ -28,6 +28,7 @@
 #include "data/ink_stroke.hh"
 #include "editors/brush_pack_window.hh"
 #include "editors/brush_pad.hh"
+#include "editors/color_picker.hh"
 #include "editors/ui.hh"
 #include "gpu/brush_dynamics.hh"
 #include "gpu/gl.hh"
@@ -1542,7 +1543,8 @@ struct FalloffDrag {
   int point = -1, part = 0;
   ImVec2 press;
   float2 was{};
-  TimingCurve curve;
+  /* The curve as the drag began, and as it was kept (empty: none of its own, the plain one shown). */
+  TimingCurve curve, stored;
 };
 /* Each graph's drag and picked point (its handles drawn brighter; X takes it out, V sets its handles): Hardness's,
  * then the Start and End Taper's. */
@@ -1685,7 +1687,7 @@ static void curve_graph(Edit &r, TimingCurve &stored, const TimingCurve &fallbac
   if (g.active) {
     if (ui_drag_let_go()) {
       if (g.dragging) {
-        set(g.curve, false);
+        set(g.stored, false);
       }
       g = {};
       ImGui::PopID();
@@ -1756,6 +1758,7 @@ static void curve_graph(Edit &r, TimingCurve &stored, const TimingCurve &fallbac
     const TimingPoint &p = curve.points[size_t(hit.point)];
     g.was = hit.part == 0 ? p.co : hit.part < 0 ? p.in : p.out;
     g.curve = curve;
+    g.stored = stored;
     ImGui::PopID();
     return;
   }
@@ -2332,7 +2335,9 @@ static void particle_direction_row(Edit &r, BrushSettings &b)
   tooltip_disabled("Which way the particles face before the angle, and Random");
   const ImVec2 c = at + ImVec2(button_w * 0.5f, h * 0.5f);
   ImGui::GetWindowDrawList()->AddTriangleFilled(c + ImVec2(-3.5f, -1.5f), c + ImVec2(3.5f, -1.5f),
-                                                c + ImVec2(0.0f, 2.5f), ImGui::GetColorU32(ImGuiCol_Text));
+                                                c + ImVec2(0.0f, 2.5f),
+                                                set ? ui_col(UiColor::AccentButtonsOn) :
+                                                      ImGui::GetColorU32(ImGuiCol_Text));
   if (ImGui::BeginPopup("##particle_direction_popover")) {
     ImGui::TextDisabled("Particles Face");
     for (int i = 0; i < BRUSH_PARTICLE_DIRECTION_COUNT; i++) {
@@ -2676,7 +2681,8 @@ bool brush_layer_colors_shown(Document & /*doc*/, const BrushSettings &b)
   return brush_layer_colors_any(b);
 }
 
-bool brush_layer_colors_rows(Document &doc, BrushSettings &b, bool *r_finished, const char *ids)
+bool brush_layer_colors_rows(Document &doc, BrushSettings &b, bool *r_finished, const char *ids, bool several,
+                             bool others_changed, bool *r_reset)
 {
   bool changed = false;
   bool finished = false;
@@ -2711,16 +2717,24 @@ bool brush_layer_colors_rows(Document &doc, BrushSettings &b, bool *r_finished, 
   /* Reset: the colours its brush was saved with (only the colours). */
   const BrushSettings *saved = brush_preset_settings_find(doc, b.preset);
   ui_row_label("");
-  ImGui::BeginDisabled(!saved || brush_layer_color_rgbs_same(*saved, b));
+  ImGui::BeginDisabled(!others_changed && (!saved || brush_layer_color_rgbs_same(*saved, b)));
   if (ui_button("Reset", ImGui::GetContentRegionAvail().x)) {
-    brush_layer_color_rgbs_copy(*saved, b);
-    changed = finished = true;
+    if (saved) {
+      brush_layer_color_rgbs_copy(*saved, b);
+    }
+    changed = finished = *r_reset = true;
   }
+  color_picker_place_add("layer_colors_reset", ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
   ImGui::EndDisabled();
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
-    ImGui::SetTooltip(saved ? "Back to the colours the brush %s was saved with" :
-                              "Only a line drawn with a saved brush has colours to go back to",
-                      b.preset.c_str());
+    if (several) {
+      ImGui::SetTooltip("Each line picked back to the colours its own brush was saved with");
+    }
+    else {
+      ImGui::SetTooltip(saved ? "Back to the colours the brush %s was saved with" :
+                                "Only a line drawn with a saved brush has colours to go back to",
+                        b.preset.c_str());
+    }
   }
   ImGui::PopID();
   if (r_finished) {
@@ -3000,7 +3014,7 @@ static void choice_row(Edit &r, const char *label, int &value, const char *const
     dl->PushClipRect(at, at + ImVec2(w, h), true);
     const float tx = marks_draw(dl, ImVec2(x, at.y), h, marks, nullptr);
     text_found(dl, ImVec2(tx, std::round(at.y + (h - ImGui::GetTextLineHeight()) * 0.5f)),
-               ImGui::GetColorU32(ImGuiCol_Text), names[i]);
+               picked ? ui_col(UiColor::AccentButtonsOn) : ImGui::GetColorU32(ImGuiCol_Text), names[i]);
     dl->PopClipRect();
   }
   ImGui::PopID();
@@ -3880,12 +3894,31 @@ static void taper_end_row(Context &C, Edit &r, BrushSettings &b, bool end)
   }
   float shown = *value * factor;
   ImGui::SetNextItemWidth(-1.0f);
-  if (ui_drag_float("##length", &shown, speed, 0.0f, most, format, ImGuiSliderFlags_AlwaysClamp)) {
+  /* What the length was as it was taken hold of, and whether the taper changed anything then. */
+  static struct {
+    ImGuiID id = 0;
+    float value = 0.0f;
+    bool nothing = false;
+    BrushInputDynamics size;
+  } taken;
+  const float was = *value;
+  const bool changed = ui_drag_float("##length", &shown, speed, 0.0f, most, format, ImGuiSliderFlags_AlwaysClamp);
+  if (ImGui::IsItemActivated()) {
+    taken = {ImGui::GetItemID(), was, !taper_affects_any(b), b.dynamics[BrushDynamic::Size][BrushInput::Taper]};
+  }
+  if (changed) {
     *value = shown / factor;
     if (kind == BrushTaperKind::Widths) {
       *value = std::clamp(*value, 0.0f, 1.0f);
     }
-    if (*value > 0.0f) {
+    if (taken.id == ImGui::GetItemID() && std::abs(*value - taken.value) <= 1e-6f * std::max(1.0f, taken.value)) {
+      /* Back where it was (the drag given up): so is what it changes. */
+      *value = taken.value;
+      if (taken.nothing) {
+        b.dynamics[BrushDynamic::Size][BrushInput::Taper] = taken.size;
+      }
+    }
+    else if (*value > 0.0f) {
       taper_affects_default(b);
     }
     r.changed = true;
@@ -5059,6 +5092,8 @@ static constexpr float SCRATCH_PAD_H = 92.0f;
 /* The Animation section's preview shown this frame (set by settings_tab), and the window grown for it. */
 static bool g_anim_footer_wanted = false;
 static bool g_anim_footer_grown = false;
+/* How much taller the window is for it, how far up that moved it and to where. */
+static float g_anim_footer_taller = 0.0f, g_anim_footer_up = 0.0f, g_anim_footer_top = 0.0f;
 static ImVec2 g_brush_window_size(0.0f, 0.0f), g_brush_window_pos(0.0f, 0.0f);
 
 static void settings_tab(Context &C, Edit &r, BrushSettings &b, const Style &style, float footer)
@@ -5600,6 +5635,77 @@ void brush_window_rescaled(float ratio)
   }
 }
 
+/* The picked shapes' brushes before the change going on, each its own: given up with Esc or a right click (or the picker's
+ * Original), every one goes back to it (the field knows only the active one's, and that only as it shows it). */
+struct ShapeBrushRest {
+  uint64_t layer = 0, shape = 0;
+  BrushSettings brush;
+};
+static std::vector<ShapeBrushRest> g_shapes_rest;
+
+static void shapes_rest_take(Context &C)
+{
+  for (const Layer *layer : editable_layers(C)) {
+    const std::vector<bool> selected = drawing_selected_shapes(layer->drawing);
+    for (size_t s = 0; s < selected.size(); s++) {
+      if (selected[s]) {
+        const Shape &shape = layer->drawing.shapes[s];
+        g_shapes_rest.push_back({layer->id, shape.id, shape.style.brush});
+      }
+    }
+  }
+}
+
+static Shape *shape_rest_find(Document &doc, const ShapeBrushRest &rest)
+{
+  Layer *layer = layer_find(doc, rest.layer);
+  const int i = layer ? drawing_shape_index(layer->drawing, rest.shape) : -1;
+  return i >= 0 ? &layer->drawing.shapes[size_t(i)] : nullptr;
+}
+
+/* Whether the change going on is given up this frame. */
+static bool shapes_edit_given_up(Document &doc, const Shape &shown, const Edit &r, const BrushSettings &brush)
+{
+  if (!r.changed && !r.done) {
+    return false;
+  }
+  if (!color_picker_is_open()) {
+    return ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+  }
+  /* (Esc in a picker that stays open is a field's in it: only the colour it opened with, picked again, gives it up.) */
+  return std::any_of(g_shapes_rest.begin(), g_shapes_rest.end(), [&](const ShapeBrushRest &rest) {
+    return shape_rest_find(doc, rest) == &shown && rest.brush == brush;
+  });
+}
+
+/* The window's change to the picked shapes' brushes (`shown` the one it shows), from `before` to `brush`. */
+static void shapes_brush_edit(Context &C, const Shape &shown, const Edit &r, const BrushSettings &before,
+                              const BrushSettings &brush)
+{
+  Document &doc = *C.document;
+  /* Nothing held any more, or a picker going on from a colour something else set (undo): what they have now is their own. */
+  if ((!r.changed && !r.done && ImGui::GetActiveID() == 0 && !color_picker_is_open()) || color_picker_began_again()) {
+    g_shapes_rest.clear();
+  }
+  if (!g_shapes_rest.empty() && shapes_edit_given_up(doc, shown, r, brush)) {
+    for (const ShapeBrushRest &rest : g_shapes_rest) {
+      if (Shape *shape = shape_rest_find(doc, rest)) {
+        shape->style.brush = rest.brush;
+      }
+    }
+  }
+  else if (r.changed) {
+    if (g_shapes_rest.empty()) {
+      shapes_rest_take(C);
+    }
+    shapes_change_brush(C, before, brush, true);
+  }
+  if (r.done) {
+    g_shapes_rest.clear();
+    C.undo->push("Brush", doc);
+  }
+}
+
 void brush_window_draw(Context &C)
 {
   WindowState &w = g_window;
@@ -5619,13 +5725,14 @@ void brush_window_draw(Context &C)
   const int tab = editing ? 0 : w.tab_request >= 0 ? w.tab_request : w.tab;
   const bool grown_wanted = g_anim_footer_wanted;
   g_anim_footer_wanted = false;
-  ImGui::SetNextWindowPos(main->GetCenter(), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+  ui_window_first_place(w.tab_size[tab]);
   if (tab != w.sized_tab) {
     if (w.sized_tab >= 0) {
       w.tab_size[w.sized_tab] = g_brush_window_size;
       if (g_anim_footer_grown) {
-        w.tab_size[0].y -= anim_preview_height() - SCRATCH_PAD_H;
+        w.tab_size[0].y -= g_anim_footer_taller;
         g_anim_footer_grown = false;
+        g_anim_footer_up = 0.0f;
       }
       /* Its corner stays, so the tabs stay under the pointer, unless it would grow past the screen's edge. */
       const ImVec2 most = main->WorkPos + main->WorkSize - w.tab_size[tab];
@@ -5635,17 +5742,37 @@ void brush_window_draw(Context &C)
                                        std::max(main->WorkPos.y, std::min(at.y, most.y))));
       }
     }
-    ImGui::SetNextWindowSize(w.tab_size[tab]);
+    ImGui::SetNextWindowSize(ImMin(w.tab_size[tab], main->WorkSize));
     w.sized_tab = tab;
   }
   else if (tab == 0 && grown_wanted != g_anim_footer_grown && g_brush_window_size.y > 0.0f) {
-    /* Taller while the Animation section's preview shows (last frame's), back as it was once it goes. */
-    const float extra = anim_preview_height() - SCRATCH_PAD_H;
-    ImGui::SetNextWindowSize(ImVec2(g_brush_window_size.x, g_brush_window_size.y + (grown_wanted ? extra : -extra)));
+    /* Taller while the Animation section's preview shows (last frame's), back as it was once it goes: as far as the app's
+     * window has room, moved up where it would go past the bottom (its buttons are there). */
+    ImVec2 at = g_brush_window_pos;
+    if (grown_wanted) {
+      const float bottom = main->WorkPos.y + main->WorkSize.y;
+      const float room = std::max(main->WorkSize.y - g_brush_window_size.y, 0.0f);
+      g_anim_footer_taller = std::round(std::min(anim_preview_height() - SCRATCH_PAD_H, room));
+      g_anim_footer_up = std::clamp(at.y + g_brush_window_size.y + g_anim_footer_taller - bottom, 0.0f, std::max(at.y - main->WorkPos.y, 0.0f));
+      at.y = std::floor(at.y - g_anim_footer_up);
+      g_anim_footer_up = g_brush_window_pos.y - at.y;
+      g_anim_footer_top = at.y;
+      ImGui::SetNextWindowSize(ImVec2(g_brush_window_size.x, g_brush_window_size.y + g_anim_footer_taller));
+    }
+    else {
+      /* (Moved meanwhile, it stays there.) */
+      g_anim_footer_up = std::fabs(at.y - g_anim_footer_top) < 1.0f ? g_anim_footer_up : 0.0f;
+      at.y += g_anim_footer_up;
+      ImGui::SetNextWindowSize(ImVec2(g_brush_window_size.x, g_brush_window_size.y - g_anim_footer_taller));
+    }
+    if (g_anim_footer_up > 0.0f) {
+      ImGui::SetNextWindowPos(at);
+    }
     g_anim_footer_grown = grown_wanted;
   }
   const ImVec2 settings_least(std::min(ui_space(520.0f), main->WorkSize.x), std::min(ui_space(440.0f), main->WorkSize.y));
-  ImGui::SetNextWindowSizeConstraints(tab == 0 ? settings_least : panel_room(3.0f), ImVec2(FLT_MAX, FLT_MAX));
+  ImGui::SetNextWindowSizeConstraints(ImMin(tab == 0 ? settings_least : panel_room(3.0f), main->WorkSize),
+                                      ImVec2(FLT_MAX, FLT_MAX));
   if (w.raise) {
     ImGui::SetNextWindowFocus();
     w.raise = false;
@@ -5766,16 +5893,11 @@ void brush_window_draw(Context &C)
   }
   ImGui::End();
 
-  if (r.changed) {
-    if (tool) {
-      brush_settings_apply_changes(before, brush, tool_brush(ts));
-    }
-    else {
-      shapes_change_brush(C, before, brush);
-    }
+  if (!tool && shape) {
+    shapes_brush_edit(C, *shape, r, before, brush);
   }
-  if (r.done && !tool) {
-    C.undo->push("Brush", *C.document);
+  else if (tool && r.changed) {
+    brush_settings_apply_changes(before, brush, tool_brush(ts));
   }
 }
 
@@ -5819,7 +5941,7 @@ bool brush_row(Context &C, const BrushSettings &brush, const Style &style, const
   const std::string name = brush_shown_name(*C.document, brush) + (missing ? "  (shape missing)" : "");
   const float name_x = 6.0f, text_h = ImGui::GetTextLineHeight();
   dl->AddText(pa + ImVec2(name_x, std::round((preview_h - text_h) * 0.5f)),
-              missing ? MISSING_TEXT : ui_col(UiColor::BrushSettingsCardName), name.c_str());
+              missing ? MISSING_TEXT : ui_contrast_text(back, ui_col(UiColor::BrushSettingsCardName)), name.c_str());
   /* The stroke between the name and the button. */
   const float stroke_x0 = pa.x + name_x + std::min(ImGui::CalcTextSize(name.c_str()).x, size.x * 0.4f) + 10.0f;
   if (b0.x - 4.0f - stroke_x0 > 12.0f) {
@@ -5851,7 +5973,9 @@ bool brush_row(Context &C, const BrushSettings &brush, const Style &style, const
   dl->AddRectFilled(b0, b0 + ImVec2(s, s),
                     settings_hot ? ui_col(UiColor::BrushSettingsCardButtonHot) : ui_col(UiColor::BrushSettingsCardButton),
                     rounding);
-  brush_preset_icon(dl, b0, b0 + ImVec2(s, s), ImGui::GetColorU32(ImGuiCol_Text));
+  brush_preset_icon(dl, b0, b0 + ImVec2(s, s),
+                    ui_contrast_text(ui_col(settings_hot ? UiColor::BrushSettingsCardButtonHot : UiColor::BrushSettingsCardButton),
+                                     ImGui::GetColorU32(ImGuiCol_Text)));
   bool revert = false;
   if (revert_tip) {
     ImGui::SetCursorScreenPos(ImVec2(pa.x + size.x + gap, pa.y));

@@ -32,7 +32,7 @@ LAYER = [
         method("to_document", "Where a point of the layer shows in the document, with its bones and groups counted in.",
                POINT, point=POINT + " in the layer"),
     ]),
-    ("Keys", "A channel goes by its path, such as `position`, `rotation`, `opacity`, `points[3].pos` or "
+    ("Keys", "A channel goes by its path, such as `position`, `rotation`, `opacity`, `points[3].pos`, `shapes[0].fill_color` or "
              "`points[3].radius`. Frame 0 is the setup pose, and keys hold the change from it.", [
         method("keyframe_insert", "Set a key at the current value, as the I key does.",
                path="The channel to key. Without one, every channel of the layer",

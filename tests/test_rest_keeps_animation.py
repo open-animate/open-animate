@@ -261,4 +261,43 @@ d, f = worst(in_action, spots(rig, "Eye", (12, 24)))
 assert d < 1e-3, f"back to a controller: in Wide on frame {f} the knob is {d:.3f} from where it was"
 mainline()
 
+# --- A long timeline, a drawing keyed on three of its frames: a frame whose keys give the same as before isn't worked out again ------
+rig = fresh()
+assert ops.armature.bone_add(name="Up", head_x="0", head_y="0", tail_x="1", tail_y="0") == {'FINISHED'}
+assert ops.armature.bone_add(name="Low", head_x="1", head_y="0", tail_x="2", tail_y="0", parent="Up") == {'FINISHED'}
+rig_id = rig().id
+ops.layer.new()
+line_id = layers.active.id
+layers.active.add_curve([(.2 * i, .1 * (i % 2)) for i in range(10)])
+assert ops.layer.move_to_group(group=str(rig_id)) == {'FINISHED'}
+
+
+def line():
+    return next(l for l in layers.all() if l.id == line_id)
+
+
+layers.active = line()
+ops.mesh.select_all()
+assert ops.weight.automatic() == {'FINISHED'}
+doc.auto_key = True
+for f in range(1, 60):
+    doc.frame_current = f
+    rig().bone_set("Up", angle=.3 * math.sin(f))
+for f in (20, 40):
+    doc.frame_current = f
+    for point, at in ((3, (.7, .3)), (6, (1.2, -.2)), (7, (1.5, -.3))):
+        line().set_point(point, at)
+doc.frame_current = 30
+layers.active = rig()
+ops.armature.select_none()
+rig().select_bone("Low")
+rig().bone_set("Low", angle=.8)
+wm.profile_enable(True)
+wm.profile_frame_end()
+assert ops.armature.apply_selected_as_rest() == {'FINISHED'}
+wm.profile_frame_end()
+worked_out = sum(calls for name, _, _, calls in wm.profile(1) if name == "keep_layer")
+wm.profile_enable(False)
+assert 59 <= worked_out <= 78, ("frames worked out", worked_out)
+
 print("rest keeps animation: ok")

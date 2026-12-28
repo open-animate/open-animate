@@ -1231,7 +1231,10 @@ bool brush_pack_import(const BrushPack &pack, const std::vector<BrushImportItem>
     /* (The pack's second brush of one name goes beside the first, not over it.) */
     const BrushPreset *old = item.replace && replaced.insert(brush.name).second ? library_brush_preset_find(brush.name) : nullptr;
     std::string to = old ? old->group : group.empty() ? brush_pack_group(pack, brush) : group;
-    to = brush_name_for_file(to, BRUSH_CATEGORY_DEFAULT);
+    /* (A folder in a folder is a group too, "Trees/Oak": one there already is itself.) */
+    if (!old && std::find(groups.begin(), groups.end(), to) == groups.end()) {
+      to = brush_name_for_file(to, BRUSH_CATEGORY_DEFAULT);
+    }
     /* "pens" is the folder Pens to Windows. */
     for (const std::string &g : groups) {
       if (lower(g) == lower(to)) {

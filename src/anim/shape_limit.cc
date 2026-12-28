@@ -167,7 +167,7 @@ static void shape_limits_measure(Document &doc)
           const Transform2D rest = layer_setup_world_transform(doc, rig.id).inverted() *
                                    layer_setup_world_transform(doc, target->id);
           float2 lo{1e30f, 1e30f}, hi{-1e30f, -1e30f};
-          for (const float2 p : drawn_outline(layer_setup_drawing(doc, *target, false), c.shape_id)) {
+          for (const float2 p : drawn_outline(layer_setup_drawing_placed(doc, *target, false), c.shape_id)) {
             const float2 q = rest.apply(p);
             lo = {std::min(lo.x, q.x), std::min(lo.y, q.y)};
             hi = {std::max(hi.x, q.x), std::max(hi.y, q.y)};

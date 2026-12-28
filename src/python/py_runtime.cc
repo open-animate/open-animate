@@ -159,6 +159,7 @@ std::string ui_fold_scope_of(const std::string &window);
 bool ui_fold_state(const std::string &key, bool default_open);
 void ui_fold_record(const std::string &key, bool default_open, bool open);
 /* editors/ui.hh: the status bar's key hints and the colour eyedropper's cue; ui/icons.hh: an icon's width. */
+std::vector<ImVec4> ui_action_panel_fields();
 struct StatusHint {
   std::string keys, text;
 };
@@ -618,7 +619,14 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
         if (!operators().find(idname)) {
           throw py::key_error("Operator not found: " + idname);
         }
-        return std::string(op_status_name(operator_call(current_context(), idname, args)));
+        Context &C = current_context();
+        const bool outer = std::exchange(C.by_script, true);
+        struct Back {
+          Context &C;
+          bool outer;
+          ~Back() { C.by_script = outer; }
+        } back{C, outer};
+        return std::string(op_status_name(operator_call(C, idname, args)));
       },
       py::arg("idname"), py::arg("args") = OpArgs{});
 
@@ -643,6 +651,8 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
   m.def("settings_dir", []() { return settings_dir(); });
   m.def("settings_offered", []() { return settings_offered() ? settings_previous_version() : std::string(); });
   m.def("settings_dir_prepare", []() { settings_dir_prepare(); });
+  m.def("store_package", []() { return app_store_package(); });
+  m.def("store_package_simulate", [](const std::string &family) { app_store_package_simulate(family); });
   m.def("splash_items", [](const std::vector<std::string> &recent) {
     const SplashItems items = splash_items(current_context(), recent);
     py::dict r;
@@ -1520,6 +1530,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     vector_deform_counts_clear();
     bone_shape_fits_count_clear();
   });
+  m.def("reference_frames_looked", []() { return reference_frames_looked(); });
   m.def("motion_path_places", []() {
     const MotionPathPlaces c = motion_path_places();
     py::dict d;
@@ -1852,6 +1863,16 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     const WindowManager &wm = *current_context().wm;
     return py::make_tuple(wm.workspace_tabs, wm.workspace_renaming);
   });
+  /* Test hooks: the fields of Adjust Last Operation, (x0, y0, x1, y1) each, and the operator waiting for an answer in the
+   * window's prompt ("" for none). */
+  m.def("action_panel_fields", []() {
+    py::list out;
+    for (const ImVec4 &r : ui_action_panel_fields()) {
+      out.append(py::make_tuple(r.x, r.y, r.z, r.w));
+    }
+    return out;
+  });
+  m.def("confirm_waiting", []() { return current_context().wm->confirm_operator; });
   /* Test hook: where the menu or popover open now is, (x0, y0, x1, y1), or None. */
   m.def("menu_open", []() -> py::object {
     if (!GImGui || GImGui->OpenPopupStack.Size == 0 || !GImGui->OpenPopupStack.back().Window) {
@@ -3068,7 +3089,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
   static std::map<int, SceneRenderer *> kepts;
   m.def("render_kept", [](int width, int height, float zoom, float cx, float cy, bool fresh, bool cache,
                           bool touch, bool guides, bool forget, uint64_t content, int renderer_number,
-                          bool roomy, bool solid, bool plain, bool final) -> py::object {
+                          bool roomy, bool solid, bool plain, bool final, bool page) -> py::object {
     SceneRenderer *&kept = kepts[renderer_number];
     if (!kept) {
       kept = new SceneRenderer();
@@ -3088,6 +3109,8 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     renderer.set_roomy(roomy);
     /* `solid`: as the viewport's Solid shading draws (SceneRenderer::set_solid). */
     renderer.set_solid(solid);
+    /* `page`: as a viewport's, shown over the background colour (SceneRenderer::set_over_page). */
+    renderer.set_over_page(page);
     /* `plain`: a glaze laid by the blend alone, as the viewport's Solid has it too (SceneRenderer::set_glaze_plain). */
     renderer.set_glaze_plain(plain);
     renderer.set_show_guides(guides);
@@ -3119,7 +3142,8 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
   }, py::arg("width"), py::arg("height"), py::arg("zoom"), py::arg("cx"), py::arg("cy"), py::arg("fresh") = false,
      py::arg("cache") = false, py::arg("touch") = false, py::arg("guides") = false,
      py::arg("forget") = false, py::arg("content") = 0, py::arg("renderer") = 0, py::arg("roomy") = false,
-     py::arg("solid") = false, py::arg("plain") = false, py::arg("final") = false);
+     py::arg("solid") = false, py::arg("plain") = false, py::arg("final") = false,
+     py::arg("page") = false);
   /* Test hook: render_kept's kept renderer `renderer` drew everything in its last render but brushed lines whose stamps
    * are still being made in the background (SceneRenderer::stamps_coming); whether it is complete; and whether it stood
    * in only for lines whose stamps were being made (come since or not). */
@@ -3181,11 +3205,6 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
   /* Alpha Masks of hard layers through the stencil: on or off, and how many cards have gone that way so far. */
   m.def("alpha_masks_stencil", [](py::object on) {
     return alpha_masks_stencil(on.is_none() ? -1 : on.cast<bool>() ? 1 : 0);
-  }, py::arg("on") = py::none());
-  /* Solid's Alpha Masks by layers with masks of their own through the stencil: on or off (measuring and tests); returns
-   * whether on. */
-  m.def("masks_under_masks", [](py::object on) {
-    return masks_under_masks(on.is_none() ? -1 : on.cast<bool>() ? 1 : 0);
   }, py::arg("on") = py::none());
   /* Every layer's world transform worked out alone, and once for all of them (LayerTransformScope): the most any of
    * their numbers are apart, and how many layers. */
@@ -4106,10 +4125,13 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     }
     return py::make_tuple(w->Pos.x, w->Pos.y, w->Pos.x + w->Size.x, w->Pos.y + w->Size.y);
   });
+  /* Test hook: a window opens at its first place and size again. */
+  m.def("ui_window_forget", [](const std::string &name) { ImGui::ClearWindowSettings(name.c_str()); });
   m.def("colour_sample_pick_at", [](float x, float y, int level) { return colour_sample_pick_at(ImVec2(x, y), level); });
   m.def("preferences_colour_tools_show", [](int all_view, const std::string &popup) {
     preferences_colour_tools_show(all_view, popup);
   }, py::arg("all_view") = 0, py::arg("popup") = "");
+  m.def("theme_fix", [](const std::string &color) { preferences_theme_fix(current_context(), color); }, py::arg("color") = "");
   m.def("preferences_search_rows",
         [](const std::string &query, const std::string &where) {
           return preferences_search_rows(current_context(), query, where);
@@ -6294,7 +6316,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     const VectorDrawing drawing = layer_has_modifier_effect(doc, layer, false)
                                       ? layer_evaluated_drawing(doc, layer, false)
                                       : layer_drawing(doc, layer);
-    const VectorDrawing setup = layer_setup_drawing(doc, layer, false);
+    const VectorDrawing setup = layer_setup_drawing_placed(doc, layer, false);
     VectorDrawing pair_shown = drawing, pair_rest = setup;
     drawing_lines_align_pair(pair_shown, &pair_rest, tolerance);
     VectorDrawing step_shown = drawing, step_rest = setup;
@@ -6351,7 +6373,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     const Layer &layer = layer_or_raise(id);
     VectorDrawing drawing = layer_has_modifier_effect(doc, layer, false) ? layer_evaluated_drawing(doc, layer, false)
                                                                          : layer_drawing(doc, layer);
-    VectorDrawing setup = layer_setup_drawing(doc, layer, false);
+    VectorDrawing setup = layer_setup_drawing_placed(doc, layer, false);
     if (index < 0 || index >= int(drawing.shapes.size())) {
       throw py::index_error("no shape " + std::to_string(index));
     }
@@ -7543,7 +7565,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     const Layer &layer = layer_or_raise(id);
     const VectorDrawing drawing = layer_has_modifier_effect(doc, layer, false) ? layer_evaluated_drawing(doc, layer, false)
                                                                                : layer_drawing(doc, layer);
-    const VectorDrawing setup = layer_setup_drawing(doc, layer, false);
+    const VectorDrawing setup = layer_setup_drawing_placed(doc, layer, false);
     if (index < 0 || index >= int(drawing.shapes.size())) {
       throw py::index_error("no shape " + std::to_string(index));
     }
@@ -8024,9 +8046,23 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
   };
   /* Whether new position keys are corners (Use Handles off): tests of path handles from before corners turn it off. */
   m.def("new_keys_corners_set", [](bool on) { new_keys_corners() = on; });
-  m.def("layer_keyframes", [channel_or_raise](uint64_t id, const std::string &path) {
+  /* A shape's colour is four channels keyed together: asked for whole ("shapes[0].fill_color") or by one of them. */
+  const auto color_shape_or_raise = [layer_or_raise](uint64_t id, const std::string &path) {
+    const Shape *shape = layer_color_shape(layer_or_raise(id), path);
+    if (!shape) {
+      throw py::key_error("no shape for '" + path + "' on this layer");
+    }
+    return shape;
+  };
+  m.def("layer_keyframes", [channel_or_raise, color_shape_or_raise, layer_or_raise](uint64_t id, const std::string &path) {
     animation_sync(*current_context().document);
-    const ChannelRef ref = channel_or_raise(id, path);
+    const bool color = channel_path_is_color(path);
+    const std::vector<std::string> parts = channel_path_parts(path);
+    ChannelRef first;
+    if (color && (color_shape_or_raise(id, path), !layer_channel(layer_or_raise(id), parts.front(), &first))) {
+      return py::list(); /* Not keyed yet. */
+    }
+    const ChannelRef ref = color && channel_path_whole(path) == path ? first : channel_or_raise(id, path);
     py::list result;
     const auto add = [&](const auto &ch) {
       for (const auto &k : ch.keys) {
@@ -8124,11 +8160,28 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     else {
       add(*ref.vector);
     }
+    if (color && channel_path_whole(path) == path) {
+      /* The whole colour's: (r, g, b, a). */
+      for (size_t i = 0; i < ref.scalar->keys.size(); i++) {
+        py::tuple value(COLOR_PARTS), rest(COLOR_PARTS);
+        for (size_t p = 0; p < COLOR_PARTS; p++) {
+          const ChannelRef part = channel_or_raise(id, parts[p]);
+          const Key<float> *k = part.scalar->key_at(ref.scalar->keys[i].frame);
+          value[p] = k ? k->value : 0.0f;
+          rest[p] = k ? k->rest : 0.0f;
+        }
+        py::dict d = result[i].cast<py::dict>();
+        d["value"] = value;
+        if (d.contains("rest")) {
+          d["rest"] = rest;
+        }
+      }
+    }
     return result;
   });
   m.def(
       "layer_keyframe_insert",
-      [layer_or_raise, channel_or_raise](uint64_t id, const std::string &path, int frame) {
+      [layer_or_raise, channel_or_raise, color_shape_or_raise](uint64_t id, const std::string &path, int frame) {
         Document &doc = *current_context().document;
         animation_sync(doc);
         animation_record(doc);
@@ -8138,6 +8191,13 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
         }
         if (path.empty()) {
           layer_insert_keys(layer_or_raise(id), frame);
+        }
+        else if (channel_path_is_color(path)) {
+          color_shape_or_raise(id, path);
+          if (const std::string why = layer_color_keys_refused(layer_or_raise(id), path); !why.empty()) {
+            throw py::value_error(why);
+          }
+          layer_toggle_keys(layer_or_raise(id), {channel_path_whole(path)}, frame, 1);
         }
         else {
           const ChannelRef ref = channel_or_raise(id, path);
@@ -8158,17 +8218,24 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
         current_context().undo->mark_changed();
       },
       py::arg("id"), py::arg("path") = "", py::arg("frame") = -1);
-  m.def("layer_keyframe_delete", [channel_or_raise](uint64_t id, const std::string &path, int frame) {
+  m.def("layer_keyframe_delete", [channel_or_raise, color_shape_or_raise, layer_or_raise](
+                                     uint64_t id, const std::string &path, int frame) {
     Document &doc = *current_context().document;
     animation_sync(doc);
     animation_record(doc);
-    const ChannelRef ref = channel_or_raise(id, path);
-    if (frame == 0 && (ref.scalar ? ref.scalar->posed() : ref.vector->posed())) {
-      frame = FRAME_POSE;
+    bool removed = false;
+    for (const std::string &part : channel_path_parts(path)) {
+      ChannelRef ref;
+      if (channel_path_is_color(path) && (color_shape_or_raise(id, path), !layer_channel(layer_or_raise(id), part, &ref))) {
+        continue; /* Not keyed yet. */
+      }
+      ref = channel_or_raise(id, part);
+      const bool posed = frame == 0 && (ref.scalar ? ref.scalar->posed() : ref.vector->posed());
+      const int at = posed ? FRAME_POSE : frame;
+      /* Frame 0's key (the rest) goes only with the last of the keys, as Alt I and the timeline do. */
+      removed |= ref.scalar ? channel_delete_key(*ref.scalar, *ref.scalar_value, at)
+                            : channel_delete_key(*ref.vector, *ref.vector_value, at);
     }
-    /* Frame 0's key (the rest) goes only with the last of the keys, as Alt I and the timeline do. */
-    const bool removed = ref.scalar ? channel_delete_key(*ref.scalar, *ref.scalar_value, frame)
-                                    : channel_delete_key(*ref.vector, *ref.vector_value, frame);
     Layer *layer = layer_find(doc, id);
     for (Bone &bone : layer->bones) {
       bone_values_from_changes(bone);
@@ -8185,7 +8252,6 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     Document &doc = *current_context().document;
     animation_sync(doc);
     animation_record(doc);
-    const ChannelRef ref = channel_or_raise(id, path);
     const auto apply = [&](auto &ch) {
       auto *key = ch.key_at(frame);
       if (!key) {
@@ -8324,11 +8390,14 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
         }
       }
     };
-    if (ref.scalar) {
-      apply(*ref.scalar);
-    }
-    else {
-      apply(*ref.vector);
+    for (const std::string &part : channel_path_parts(path)) {
+      const ChannelRef ref = channel_or_raise(id, part);
+      if (ref.scalar) {
+        apply(*ref.scalar);
+      }
+      else {
+        apply(*ref.vector);
+      }
     }
     animation_evaluate(doc, doc.frame_current);
     current_context().undo->mark_changed();
@@ -9597,7 +9666,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     if (grid < 0 || grid >= int(layer.drawing.grids.size())) {
       throw py::index_error("Grid index out of range");
     }
-    const VectorDrawing rest = layer_setup_drawing(doc, layer, false);
+    const VectorDrawing rest = layer_setup_drawing_placed(doc, layer, false);
     const VectorDrawing bent = layer_evaluated_drawing(doc, layer, false);
     const float2 q = grid_map(rest, bent, layer.drawing.grids[size_t(grid)], {x, y});
     return py::make_tuple(q.x, q.y);
@@ -10734,6 +10803,10 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     return d;
   });
   m.def("render_animation_cancel", []() { render_animation_cancel(); });
+  m.def(
+      "render_animation_question",
+      [](const std::string &folder) { return render_animation_question(current_context(), folder); }, py::arg("folder") = "",
+      "Test hook: how many frames Render Animation's window asks to replace, `folder` picked first if given");
   m.def("render_animation_png_path", [](const std::string &path, const std::string &name, int frame) {
     return render_animation_png_path(path, name, frame);
   });

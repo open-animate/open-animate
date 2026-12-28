@@ -313,8 +313,9 @@ int playback_frame_step(int current, int frames, bool reverse, bool loop, int fi
   r_stop = false;
   last = std::max(first, last);
   const int length = last - first + 1;
-  /* From before the start it plays from the start (in reverse, from past the end, from the end). */
-  if (frames > 0 && (reverse ? current > last : current < first)) {
+  /* From before the start it plays from the start (in reverse, from past the end, from the end). From past the end, with
+   * looping on, it begins again too: gone round by the frames past it, it started anywhere in the range. */
+  if (frames > 0 && ((reverse ? current > last : current < first) || (loop && (current > last || current < first)))) {
     return reverse ? last : first;
   }
   int frame = current + (reverse ? -frames : frames);

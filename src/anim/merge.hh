@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "core/math.hh"
@@ -25,6 +26,8 @@ struct MergeSource {
   ShapeOp op = ShapeOp::Union;
   float smoothing = 0.0f;
   bool use_parent_line = true;
+  /* A frame-by-frame layer whose drawing here has no closed shape (or that shows none), with some to give on other frames. */
+  bool blank = false;
 };
 
 /* An evaluated drawing's shapes the Boolean put in to work its result out: not the drawing's own, never picked or
@@ -63,6 +66,14 @@ bool merge_target_acts(const Document &doc, const MergeTarget &t);
  * shapes of its evaluated drawing as merged (not drawn there). */
 bool merge_takes_from(const Document &doc, const Layer &layer, bool render);
 void merge_mark_taken(const Document &doc, const Layer &layer, VectorDrawing &drawing, bool render);
+
+/* What the Booleans that act take of `shape` of `layer`'s drawing: whether any uses it, whether they draw its fill and its
+ * line, and the layer of the first. */
+struct MergeUse {
+  bool used = false, fill = false, line = false;
+  std::string by;
+};
+MergeUse merge_shape_use(const Document &doc, const Layer &layer, const Shape &shape);
 
 /* Whether a layer and the groups it is in are all shown. */
 bool layer_shown_in_document(const Document &doc, uint64_t id);

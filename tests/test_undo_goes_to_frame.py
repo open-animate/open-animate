@@ -130,4 +130,23 @@ for made_on, gone_to in ((10, 0), (0, 10)):
         by = 1.0 if frame == 10 or made_on == 0 else 0.0
         assert abs(first() - was[frame] - by) < 1e-4, (made_on, "adjusted: frame", frame, was[frame], first())
 
+# Nor does it take the timeline's switches back to how they were before the step: with Auto Keying switched on since the
+# step before, a move adjusted is keyed on its frame, and frame 0 stays.
+assert oanim.ops.wm.read_homefile(confirmed="1") == {'FINISHED'}
+layers.active.add_primitive("BOX", [(-0.5, -0.5), (0.5, 0.5)], fill=True)
+oanim.ops.mesh.select_all()
+scene.frame_current = 0
+scene.auto_key = False
+assert oanim.ops.mesh.translate(move_x="0.1", move_y="0") == {'FINISHED'}
+scene.frame_current = 10
+was = first()
+scene.auto_key = scene.motion_paths = True
+assert oanim.ops.mesh.translate(move_x="0.1", move_y="0") == {'FINISHED'}
+assert oanim.wm.redo_last(move_x="0.5") == "FINISHED"
+assert scene.auto_key and scene.motion_paths, "adjusting a step switches nothing back"
+scene.frame_current = 0
+assert abs(first() - was) < 1e-5, ("frame 0 moved with an adjusted key", was, first())
+scene.frame_current = 10
+assert abs(first() - was - 0.5) < 1e-5, (was, first())
+
 print("undo goes to the frame: ok")

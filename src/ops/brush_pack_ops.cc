@@ -3,6 +3,8 @@
 #include "ops/brush_pack_ops.hh"
 
 #include <algorithm>
+#include <map>
+#include <set>
 
 #include <nlohmann/json.hpp>
 
@@ -74,13 +76,37 @@ bool brushes_import_all(Context &C, const std::string &path, const std::string &
     return false;
   }
   std::vector<BrushImportItem> items;
+  /* The pack's brushes the library has already, by the name each has there; and the library's that are written over. */
+  std::map<size_t, std::string> same;
+  std::set<std::string> over;
   for (size_t i = 0; i < pack.brushes.size(); i++) {
-    std::string in_group;
-    const PackMatch match = brush_pack_match(pack, pack.brushes[i], &in_group);
-    if (match != PackMatch::Same) {
-      items.push_back({i, replace && match == PackMatch::NameUsed});
+    std::string where;
+    const PackMatch match = brush_pack_match(pack, pack.brushes[i], &where);
+    if (match == PackMatch::Same) {
+      same[i] = where;
+      continue;
+    }
+    items.push_back({i, replace && match == PackMatch::NameUsed});
+    if (items.back().replace) {
+      over.insert(pack.brushes[i].name);
     }
   }
+  /* One the library has under a name that is written over comes in too, or it would be gone. */
+  for (bool again = true; again;) {
+    again = false;
+    for (auto it = same.begin(); it != same.end();) {
+      if (!over.contains(it->second)) {
+        ++it;
+        continue;
+      }
+      const std::string &name = pack.brushes[it->first].name;
+      const bool used = library_brush_preset_find(name) != nullptr;
+      items.push_back({it->first, used});
+      again = (used && over.insert(name).second) || again;
+      it = same.erase(it);
+    }
+  }
+  std::sort(items.begin(), items.end(), [](const BrushImportItem &a, const BrushImportItem &b) { return a.brush < b.brush; });
   if (items.empty()) {
     report(ReportType::Info, pack.brushes.empty() ? pack.name + " has no brushes of its own"
                                                   : "You have every brush in " + pack.name + " already");

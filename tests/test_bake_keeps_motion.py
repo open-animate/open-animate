@@ -1,6 +1,6 @@
 """Bake Dynamics keeps what plays: the frames before the springs start stay as they were, whether the bone was keyed there or
 not, and it says which other timelines the springs stop in, as the Dynamics constraints go off in all of them at once,
-and which bones a driver sets whatever their keys say.
+and that a bone a driver sets whatever its keys say keeps its springs.
 
 Run with:  OpenAnimate --background --python tests/test_bake_keeps_motion.py
 """
@@ -38,12 +38,12 @@ def keys(bone, **channels):
     doc.frame_current = 0
 
 
-def hair():
-    """Both ends of the hair on every frame."""
+def hair(name="Hair"):
+    """Both ends of the hair (or bone `name`) on every frame."""
     shown = {}
     for f in range(0, END + 1):
         doc.frame_current = f
-        b = next(b for b in layers["Tuft"].bones if b["name"] == "Hair")
+        b = next(b for b in layers["Tuft"].bones if b["name"] == name)
         shown[f] = tuple(b["head"]) + tuple(b["tail"])
     doc.frame_current = 0
     return shown
@@ -120,27 +120,96 @@ rig()
 said = bake()
 assert "Baked" in said and "stop" not in said, said
 
-# --- A driver on what is baked: it sets the bone whatever its keys say, and that is said --------------------------------------------
+# --- A driver on what is baked: it sets the bone whatever its keys say, so it keeps its springs, and that is said ------------------
 def driven(path, **more):
-    """The rig with a driver on `path` that reads the knob."""
+    """The rig with a springing tip on the hair, a springing tassel beside, and a driver on `path` that reads the knob: every bone
+    as shown before and after the bake, and what it said."""
     rig()
     keys("Knob", angle=((8, 0.8), (16, -0.4)))
+    for name, x, y, parent in (("Tip", 1.2, 0, "Hair"), ("Tassel", 0.6, 0.5, "Arm")):
+        assert ops.armature.bone_add(name=name, head_x=str(x), head_y=str(y), tail_x=str(x + 0.4), tail_y=str(y), parent=parent) == FIN
+        ops.armature.select_none()
+        if spring_all:
+            assert ops.armature.constraint_add(type="DYNAMICS", bone=name) == FIN
     layers["Tuft"].bone_constraint_set("Hair", 0, position_spring={"enabled": True})
     source = [{"name": "k", "layer": layers["Tuft"].id, "path": 'bones["Knob"].angle', "component": -1}]
     assert ops.anim.driver_add(layer=str(layers["Tuft"].id), path=path, expression="k", vars=json.dumps(source),
                                **more) == FIN
-    return hair(), bake(), hair()
+    names = ("Arm", "Hair", "Tip", "Tassel")
+    live = {n: hair(n) for n in names}
+    layers.active = layers["Tuft"]
+    assert ops.armature.dynamics_bake() == (FIN if spring_all else {"CANCELLED"})
+    said = str(oanim.wm.banner_report())
+    baked = {n: hair(n) for n in names}
+    return max(off(live[n], baked[n]) for n in names), said
 
 
-for path, more in (('bones["Hair"].angle', {}), ('bones["Hair"].position', {"component": "1"})):
-    live, said, baked = driven(path, **more)
-    assert off(live, baked) > 0.01, path
-    assert "Hair loses its swing, set by a driver" in said, (path, said)
+def springs(name):
+    return any(c["enabled"] for c in layers["Tuft"].bone_constraints(name) if c["type"] == "DYNAMICS")
+
+
+spring_all = True
+for path, more in (('bones["Hair"].angle', {}), ('bones["Hair"].position', {"component": "1"}), ('bones["Tip"].angle', {})):
+    apart, said = driven(path, **more)
+    assert apart < 2e-3, (path, "plays as it did", apart)
+    one, other = ("Tip", "Hair") if "Tip" in path else ("Hair", "Tip")
+    assert one + " keeps its springs, set by a driver, and so does the rest of the strand (" + other + ")" in said, (path, said)
     assert "differently" not in said, (path, said)
+    assert springs("Hair") and springs("Tip") and not springs("Tassel"), (path, "only the tassel is baked")
+    assert not layers["Tuft"].keyframes('bones["Tip"].angle') and layers["Tuft"].keyframes('bones["Tassel"].angle'), path
+
+# With no other bone to bake, nothing is, and it says why.
+spring_all = False
+apart, said = driven('bones["Hair"].angle')
+assert apart == 0 and "Nothing baked: Hair keeps its springs, set by a driver" in said, (apart, said)
+assert springs("Hair") and not layers["Tuft"].keyframes('bones["Hair"].angle'), "as it was"
+
+# Beside a pinned leg with a spring in it, and a tassel that hangs from neither: IK turns the hip that the hair hangs from for the leg,
+# and what the hair's springs go by would change with the leg baked. So the leg keeps its springs too, and only the tassel is baked.
+def beside_leg(leg_on_hip):
+    assert ops.wm.read_homefile(confirmed="1") == FIN
+    doc.frame_current, doc.frame_end, doc.auto_key = 0, END, True
+    assert ops.layer.new_bone() == FIN
+    layers.active.name = "Tuft"
+    hip = "Hip" if leg_on_hip else "Stand"
+    for name, head, tail, parent in (("Hip", (0, -1), (0, -.5), ""), ("Stand", (0, -1), (0, -.8), ""), ("Arm", (0, -.5), (.4, 0), "Hip"),
+                                     ("Hair", (.4, 0), (.8, 0), "Arm"), ("Tip", (.8, 0), (1.2, 0), "Hair"),
+                                     ("Leg", (0, -1), (.3, -1.5), hip), ("Shin", (.3, -1.5), (0, -2), "Leg"),
+                                     ("Post", (-1, 0), (-1, .4), ""), ("Tassel", (-1, .4), (-.6, .4), "Post"), ("Knob", (-2, -2), (-1.5, -2), "")):
+        assert ops.armature.bone_add(name=name, head_x=str(head[0]), head_y=str(head[1]), tail_x=str(tail[0]), tail_y=str(tail[1]),
+                                     parent=parent) == FIN
+        ops.armature.select_none()
+    for name in ("Hair", "Tip", "Leg", "Tassel"):
+        assert ops.armature.constraint_add(type="DYNAMICS", bone=name) == FIN
+    assert ops.armature.ik_end_add(bone="Shin") == FIN
+    assert ops.armature.ik_pin_set(bone="Shin", type="IK_END", to="SCENE") == FIN
+    rest = {b["name"]: b["setup_angle"] for b in layers["Tuft"].bones}
+    for frame, turn in ((4, .4), (9, -.3), (15, .35)):
+        keys("Hip", angle=((frame, rest["Hip"] + turn),))
+        keys("Stand", angle=((frame, rest["Stand"] + turn),))
+        keys("Arm", angle=((frame, rest["Arm"] - 2 * turn),))
+        keys("Post", angle=((frame, rest["Post"] + turn),))
+        keys("Knob", angle=((frame, rest["Knob"] + turn),))
+    source = [{"name": "k", "layer": layers["Tuft"].id, "path": 'bones["Knob"].angle', "component": -1}]
+    assert ops.anim.driver_add(layer=str(layers["Tuft"].id), path='bones["Hair"].angle', expression="k*.5", vars=json.dumps(source)) == FIN
+    live = {n: hair(n) for n in rest}
+    said = bake()
+    return max(off(live[n], hair(n)) for n in rest), said
+
+
+apart, said = beside_leg(True)
+assert apart < 5e-3, ("beside a pinned leg", apart, said)
+assert "Leg keeps its springs too, in the pinned chain Hair hangs from" in said and "differently" not in said, said
+assert springs("Leg") and springs("Hair") and not springs("Tassel")
+# (A leg that hangs elsewhere is baked.)
+apart, said = beside_leg(False)
+assert apart < 5e-3 and "Leg keeps" not in said and "differently" not in said, (apart, said)
+assert not springs("Leg") and springs("Hair") and not springs("Tassel")
 
 # (One on what the bake doesn't key takes nothing away.)
-live, said, baked = driven('bones["Arm"].angle')
-assert off(live, baked) < 2e-3 and "driver" not in said, (said, off(live, baked))
+spring_all = True
+apart, said = driven('bones["Arm"].angle')
+assert apart < 2e-3 and "driver" not in said and not springs("Hair"), (said, apart)
 
 # --- A springing foot hung from a leg whose pinned end turns it back as the leg reaches (Keep Angle) -----------------------------------
 def foot(end, keep):
@@ -180,5 +249,108 @@ for end in ("tail", "head"):
         live, said, baked = foot(end, keep)
         assert off(live, baked) < 2e-3, (end, keep, off(live, baked), said)
         assert "Baked" in said and "differently" not in said, (end, keep, said)
+
+
+# --- A spring on a bone inside a pinned chain: baked, it keys the chain on every frame, so IK turns the others no more. They are
+# keyed as IK had them, and named. In one bone layer or two, the springs starting later, and one bone layer's alone baked
+def pinned(inner, keep, spring, start=1, pin=True, keyed=None):
+    assert ops.wm.read_homefile(confirmed="1") == FIN
+    doc.simulation_start = start
+    doc.frame_current = 0
+    doc.frame_end = END
+    ops.layer.select_none()
+    assert ops.layer.new_bone() == FIN
+    layers.active.name = "Trunk"
+    add("Trunk", "Base", (0, -.6), (0, 0))
+    limb = "Trunk"
+    if inner:
+        layers.active = layers["Trunk"]
+        assert ops.layer.new_bone() == FIN
+        layers.active.name = limb = "Limb"
+        if layers[limb].parent is None:
+            assert ops.layer.move_to_group(group=str(layers["Trunk"].id)) == FIN
+    add(limb, "One", (0, 0), (.8, .3), "" if inner else "Base")
+    if inner:
+        assert ops.armature.bone_parent_set(bone="One", parent="Base", parent_layer=str(layers["Trunk"].id)) == FIN
+    add(limb, "Two", (.8, .3), (1.5, -.1), "One")
+    add(limb, "Three", (1.5, -.1), (1.9, -.1), "Two")
+    if not inner:
+        assert ops.armature.ik_base_add(bone="Base") == FIN
+    assert ops.armature.ik_end_add(bone="Three") == FIN
+    at = next(i for i, c in enumerate(layers[limb].bone_constraints("Three")) if c["type"] == "IK_END")
+    layers[limb].bone_constraint_set("Three", at, ik_head=True, keep_angle=keep)
+    if pin:
+        assert ops.armature.ik_pin_set(bone="Three", type="IK_END", to="SCENE") == FIN
+    for frame, turn in ((5, .15), (16, -.12)):
+        doc.frame_current = frame
+        b = next(b for b in layers["Trunk"].bones if b["name"] == "Base")
+        layers["Trunk"].bone_set("Base", angle=b["setup_angle"] + turn)
+    if keyed:
+        doc.frame_current = keyed
+        b = next(b for b in layers[limb].bones if b["name"] == "One")
+        layers[limb].bone_set("One", angle=b["angle"] + .2)
+    doc.frame_current = 0
+    layers.active = layers["Trunk" if spring == "Base" else limb]
+    ops.armature.select_none()
+    assert ops.armature.constraint_add(type="DYNAMICS", bone=spring) == FIN
+    return limb
+
+
+def add(layer, name, head, tail, parent=""):
+    layers.active = layers[layer]
+    ops.armature.select_none()
+    assert ops.armature.bone_add(name=name, head_x=str(head[0]), head_y=str(head[1]), tail_x=str(tail[0]), tail_y=str(tail[1]),
+                                 parent=parent) == FIN
+
+
+def limb_shown(limb):
+    shown = {}
+    for f in range(0, END + 1):
+        doc.frame_current = f
+        shown[f] = [v for b in layers[limb].bones if b["name"] in ("One", "Two", "Three") for e in ("head", "tail")
+                    for v in layers[limb].to_document(b[e][:2])]
+    doc.frame_current = 0
+    return shown
+
+
+for inner in (False, True):
+    for keep in (True, False):
+        for spring in ("One", "Two"):
+            for start in (1, 8):
+                for one in (False, True):
+                    what = (inner, keep, spring, start, one)
+                    limb = pinned(inner, keep, spring, start)
+                    live = limb_shown(limb)
+                    layers.active = layers[limb]
+                    assert ops.armature.dynamics_bake(all="0" if one else "1") == FIN
+                    said = str(oanim.wm.banner_report())
+                    assert off(live, limb_shown(limb)) < 3e-3, (what, off(live, limb_shown(limb)), said)
+                    assert ("Two" if spring == "One" else "One") in said and "as IK turned them" in said, (what, said)
+                    assert ops.ed.undo() == FIN
+                    assert off(live, limb_shown(limb)) < 1e-4, what
+
+# (With no pin only the bone with the spring is keyed.)
+limb = pinned(False, True, "Two", pin=False)
+layers.active = layers[limb]
+assert ops.armature.dynamics_bake() == FIN
+assert "IK" not in str(oanim.wm.banner_report()), oanim.wm.banner_report()
+
+# --- A spring on what a pinned chain hangs from: baked, its swing is on the frames the chain is keyed on too, and so where its path
+# goes from there. That chain is keyed and named as well; one with no keys of its own keeps its path and gets none
+for inner in (False, True):
+    for keep in (True, False):
+        for start in (1, 8):
+            for one in (False, True):
+                for keyed in (10, None):
+                    what = (inner, keep, start, one, keyed)
+                    limb = pinned(inner, keep, "Base", start, keyed=keyed)
+                    live = limb_shown(limb)
+                    layers.active = layers["Trunk"]
+                    assert ops.armature.dynamics_bake(all="0" if one else "1") == FIN
+                    said = str(oanim.wm.banner_report())
+                    assert off(live, limb_shown(limb)) < 3e-3, (what, off(live, limb_shown(limb)), said)
+                    assert ("as IK turned them" in said) == bool(keyed), (what, said)
+                    assert ops.ed.undo() == FIN
+                    assert off(live, limb_shown(limb)) < 1e-4, what
 
 print("bake keeps ok")

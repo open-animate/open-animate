@@ -119,4 +119,67 @@ fresh()
 click(0.9, 0.3)
 click(0.9, -0.3)
 assert lines() == ([4, 2], [[0], [1]]), lines()
+
+# --- A line begun on another line's end, its second click undone: the next goes on with it, not with that other line
+for second in ((0.8, 0.4), (-0.4, 0.4)):
+    fresh(box=False)
+    layers.active.add_curve([(-0.8, 0.4), (-0.6, 0.6), (-0.4, 0.4)])
+    layers.active.add_curve([(0.4, 0.4), (0.6, 0.6), (0.8, 0.4)])
+    ops.mesh.select_all()
+    ops.mesh.select_none()
+    ops.wm.tool_draw(mode="PEN")
+    click(-0.8, 0.4)
+    click(*second)
+    assert ops.ed.undo() == DONE
+    click(0.7, -0.6)
+    layer = layers.active
+    assert lines() == ([3, 3, 2], [[0], [1], [2]]), (second, lines())
+    ends = [layer.points[p][:2] for p in layer.curve_points(2)]
+    assert max(abs(a - b) for p, q in zip(ends, ((-0.8, 0.4), (0.7, -0.6))) for a, b in zip(p, q)) < 1e-4, ends
+# --- Going on from a line's first point, undone: the next click goes on from there again, not from the line's other end -----------
+def neighbours(x, y):
+    layer = layers.active
+    at = lambda p: tuple(round(v, 2) for v in layer.points[p][:2])
+    for c in range(layer.curve_count):
+        places = [at(p) for p in layer.curve_points(c)]
+        if (x, y) in places:
+            i = places.index((x, y))
+            return [places[j] for j in (i - 1, i + 1) if 0 <= j < len(places)]
+    return None
+
+
+class Picked(oanim.types.Operator):
+    idname, label = "test.picked", "Select"
+
+    def execute(self, context):
+        return DONE
+
+
+oanim.utils.register_class(Picked)
+for end in ((0.2, 0.3), (0.8, 0.3)):
+    for clicks in (1, 2):
+        fresh(False)
+        layers.active.add_curve([(0.2, 0.3), (0.5, 0.4), (0.8, 0.3)])
+        ops.mesh.select_all()
+        ops.mesh.select_none()
+        layers.active.select_points([i for i, p in enumerate(layers.active.points) if abs(p[0] - end[0]) < 1e-3])
+        ops.test.picked()  # (A click that picks is a step of its own.)
+        for p in ((0.5, -0.2), (0.6, -0.5))[:clicks]:
+            click(*p)
+        for _ in range(clicks):
+            assert ops.ed.undo() == DONE
+        click(0.5, -0.2)
+        assert neighbours(0.5, -0.2) == [end], ("goes on from", end, clicks, neighbours(0.5, -0.2))
+
+# --- A line begun on one end of another and taken to its other end, undone to its first click: it is that line that goes on ----------
+fresh(False)
+layers.active.add_curve([(0.2, 0.3), (0.5, 0.4), (0.8, 0.3)])
+ops.mesh.select_all()
+ops.mesh.select_none()
+for p in ((0.2, 0.3), (0.8, 0.3), (0.9, -0.4)):
+    click(*p)
+assert ops.ed.undo() == DONE and ops.ed.undo() == DONE
+click(0.4, -0.5)
+assert sorted(lines()[0]) == [2, 3], ("a line of its own from there", lines())
+
 print("pen finds its line: ok")

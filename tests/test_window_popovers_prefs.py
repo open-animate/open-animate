@@ -1,18 +1,55 @@
 """The timeline's popovers and Preferences (a private copy): a tall timeline's popovers open under their buttons, in reach; a
 viewport's along the bottom stay in the window and scroll; Ctrl Z undoes in Preferences or in the drawing, whichever the
-mouse is over, and only the last change; and a shortcut waiting for its key lets go at a click elsewhere.
+mouse is over, and only the last change; and a shortcut waiting for its key lets go at a click elsewhere. With a contrast theme, the
+picked section of Preferences reads.
 Run: OpenAnimate --background --python tests/test_window_popovers_prefs.py
 """
+import base64
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import zipfile
+import zlib
 
 import _oanim
+
+
+def pixel_rows(png):
+    """An 8 bit RGB or RGBA PNG's rows, and its bytes a pixel."""
+    at, data, width, height, size = 8, b"", 0, 0, 3
+    while at < len(png):
+        n, kind = struct.unpack(">I4s", png[at:at + 8])
+        part = png[at + 8:at + 8 + n]
+        if kind == b"IHDR":
+            width, height, depth, color = struct.unpack(">IIBB", part[:10])
+            assert depth == 8 and color in (2, 6), (depth, color)
+            size = 4 if color == 6 else 3
+        elif kind == b"IDAT":
+            data += part
+        at += n + 12
+    raw, stride, rows, before = zlib.decompress(data), width * size, [], bytearray(width * size)
+    for y in range(height):
+        kind = raw[y * (stride + 1)]
+        row = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride if kind else 0):
+            a = row[i - size] if i >= size else 0
+            b, c = before[i], before[i - size] if i >= size else 0
+            if kind == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                add = a if pa <= pb and pa <= pc else b if pb <= pc else c
+            else:
+                add = a if kind == 1 else b if kind == 2 else (a + b) // 2
+            row[i] = (row[i] + add) & 255
+        rows.append(row)
+        before = row
+    return rows, size
+
 
 def in_a_window():
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "remote"))
@@ -202,6 +239,31 @@ def in_a_window():
         time.sleep(0.3)
         key("Z", ctrl=True)
         assert undo_keys() != was, "pressed again, it is the undo"
+
+        # --- The Auto Save folder typed: kept with Enter, and left with Tab or a click elsewhere, as every field; not with Esc
+        go("_oanim.preferences_window_open('saveload', '')", 0.8)
+        kept = lambda: get("json.loads(_oanim.preferences_json())['auto_save_dir']")
+        for leave in ("Return", "Tab", "click", "Escape"):
+            typed, was = os.path.join(work, "by_" + leave), kept()
+            click(990, 283)
+            key("A", ctrl=True)
+            key("F13")  # (Ctrl let go of.)
+            go("wm.text_simulate(%r)" % typed, 0.25)
+            click(900, 500) if leave == "click" else key(leave)
+            time.sleep(0.3)
+            assert kept() == (was if leave == "Escape" else typed), (leave, kept())
+
+        # --- A contrast theme's highlight: the picked section's name in the highlight's own text colour
+        go("p = json.loads(_oanim.preferences_json())\np['theme_follow_contrast'] = True\n"
+           "_oanim.preferences_load_json(json.dumps(p))\n_oanim.theme_follow_contrast(True, dict(window=0xFFFAEF, "
+           "window_text=0x3D3D3D, highlight=0x903909, highlight_text=0xFFF5E3, gray_text=0x676767, button_face=0xFFFAEF))", 0.5)
+        go("_oanim.preferences_window_open('themes', '')", 0.8)
+        mouse(900, 500)
+        rows, size = pixel_rows(base64.b64decode(oa_remote.call(session, "screenshot", max_size=4096)["result"]["png"]))
+        row = [rows[y][x * size:x * size + 3] for y in range(289, 304) for x in range(448, 500)]
+        near = lambda colour: sum(all(abs(p - q) < 40 for p, q in zip(pixel, colour)) for pixel in row)
+        assert near((0x90, 0x39, 0x09)) > 200, "the picked section"
+        assert near((0xFF, 0xF5, 0xE3)) > 20 and near((0x3D, 0x3D, 0x3D)) == 0, (near((0xFF, 0xF5, 0xE3)), near((0x3D, 0x3D, 0x3D)))
         print("in a window", flush=True)
     finally:
         proc.kill()

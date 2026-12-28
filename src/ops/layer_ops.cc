@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -263,30 +264,42 @@ static void symmetrize_bones(Layer &armature, bool keep)
     /* It rests mirrored in this bone layer: nothing says which of the bones around it would hang from there. */
     b.outer_layer = b.outer_bone = 0;
     const BonePose *parent = b.parent ? bone_pose_find(now, b.parent) : nullptr;
-    bone_frame_resize(b, b.length, frame_size(frame_was) / std::max(frame_size(parent ? parent->setup : Transform2D()), 1e-12f));
+    b.length *= frame_size(frame_was) / std::max(frame_size(parent ? parent->setup : Transform2D()), 1e-12f);
+    const float angle_was = b.setup_angle;
     const Transform2D to_parent = (parent ? parent->setup : Transform2D()).inverted();
     const float2 h = to_parent.apply(reflect(bp.setup_head)), t = to_parent.apply(reflect(bp.setup_tail));
     b.position = b.setup_position = h;
     /* (Flipped along its length it runs against its angle.) */
     const float2 along = b.setup_scale.y < 0.0f ? h - t : t - h;
     b.angle = b.setup_angle = std::atan2(along.y, along.x);
-    /* Its curve's handles turn the other way, at rest and in what keys are kept. */
-    bone_curve_channels(b, [](std::string_view name, float &value, Channel<float> &keys) {
+    /* Under a frame stretched one way its length isn't the frames' sizes' share alone (bone_place_kept). */
+    const float size = std::fabs(b.setup_scale.y), shown = length(t - h);
+    if (size > 1e-6f && std::fabs(shown / size - b.length) > 1e-5f * std::max(b.length, 1e-6f)) {
+      b.length = shown / size;
+    }
+    /* Its curve's handles turn the other way, at rest and in what keys are kept: unless what it hung from was turned over
+     * and what it hangs from now isn't. */
+    const float turn_way = frames_turned_over(frame_was, parent ? parent->setup : Transform2D()) ? 1.0f : -1.0f;
+    bone_curve_channels(b, [&](std::string_view name, float &value, Channel<float> &keys) {
       if (bone_curve_channel_is_angle(name)) {
-        value = -value;
-        channel_values_map(keys, [](float v) { return -v; });
+        value *= turn_way;
+        channel_values_map(keys, [&](float v) { return v * turn_way; });
       }
     });
     if (keep) {
       /* Keys are changes along the bone's rest axes: along it stays, across it changes side, and a turn goes the
        * other way. A knob's place is in its box, which mirrors Left for Right. */
       if (bone_is_controller(b)) {
+        bone_position_keys_map(b, bone_changes_map(b, parent ? parent->setup : Transform2D(), b.angle, frame_was, angle_was));
         channel_values_map(b.position_keys, [](float2 v) { return float2(-v.x, v.y); });
       }
       else {
-        channel_values_map(b.position_keys, [](float2 v) { return float2(v.x, -v.y); });
+        /* (As the mirrored bone layer has it, then turned over: under a frame stretched one way that isn't a size alone.) */
+        const Transform2D by = bone_changes_map(b, parent ? parent->setup : Transform2D(), b.angle,
+                                                Transform2D::scaling({-1.0f, 1.0f}) * frame_was, angle_was);
+        channel_values_map(b.position_keys, [&](float2 v) { return by.apply_vector(v); });
       }
-      channel_values_map(b.angle_keys, [](float v) { return -v; });
+      channel_values_map(b.angle_keys, [&](float v) { return v * turn_way; });
       channel_values_map(b.scale_keys, [](float2 v) { return v; });
     }
     /* Mirrored, a turn one way is a turn the other. */
@@ -294,9 +307,14 @@ static void symmetrize_bones(Layer &armature, bool keep)
       if (keep && c.type == BoneConstraintType::IKEnd) {
         symmetrize_ik_path(c);
       }
-      const float lo = c.min_angle;
-      c.min_angle = -c.max_angle;
-      c.max_angle = -lo;
+      if (turn_way < 0.0f) {
+        c.min_angle = -std::exchange(c.max_angle, -c.min_angle);
+      }
+      /* A wind of its own blows the other way across. */
+      if (c.type == BoneConstraintType::Dynamics) {
+        c.wind_direction = std::numbers::pi_v<float> - c.wind_direction;
+        channel_values_map(c.wind_direction_keys, [](float v) { return std::numbers::pi_v<float> - v; });
+      }
       /* A Follow Point's place on its deform goes across with the drawings, from the setup. */
       if (c.type == BoneConstraintType::FollowPoint) {
         for (int k = 0; k < 3; k++) {
@@ -329,6 +347,13 @@ static void raster_mirror_x(RasterImage &image)
     }
   }
   image.tiles = std::move(tiles);
+}
+
+/* A picture or video from a file is turned over by its layer's Scale, negative across: the file stays as it is. */
+static void media_mirror_x(Layer &l)
+{
+  l.scale.x = -l.scale.x;
+  channel_values_map(l.scale_keys, [](float2 v) { return float2(-v.x, v.y); });
 }
 
 /* A text's letters stay the right way round, so it is mirrored by where its lines lie: they run from the other side of its
@@ -456,6 +481,9 @@ static void symmetrize_contents(Layer &l, const std::map<uint64_t, uint64_t> &bo
     const float2 across = text_box_across(l);
     l.position += across;
     channel_values_map(l.position_keys, [&](float2 v) { return v + across; });
+    if (l.is_media()) {
+      media_mirror_x(l);
+    }
   }
   l.selected = false;
   if (l.is_bone_layer()) {
@@ -467,14 +495,15 @@ static void symmetrize_contents(Layer &l, const std::map<uint64_t, uint64_t> &bo
   }
 }
 
-/* A copy to mirror: a reference stays one when its original is mirrored with it (it then shows that one's
- * copy) or has a side of its own whose other side is there (Ear_L's reference shows Ear_R); any other becomes a
- * plain layer showing what it showed, there being nothing mirrored for it to show. `remade`: the layers this one's
- * copy takes the place of. `with_group`: it is in a layer copied with it. */
-static void symmetrize_unreference(Document &doc, Layer &l, const std::set<uint64_t> &inside,
-                                   const std::set<uint64_t> &remade, bool with_group = false)
+/* The references of a layer to mirror that can't stay ones: one does when its original is mirrored with it (it then shows
+ * that one's copy) or has a side of its own whose other side is there (Ear_L's reference shows Ear_R). Any other becomes a
+ * plain layer showing what it showed, there being nothing mirrored for it to show, with what is in it: that shows by it.
+ * `remade`: the layers this one's copy takes the place of; `in_one`: it is in one that can't. */
+static void symmetrize_unreferenced(const Document &doc, const Layer &l, const std::set<uint64_t> &inside,
+                                    const std::set<uint64_t> &remade, bool in_one, std::vector<uint64_t> &r_ids)
 {
-  if (l.is_reference() && !inside.count(l.reference_source)) {
+  bool breaks = in_one && l.is_reference();
+  if (!breaks && l.is_reference() && !inside.count(l.reference_source)) {
     const Layer *source = layer_find(doc, l.reference_source);
     const std::string other = source ? bone_mirror_name(source->name) : std::string();
     bool partner = false;
@@ -482,12 +511,13 @@ static void symmetrize_unreference(Document &doc, Layer &l, const std::set<uint6
       /* Not a layer being remade: it would show itself. */
       partner |= source && other != source->name && o->name == other && !remade.count(o->id);
     }
-    if (!partner) {
-      reference_break(doc, l, with_group);
-    }
+    breaks = !partner;
   }
-  for (Layer &child : l.children) {
-    symmetrize_unreference(doc, child, inside, remade, true);
+  if (breaks) {
+    r_ids.push_back(l.id);
+  }
+  for (const Layer &child : l.children) {
+    symmetrize_unreferenced(doc, child, inside, remade, breaks || in_one, r_ids);
   }
 }
 
@@ -497,9 +527,6 @@ static std::vector<std::string> group_carries(const Layer &g)
   std::vector<std::string> carries;
   /* (In any action too: those keys would go with it.) */
   const auto keyed = [](const auto &ch) { return ch.animated() || !ch.actions.empty(); };
-  if (g.is_reference()) {
-    carries.push_back("is a reference");
-  }
   if (g.position.x != 0.0f || g.position.y != 0.0f || keyed(g.position_keys)) {
     carries.push_back("moves");
   }
@@ -564,6 +591,9 @@ std::string frames_group_lost(const Document &doc, const std::vector<uint64_t> &
     if (!around || !around->frame_by_frame) {
       continue;
     }
+    if (around->is_reference()) {
+      return "\"" + around->name + "\" is a live copy and can't hold a group: Break Reference first";
+    }
     if (const std::vector<std::string> carries = group_carries(*around); !carries.empty()) {
       return "\"" + around->name + "\" " + words_joined(carries) + " what is inside it and can't hold a group: \"" +
              layer_find(doc, id)->name + "\" would come out of it and lose that";
@@ -586,6 +616,8 @@ static const Layer *layer_named(const Document &doc, const std::string &name)
  * `copy_ids` every layer in them). */
 struct SymmetrizeLog {
   std::vector<std::string> made, replaced, centred, skipped, notes;
+  /* What couldn't be mirrored just as it showed. */
+  std::vector<std::string> otherwise;
   std::vector<uint64_t> copies;
   std::set<uint64_t> copy_ids;
   /* Layers made new, each with the one it was made from. */
@@ -721,27 +753,42 @@ static void symmetrize_pair(Document &doc, uint64_t id, int from, SymmetrizeAnim
   }
   const uint64_t source_id = source->id, target_id = target ? target->id : 0;
 
-  /* Where it goes: flipped across the source's axis, in the target's parent's space. */
-  const Transform2D flip_x = Transform2D::scaling({-1.0f, 1.0f});
-  const Transform2D axis = symmetrize_axis_space(doc, source_id);
-  const Transform2D target_parent = parent_setup_space(doc, target_id ? target_id : source_id);
-  const Transform2D local = target_parent.inverted() * axis * flip_x * axis.inverted() *
-                            parent_setup_space(doc, source_id) * source->local_transform() * flip_x;
-
-  Layer plain = *source;
-  std::set<uint64_t> inside;
-  layer_tree_walk(plain, [&](Layer &l) { inside.insert(l.id); });
-  std::set<uint64_t> remade;
+  std::set<uint64_t> inside, remade;
+  layer_tree_walk(*layer_find(doc, source_id), [&](Layer &l) { inside.insert(l.id); });
   if (target_id) {
     layer_tree_walk(*layer_find(doc, target_id), [&](Layer &l) { remade.insert(l.id); });
   }
-  symmetrize_unreference(doc, plain, inside, remade);
+  /* The references in it are broken in a copy of the document, as Break Reference does: with the bones, actions and places that
+   * show the same there, which is what is mirrored. (They stay references here, and their drivers with them.) */
+  std::vector<uint64_t> to_break;
+  symmetrize_unreferenced(doc, *source, inside, remade, false, to_break);
+  std::optional<Document> with_broken;
+  if (!to_break.empty()) {
+    with_broken = doc;
+    ReportsHeld reports;
+    references_break(*with_broken, to_break);
+    for (const Report &r : reports.held) {
+      if (r.type != ReportType::Info) {
+        log.otherwise.push_back(r.message);
+      }
+    }
+    source = layer_find(*with_broken, source_id);
+  }
+  Document &from_doc = with_broken ? *with_broken : doc;
+
+  /* Where it goes: flipped across the source's axis, in the target's parent's space. */
+  const Transform2D flip_x = Transform2D::scaling({-1.0f, 1.0f});
+  const Transform2D axis = symmetrize_axis_space(from_doc, source_id);
+  const Transform2D target_parent = parent_setup_space(doc, target_id ? target_id : source_id);
+  const Transform2D local = target_parent.inverted() * axis * flip_x * axis.inverted() *
+                            parent_setup_space(from_doc, source_id) * source->local_transform() * flip_x;
+
   const bool keep = animation != SymmetrizeAnimation::None;
   /* Where its actions' keys go across, from the source's rig and the bone layers around it. */
-  const SymmetrizeNames names = keep ? symmetrize_action_names(doc, *source) : SymmetrizeNames();
+  const SymmetrizeNames names = keep ? symmetrize_action_names(from_doc, *source) : SymmetrizeNames();
   std::map<uint64_t, uint64_t> remap;
-  Layer copy = layer_copy_with_new_ids(doc, plain, &remap);
-  symmetrize_contents(copy, symmetrize_bone_flip(doc, source_id), true, keep);
+  Layer copy = layer_copy_with_new_ids(doc, *source, &remap);
+  symmetrize_contents(copy, symmetrize_bone_flip(from_doc, source_id), true, keep);
   symmetrize_collections(doc, copy);
   layer_set_local_transform(copy, local, source->scale.x < 0.0f);
   /* Its X axis tilted as the source's is, the other way, and not turned instead: a copy still showing its original's turn
@@ -749,9 +796,13 @@ static void symmetrize_pair(Document &doc, uint64_t id, int from, SymmetrizeAnim
   copy.rotation += source->shear.x;
   copy.shear = copy.shear - float2(source->shear.x, source->shear.x);
   copy.position += text_box_across(copy);
+  if (copy.is_media()) {
+    /* (Its keys go by the setup's, below.) */
+    copy.scale.x = -copy.scale.x;
+  }
   if (keep) {
     /* Its keys as changes from the setup, through the same reflection as its place. */
-    const Transform2D across = target_parent.inverted() * axis * flip_x * axis.inverted() * parent_setup_space(doc, source_id);
+    const Transform2D across = target_parent.inverted() * axis * flip_x * axis.inverted() * parent_setup_space(from_doc, source_id);
     const float2 was_at = source->position, was_shear = source->shear, was_scale = source->scale;
     const float was_turn = source->rotation;
     channel_values_map(copy.position_keys,
@@ -787,6 +838,13 @@ static void symmetrize_pair(Document &doc, uint64_t id, int from, SymmetrizeAnim
     t->children.clear();
   }
   std::map<uint64_t, uint64_t> reassign;
+  /* The drawings of a switch linked by name keep their names: it is by them that it is. */
+  std::set<uint64_t> by_name;
+  layer_tree_walk(copy, [&](Layer &l) {
+    if (l.is_switch() && l.switch_link) {
+      switch_link_named(l, by_name);
+    }
+  });
   for (Layer &child : copy.children) {
     layer_tree_walk(child, [&](Layer &l) {
       const std::string flipped = bone_mirror_name(l.name);
@@ -811,7 +869,7 @@ static void symmetrize_pair(Document &doc, uint64_t id, int from, SymmetrizeAnim
         old_ids.erase(it);
       }
       else {
-        l.name = layer_named(doc, flipped) ? document_layer_unique_name(doc, flipped) : flipped;
+        l.name = layer_named(doc, flipped) && !by_name.count(l.id) ? document_layer_unique_name(doc, flipped) : flipped;
       }
     });
   }
@@ -840,9 +898,6 @@ static void symmetrize_pair(Document &doc, uint64_t id, int from, SymmetrizeAnim
     copy.expanded = t.expanded;
     remap[source_id] = t.id;
     t = std::move(copy);
-    if (old_target) {
-      symmetrize_keep_partner(t, *old_target);
-    }
     placed = target_id;
     log.replaced.push_back(t.name);
   }
@@ -858,6 +913,10 @@ static void symmetrize_pair(Document &doc, uint64_t id, int from, SymmetrizeAnim
   /* Bones that hung from a bone of a bone layer around them (symmetrize_bones let go of it, keeping where they rest) hang
    * again: from that bone's copy when its bone layer was mirrored with them (the copy keeps its bones' ids), else from
    * the bone on its other side (hips has none: the same one). Outer bone layers first, so each hangs from one placed. */
+  /* (As they were with the references broken: one still a reference has no bones of its own.) */
+  const auto was_rig = [&](uint64_t id) -> const Layer * {
+    return with_broken ? layer_find(std::as_const(*with_broken), id) : layer_find(std::as_const(doc), id);
+  };
   std::map<uint64_t, uint64_t> source_of;
   for (const auto &[from_id, to_id] : remap) {
     source_of[to_id] = from_id;
@@ -870,7 +929,7 @@ static void symmetrize_pair(Document &doc, uint64_t id, int from, SymmetrizeAnim
   });
   for (const uint64_t rig_id : rigs) {
     const auto src_it = source_of.find(rig_id);
-    const Layer *was = src_it != source_of.end() ? layer_find(doc, src_it->second) : nullptr;
+    const Layer *was = src_it != source_of.end() ? was_rig(src_it->second) : nullptr;
     for (size_t i = 0; was && i < was->bones.size(); i++) {
       const Bone sb = was->bones[i];
       if (sb.outer_bone == 0) {
@@ -882,10 +941,14 @@ static void symmetrize_pair(Document &doc, uint64_t id, int from, SymmetrizeAnim
       Bone *b = rig ? bone_find(*rig, sb.id) : nullptr;
       if (b && outer && outer->is_bone_layer()) {
         bone_outer_parent_set(doc, *rig, *b, *outer,
-                              mirrored_with != remap.end() ? sb.outer_bone : bone_mirror_id(*outer, sb.outer_bone));
+                              mirrored_with != remap.end() ? sb.outer_bone : bone_mirror_id(*outer, sb.outer_bone), sb.follow_knob);
       }
-      was = layer_find(doc, src_it->second);
+      was = was_rig(src_it->second);
     }
+  }
+  /* (Its keys are in the frames its bones hang from: once these hang.) */
+  if (old_target) {
+    symmetrize_keep_partner(*layer_find(doc, placed), *old_target);
   }
   log.copies.push_back(placed);
   log.copy_ids.insert(placed);
@@ -1636,9 +1699,15 @@ void layer_operators_register()
                      report_banner(ReportType::Warning, why);
                      return OpStatus::Cancelled;
                    }
+                   const auto unseen = [&] { return reference_place_unseen(doc, *document_active_layer(doc)); };
+                   const bool was_unseen = unseen();
                    const bool moved = on_mainline_while(doc, [&] {
                      return document_reparent_layer(doc, doc.active_layer, group, 0);
                    });
+                   if (moved && !was_unseen && unseen()) {
+                     report(ReportType::Info, "\"" + document_active_layer(doc)->name + "\" is in a live copy now, which shows it "
+                                              "where its original is: its own place counts once the reference is broken");
+                   }
                    return moved ? OpStatus::Finished : OpStatus::Cancelled;
                  });
 
@@ -1756,7 +1825,7 @@ void layer_operators_register()
     ot.idname = "layer.symmetrize";
     ot.name = "Symmetrize Layers";
     ot.description =
-        "Make the mirrored other side of the active and picked layers";
+        "Make the mirrored other side of the active and picked layers, drawings and pictures turned over";
     ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO;
     ot.poll = active_layer_poll;
     OpProperty direction;
@@ -1903,6 +1972,9 @@ void layer_operators_register()
       add("symmetrized", log.centred);
       add("skipped", log.skipped);
       add("left out", log.notes);
+      for (const std::string &said : log.otherwise) {
+        message += "; " + said;
+      }
       if (!edited.name.empty()) {
         edited_action_restore(doc, edited);
       }
@@ -1911,7 +1983,7 @@ void layer_operators_register()
       if (message.empty()) {
         message = "nothing to do: name layers with _L or _R (or .L, L_, Left...) to make their other side";
       }
-      report(changed ? ReportType::Info : ReportType::Warning, "Symmetrize: " + message);
+      report(changed && log.otherwise.empty() ? ReportType::Info : ReportType::Warning, "Symmetrize: " + message);
       C.undo_name = source_id ? "Symmetrize to " + source_other :
                                 std::string("Symmetrize ") + (from > 0 ? "Right to Left" : "Left to Right");
       return changed ? OpStatus::Finished : OpStatus::Cancelled;
@@ -1944,6 +2016,7 @@ void layer_operators_register()
                    };
                    count(count, (*container)[index]);
                    Layer ref = layer_make_reference(doc, (*container)[index]);
+                   reference_group_as_made(doc, (*container)[index], ref);
                    const uint64_t id = ref.id;
                    container->insert(container->begin() + index, std::move(ref));
                    doc.active_layer = id;
@@ -2032,7 +2105,8 @@ void layer_operators_register()
                    return n > 0 ? OpStatus::Finished : OpStatus::Cancelled;
                  });
   layer_operator("layer.reference_apply", "Push to Original",
-                 "Apply the active reference's changes to its original and every reference",
+                 "Apply the active reference's changes to its original and every reference. The original's own keys in actions "
+                 "for what is pushed go, where the copy had none",
                  reference_poll, [active_reference, kind_of](Context &C) {
         references_capture(*C.document);
                    ReferenceKind kind;
@@ -2222,31 +2296,28 @@ void layer_operators_register()
         report(ReportType::Warning, why);
         return OpStatus::Cancelled;
       }
-      /* Clipped layers grouped without what they clip to: the group clips in their place. */
-      const bool clipped = std::all_of(ids.begin(), ids.end(), [&](uint64_t id) {
-        const Layer *l = layer_find(doc, id);
-        return l->clip_to_below && layer_clip_base(doc, *l);
-      });
-      const Layer &active = *document_active_layer(doc);
-      const bool fills_only = active.clip_exclude_strokes, clip_show = active.clip_show;
-      Layer &group = document_add_layer(doc, kind, "");
-      const uint64_t group_id = group.id;
-      group.clip_to_below = clipped;
-      if (clipped) {
-        group.clip_exclude_strokes = fills_only;
-        group.clip_show = clip_show;
-        for (const uint64_t id : ids) {
-          layer_find(doc, id)->clip_to_below = false;
-        }
-      }
+      const ClipTaken clip = clip_taken_from(doc, ids);
+      const uint64_t group_id = document_add_layer(doc, kind, "").id;
+      clip_give(doc, group_id, ids, clip);
       /* (With an action open, each layer's channels hold its keys: put away first, or one going in or out of its bone
        * group would swap them with its mainline's.) */
+      /* A linked switch's drawings: the group answers to their names. */
+      const Layer *sw = layer_parent(doc, group_id);
+      std::vector<std::string> names;
+      for (const uint64_t id : ids) {
+        if (sw && sw->is_switch() && sw->switch_link && layer_parent(doc, id) == sw) {
+          names.push_back(layer_find(doc, id)->name);
+          const std::vector<std::string> &others = layer_find(doc, id)->switch_aliases;
+          names.insert(names.end(), others.begin(), others.end());
+        }
+      }
       on_mainline_while(doc, [&] {
         for (const uint64_t id : ids) {
           document_reparent_layer(doc, id, group_id, int(layer_find(doc, group_id)->children.size()));
         }
         return true;
       });
+      layer_find(doc, group_id)->switch_aliases = names;
       layers_deselect(doc);
       doc.active_layer = group_id;
       return OpStatus::Finished;
@@ -2273,12 +2344,18 @@ void layer_operators_register()
     return groups;
   };
   layer_operator("layer.ungroup", "Ungroup",
-                 "Ungroup, keeping the layers in place; not for groups that change them",
+                 "Ungroup, keeping the layers in place; not for groups that change them. A switch that showed the group shows its "
+                 "top layer",
                  [ungroup_targets](Context &C) { return C.document && !ungroup_targets(*C.document).empty(); },
                  [ungroup_targets](Context &C) {
                    Document &doc = *C.document;
                    const std::vector<const Layer *> groups = ungroup_targets(doc);
                    for (const Layer *g : groups) {
+                     if (g->is_reference()) {
+                       report(ReportType::Warning, "\"" + g->name + "\" is a live copy, which shows what its original holds: "
+                                                       "Break Reference first, then ungroup it");
+                       return OpStatus::Cancelled;
+                     }
                      const std::vector<std::string> carries = group_carries(*g);
                      if (!carries.empty()) {
                        report(ReportType::Warning, "\"" + g->name + "\" " + words_joined(carries) +
@@ -2318,6 +2395,8 @@ void layer_operators_register()
                      group_ids.push_back(g->id);
                    }
                    std::vector<uint64_t> freed;
+                   /* Said of each switch that showed one with several drawings. */
+                   std::vector<std::string> topped;
                    action_leave_if_going(doc, group_ids);
                    for (const uint64_t id : group_ids) {
                      const Layer *g = layer_find(doc, id);
@@ -2335,8 +2414,19 @@ void layer_operators_register()
                        /* Each before the group, so they keep their order where it was. */
                        document_reparent_layer(doc, kids[i], parent_id, at);
                      }
-                     document_remove_layer(doc, id);
                      freed.insert(freed.end(), kids.begin(), kids.end());
+                     /* A switch shows one drawing: its picks of the group are the top one's of those that showed. */
+                     if (Layer *sw = layer_find(doc, parent_id); sw && sw->is_switch()) {
+                       std::erase_if(kids, [&](uint64_t kid) {
+                         const Layer *l = layer_find(doc, kid);
+                         return !l->visible && !l->visible_keys.animated();
+                       });
+                       if (!kids.empty() && switch_ungrouped(doc, *sw, id, kids.front()) && kids.size() > 1) {
+                         topped.push_back("\"" + sw->name + "\" shows \"" + layer_find(doc, kids.front())->name + "\", the top one, where it showed \"" +
+                                          layer_find(doc, id)->name + "\"");
+                       }
+                     }
+                     document_remove_layer(doc, id);
                    }
                    layers_deselect(doc);
                    for (const uint64_t id : freed) {
@@ -2348,6 +2438,10 @@ void layer_operators_register()
                      doc.active_layer = freed.front();
                    }
                    document_sync_armature_modifiers(doc);
+                   if (!topped.empty()) {
+                     report(ReportType::Info, topped.front() + (topped.size() == 1 ? "" : ", and " + std::to_string(topped.size() - 1) +
+                                                                                            (topped.size() == 2 ? " other switch" : " other switches") + " likewise"));
+                   }
                    C.undo_name = undo_name;
                    return OpStatus::Finished;
                  });

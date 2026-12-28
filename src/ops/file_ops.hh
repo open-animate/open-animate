@@ -29,14 +29,19 @@ bool document_open(Context &C, const std::string &path);
 /* Saves to the current file, asking for a path first if there is none, then runs `then`
  * (used by the unsaved-changes prompt: Save, then quit). */
 void document_save_then(Context &C, std::function<void()> then);
+/* The save the window asked about (App::draw_saved_over_prompt): over the file, or `as` another; `then` after it. */
+void document_save_confirmed(Context &C, bool as, const std::function<void()> &then);
 
 /* Writes the document to `path` as Save Copy does (its workspaces and edits not yet keyed in it), but quietly: no
  * report, not in Recent Files (a bug report's copy). */
 bool document_write_quiet(Context &C, const std::string &path, std::string *r_error);
 
-/* %LOCALAPPDATA%\OpenAnimate (Linux: ~/.local/share/OpenAnimate), created on first use: what every version shares. Each version's own settings are in a
- * folder in it (ops/user_settings.hh). */
+/* %LOCALAPPDATA%\OpenAnimate (Linux: ~/.local/share/OpenAnimate; the Microsoft Store's copy: its package's own
+ * folder), created on first use: what every version shares. Each version's own settings are in a folder in it
+ * (ops/user_settings.hh). */
 std::string user_data_dir();
+/* In the Microsoft Store's copy, where one installed from elsewhere keeps its; else "". */
+std::string user_data_dir_outside_store();
 /* Where crash reports go: <user_data_dir>/crashes (see core/crash.hh). */
 std::string crash_dir();
 std::string autosave_dir();

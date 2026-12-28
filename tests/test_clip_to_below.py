@@ -464,6 +464,15 @@ else:
     near(pixel(2.0, 2.0), (0, 0, 0, 0), "masked by a group with a clip in it, outside")
     near(pixel(0.0, 0.0), (0.0, 0.75, 0.0, 0.75), "masked by a group with a clip in it, inside")
 
+    # A masking layer that is itself clipped lends its whole shape, whether what it clips to is solid or see-through.
+    for solid in (1.0, 0.5):
+        two(lambda: square("face", -1.0, 1.0, BLUE, opacity=solid))
+        square("top", -4.0, 4.0, (0.0, 1.0, 0.0, 1.0))
+        assert ops.mask.add(sources="art", mode="ADD", kind="ALPHA") == {"FINISHED"}
+        find("art").visible = False
+        near(pixel(2.0, 2.0), (0.0, 1.0, 0.0, 1.0), ("masked by a clipped layer, past its base", solid))
+        near(pixel(3.5, 3.5), (0, 0, 0, 0), ("masked by a clipped layer, outside", solid))
+
     # Converted, the same picture.
     two(lambda: square("face", -1.0, 1.0, BLUE, opacity=0.5))
     assert ops.mask.clip_convert(layer="art") == {"FINISHED"}
@@ -471,5 +480,131 @@ else:
     near(pixel(2.0, 2.0), (0, 0, 0, 0), "converted, outside")
     find("face").visible = False
     near(pixel(0.0, 0.0), (0, 0, 0, 0), "converted, hidden with it")
+
+    # What it clips to has masks of its own: converted, still only where that shows. One clipped above it, to the same layer, goes
+    # with it, and stays as it was: left, it would be clipped to the one converted.
+    for kind in ("SHAPE", "ALPHA"):
+        new()
+        square("hole", -.5, .5)
+        square("face", -1.0, 1.0, BLUE)
+        assert ops.mask.add(sources="hole", mode="ADD", kind=kind) == {"FINISHED"}
+        find("hole").visible = False
+        square("art", -3.0, 3.0)
+        assert ops.mask.clip_to_below(layer="art", set="1") == {"FINISHED"}
+        for state in ("clipped", "converted"):
+            near(pixel(0.0, 0.0), RED, (kind, state, "to a masked layer, inside"))
+            near(pixel(.75, .75), (0, 0, 0, 0), (kind, state, "to a masked layer, where its mask hides it"))
+            if state == "clipped":
+                assert ops.mask.clip_convert(layer="art") == {"FINISHED"}
+    new()
+    square("face", -2.0, 2.0, BLUE)
+    square("small", -1.0, 1.0)
+    assert ops.mask.clip_to_below(layer="small", set="1") == {"FINISHED"}
+    square("wide", -3.0, 3.0, (0.0, 1.0, 0.0, 1.0))
+    assert ops.mask.clip_to_below(layer="wide", set="1") == {"FINISHED"}
+    for state in ("clipped", "converted"):
+        near(pixel(1.5, 1.5), (0.0, 1.0, 0.0, 1.0), (state, "the one above, past the one converted"))
+        near(pixel(2.5, 2.5), (0, 0, 0, 0), (state, "the one above, outside the layer both are clipped to"))
+        if state == "clipped":
+            assert ops.mask.clip_convert(layer="small") == {"FINISHED"}
+    assert not find("wide").clip_to_below and len(find("wide").masks) == 1
+
+    # The masks of the layer clipped to, on the layer converted: not where the clip's eye is shut, nor what they do to that
+    # layer's own lines; as they reach under the masking layer's line; and none made to hide all where they mask nothing.
+    def clipped(stroke=None, **settings):
+        new()
+        hole = square("hole", -.6, .6, line=stroke)
+        square("face", -2.0, 2.0, BLUE)
+        assert ops.mask.add(sources="hole", mode="ADD", kind="SHAPE") == {"FINISHED"}
+        if settings:
+            assert ops.mask.set(index="0", step="0", **settings) == {"FINISHED"}
+        return hole
+
+    def both(what, places):
+        before = [pixel(*p) for p in places]
+        assert ops.mask.clip_convert(layer="art") == {"FINISHED"}
+        for p, was in zip(places, before):
+            near(pixel(*p), was, (what, p))
+        return before
+
+    clipped()
+    square("art", -3.0, 3.0)
+    assert ops.mask.clip_to_below(layer="art", set="1") == {"FINISHED"}
+    assert ops.mask.clip_to_below(layer="art", show="0") == {"FINISHED"}
+    assert both("the clip's eye shut", ((0, 0), (1.0, 1.0), (2.5, 2.5)))[2][3] > .9
+
+    clipped()
+    assert ops.mask.set(index="0", cuts="LINES") == {"FINISHED"}
+    find("hole").visible = False
+    square("art", -1.5, 1.5, line=((0.0, 1.0, 0.0, 1.0), .3))
+    assert ops.mask.clip_to_below(layer="art", set="1") == {"FINISHED"}
+    assert both("masks its lines alone", ((0, 0), (1.0, 1.0), (1.5, 0)))[2][1] > .9
+    assert "Affects Lines" in str(oanim.wm.banner_report()), oanim.wm.banner_report()
+
+    clipped(stroke=((0.0, 0.0, 0.0, 1.0), .4), shape="FILLS_ONLY", line="UNDER")
+    square("art", -3.0, 3.0)
+    assert ops.mask.clip_to_below(layer="art", set="1") == {"FINISHED"}
+    # (That line is drawn over the layer clipped to, not over this one, which ends at its middle.)
+    assert both("Line: Under", ((0, 0), (.5, 0), (.95, 0)))[1] == RED
+    near(pixel(.7, 0), (0.0, 0.0, 0.0, 1.0), "Line: Under, outside its middle")
+
+    clipped(hidden_masks="0")
+    find("hole").visible = False
+    square("art", -3.0, 3.0)
+    assert ops.layer.convert_to_raster() == {"FINISHED"} and find("art").type == "RASTER", find("art").type
+    assert ops.mask.clip_to_below(layer="art", set="1") == {"FINISHED"}
+    both("a painted layer, the mask masking nothing", ((0, 0), (1.0, 1.0)))
+    assert len(find("art").masks) == 1, find("art").masks
+
+    # A painted layer takes a Shape Mask of the layer below as an Alpha Mask, which cuts as strongly as its layer is drawn: said
+    # wherever that is see-through (its Opacity now or on another frame, a colour, a layer faded in a masking group).
+    for how in ("solid", "opacity", "keyed", "colour", "grouped"):
+        new()
+        hole = square("hole", -.6, .6, color=(0.0, 0.0, 1.0, .5 if how == "colour" else 1.0))
+        if how == "keyed":
+            oanim.data.document.frame_current = 10
+        if how in ("opacity", "keyed", "grouped"):
+            hole.opacity = .5
+        oanim.data.document.frame_current = 0
+        if how == "keyed":
+            assert hole.opacity == 1.0, hole.opacity
+        if how == "grouped":
+            assert ops.layer.group() == {"FINISHED"}
+            layers.active.name = "holes"
+        square("face", -2.0, 2.0, BLUE)
+        assert ops.mask.add(sources="holes" if how == "grouped" else "hole", mode="SUBTRACT", kind="SHAPE") == {"FINISHED"}
+        square("art", -3.0, 3.0)
+        assert ops.layer.convert_to_raster() == {"FINISHED"}
+        assert ops.mask.clip_to_below(layer="art", set="1") == {"FINISHED"}
+        count = wm.banner_report()[0]
+        assert ops.mask.clip_convert(layer="art") == {"FINISHED"}
+        said = wm.banner_report()
+        assert (said[0] > count and "see-through" in str(said)) == (how != "solid"), (how, count, said)
+
+    # Drawn by itself (its ghost in the onion skins), a clipped layer is still clipped to the one below: it once went missing.
+    for line, opacity in ((None, 1.0), (None, .99)):
+        new()
+        doc = oanim.data.document
+        doc.auto_key = False
+        square("face", -2.0, 2.0, BLUE, opacity=opacity)
+        square("art", -1.0, 3.0)
+        assert ops.mask.clip_to_below(layer="art", set="1") == {"FINISHED"}
+        doc.auto_key = True
+        for frame, x in ((10, .001), (20, 30.0)):
+            doc.frame_current = frame
+            find("art").location_x = x
+        doc.onion_skin, doc.onion_mode, doc.onion_before, doc.onion_after = True, "KEYFRAMES", 1, 0
+        doc.onion_tint, doc.onion_opacity = 0.0, 1.0
+        for l in layers.all():
+            l.select = l.name == "art"
+        doc.frame_current = 20
+        canvas = _oanim.onion_canvas(W, H, ZOOM)[0]
+
+        def ghost(x, y):
+            i = ((H // 2 - 1 - int(y * ZOOM)) * W + W // 2 + int(x * ZOOM)) * 4
+            return tuple(v / 255.0 for v in canvas[i:i + 4])
+
+        doc.onion_skin = False
+        assert ghost(1.0, 1.0)[0] > .8 and ghost(2.5, 2.5)[3] < .1, (opacity, ghost(1.0, 1.0), ghost(2.5, 2.5))
 
 print("test_clip_to_below: ok")

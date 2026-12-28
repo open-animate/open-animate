@@ -54,8 +54,14 @@ const BrushSettings *brush_preset_settings_find(Document &doc, const std::string
 /* "Ink", or "Ink.001"... when `taken` says the name is used. */
 std::string brush_preset_unique_name(const std::string &wanted, const std::function<bool(const std::string &)> &taken);
 
+/* A file for a new preset named `name` in `folder`: no other's, though two names can come to one file ("A/B" and "A_B"). */
+std::string preset_file_new(const std::string &folder, const std::string &name, const std::string &ext);
+/* The preset file in `folder` whose preset is named `name` (by what is in it, else by its own name); `deep`, or in a folder of
+ * it, when none there is. "" for none. */
+std::string preset_file_named(const std::string &folder, const std::string &name, const std::string &ext, bool deep = false);
+
 /* Copies a tip's pictures (file names and PNG bytes) into the library's Brush Shapes as `name`, under a new name when
- * other pictures have it, unless these are there already; the name they have there. */
+ * other pictures have it, unless these are there already; the name they have there, "" when they can't be written. */
 std::string library_brush_shape_add(const std::string &name, const std::vector<std::string> &files,
                                     const std::vector<std::string> &data);
 

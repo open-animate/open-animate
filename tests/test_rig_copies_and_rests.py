@@ -162,10 +162,12 @@ for inside_active in (False, True):
             assert ops.armature.translate(move_x="0", move_y="4", posing="0") == FIN
         now = heads()
         new = sorted(set(now) - set(was))
-        assert len(new) == 1 and new[0].startswith("Skull" if inside_active else "Arm"), (how, new)
+        # (Duplicate takes the bones picked in the bone groups inside the one worked in too, Extrude its own alone.)
+        made = ["Skull"] if inside_active else ["Arm", "Skull"] if how == "duplicate" else ["Arm"]
+        assert [n.split(".")[0] for n in new] == made, (how, new)
         assert {n: now[n] for n in was} == was, (how, inside_active, {n: (was[n], now[n]) for n in was if now[n] != was[n]})
         picked = [b["name"] for l in ("Rig", "Head") for b in layers[l].bones if b["selected"] or b["select_tail"]]
-        assert picked == new, (how, picked)
+        assert sorted(picked) == new, (how, picked)
 
 # --- Keep Animation: a bone let go of its parent's turn, the parent flipped or stretched on frame 0 -------------------------
 for scale in ((1, 1), (-1, 1), (1, -1), (2.5, 1)):

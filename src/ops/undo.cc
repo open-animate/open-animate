@@ -472,6 +472,7 @@ void UndoStack::push(const std::string &name, Document &doc)
   animation_record(doc);
   /* A main action changed under a fix: the fix's poses stay as made. */
   if (!steps_.empty()) {
+    paths_on_path_end(doc, was_last);
     bone_fixes_follow_sides(doc, was_last);
     bone_fixes_keep_poses(doc, was_last);
   }

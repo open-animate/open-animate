@@ -142,6 +142,7 @@ void material_operators_register()
           shape.material = source.material;
           if (source.material != 0) {
             shape.material_last.clear();
+            shape_color_keys_drop(shape);
           }
           shape.style = source.style;
           count++;
@@ -184,6 +185,7 @@ void material_operators_register()
       Material &m = material_add(doc, name, style);
       for (Shape *shape : shapes) {
         shape->material = m.id;
+        shape_color_keys_drop(*shape);
         shape->style = style;
       }
       C.undo_name = "New Material " + m.name;
@@ -207,6 +209,7 @@ void material_operators_register()
       for (Shape *shape : material_targets(C)) {
         if (shape->material != m->id || !(shape->style == m->style)) {
           shape->material = m->id;
+          shape_color_keys_drop(*shape); /* The look is the material's from here on, on every frame. */
           shape->style = m->style;
           count++;
         }

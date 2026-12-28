@@ -8,6 +8,7 @@
 #include "anim/bone_family.hh"
 #include "anim/deform.hh"
 #include "anim/draw_order.hh"
+#include "anim/reference.hh"
 #include "core/id_text.hh"
 #include "gpu/line_art_trim.hh"
 #include "anim/edit_frame_zero.hh"
@@ -514,6 +515,54 @@ static void split_shapes_after(Layer &layer, const std::map<uint64_t, int> &befo
 
 static bool editable_with_selection_poll(Context &C);
 
+/* With X mirror editing, `run` on each edited layer with what is picked on it, then with that picked's mirror image: joined
+ * all together, the two sides would become one. */
+static void each_mirror_side(Context &C, const std::function<void(Layer &)> &run)
+{
+  const MirrorSelection mirrored = mirror_selection_begin(C);
+  for (Layer *layer : editable_layers(C)) {
+    const auto added = mirrored.added.find(layer->id);
+    if (added == mirrored.added.end()) {
+      run(*layer);
+      continue;
+    }
+    VectorDrawing &drawing = layer->drawing;
+    std::set<uint64_t> own, image(added->second.begin(), added->second.end());
+    for (const int p : drawing_selected_points(drawing)) {
+      if (const uint64_t id = drawing.points[size_t(p)].id; !image.contains(id)) {
+        own.insert(id);
+      }
+    }
+    /* What is its own image (on the axis), or has it picked too, is on both sides. */
+    std::set<uint64_t> both;
+    for (int p = 0; p < int(drawing.points.size()); p++) {
+      if (own.contains(drawing.points[size_t(p)].id)) {
+        const int other = drawing_find_mirror_point(drawing, p, true, false);
+        if (other < 0 ? std::fabs(point_setup_pos(drawing.points[size_t(p)]).x) < 1e-3f :
+                        own.contains(drawing.points[size_t(other)].id))
+        {
+          both.insert(drawing.points[size_t(p)].id);
+        }
+      }
+    }
+    image.insert(both.begin(), both.end());
+    const auto pick = [&](const std::set<uint64_t> &ids) {
+      for (MeshPoint &p : drawing.points) {
+        p.selected = ids.contains(p.id);
+      }
+    };
+    if (!own.empty()) {
+      pick(own);
+      run(*layer);
+    }
+    pick(image);
+    run(*layer);
+    own.insert(image.begin(), image.end());
+    pick(own);
+  }
+  mirror_selection_end(C, mirrored);
+}
+
 /* Trim to Line Art: what the Draw tool's Trim at Line Art does to a line as it is drawn, on lines there already. */
 static OpStatus trim_to_line_art_exec(Context &C)
 {
@@ -658,15 +707,19 @@ static OpStatus lines_connect_exec(Context &C)
     /* The shapes picked, then their images: those all of whose points are. */
     std::vector<uint64_t> sides[2];
     for (const Shape &shape : drawing.shapes) {
-      bool whole = !shape.edges.empty() && shape.shown && !shape.hidden, own = false;
+      bool whole = !shape.edges.empty() && shape.shown && !shape.hidden, own = false, axis = true;
       for (const ShapeEdge &e : shape.edges) {
         int ab[2];
         curve_segment_points(drawing.curves[size_t(e.curve)], e.segment, &ab[0], &ab[1]);
         for (const int p : ab) {
           whole &= drawing.points[size_t(p)].selected;
-          own |= !images.contains(drawing.points[size_t(p)].id);
+          /* (A point on the axis is both sides'.) */
+          const bool on_axis = !images.empty() && std::fabs(point_setup_pos(drawing.points[size_t(p)]).x) < 1e-3f;
+          own |= !on_axis && !images.contains(drawing.points[size_t(p)].id);
+          axis &= on_axis;
         }
       }
+      own |= axis;
       if (whole) {
         sides[own ? 0 : 1].push_back(shape.id);
       }
@@ -677,31 +730,49 @@ static OpStatus lines_connect_exec(Context &C)
     if (look == 0 && doc.active_shape_layer == layer->id) {
       look = doc.active_shape;
     }
-    std::set<uint64_t> select;
-    bool joined = false;
-    for (const int side : {0, 1}) {
-      how.look = look;
-      if (side == 1) {
-        /* The image of the shape the look is from. */
-        how.look = 0;
-        const int from = drawing_shape_index(drawing, look);
-        if (from >= 0 && !drawing.shapes[size_t(from)].edges.empty()) {
-          const ShapeEdge e = drawing.shapes[size_t(from)].edges.front();
-          int a, b;
-          curve_segment_points(drawing.curves[size_t(e.curve)], e.segment, &a, &b);
-          const int image = drawing_find_mirror_point(drawing, a, true, false);
-          for (const Shape &shape : drawing.shapes) {
-            for (const ShapeEdge &other : shape.edges) {
-              curve_segment_points(drawing.curves[size_t(other.curve)], other.segment, &a, &b);
-              if (image >= 0 && (a == image || b == image) &&
-                  std::find(sides[1].begin(), sides[1].end(), shape.id) != sides[1].end())
-              {
-                how.look = shape.id;
-              }
+    /* Picked on both sides (or along the axis, which is on both): joined all together, the same on each. */
+    how.mirrored = false;
+    if (layer_mirror_x_self(doc, layer->id)) {
+      for (const uint64_t id : sides[0]) {
+        bool axis = true;
+        for (const int p : shape_points(drawing, drawing.shapes[size_t(drawing_shape_index(drawing, id))])) {
+          const int other = drawing_find_mirror_point(drawing, p, true, false);
+          how.mirrored |= other >= 0 && drawing.points[size_t(other)].selected &&
+                          !images.contains(drawing.points[size_t(other)].id);
+          axis &= std::fabs(point_setup_pos(drawing.points[size_t(p)]).x) < 1e-3f;
+        }
+        how.mirrored |= axis;
+      }
+    }
+    if (how.mirrored) {
+      sides[0].insert(sides[0].end(), sides[1].begin(), sides[1].end());
+      sides[1].clear();
+    }
+    /* The image, among `side`'s, of the shape the look is from (0: none). */
+    const auto look_image = [&](const std::vector<uint64_t> &side) {
+      uint64_t found = 0;
+      const int from = drawing_shape_index(drawing, look);
+      if (from >= 0 && !drawing.shapes[size_t(from)].edges.empty()) {
+        const ShapeEdge e = drawing.shapes[size_t(from)].edges.front();
+        int a, b;
+        curve_segment_points(drawing.curves[size_t(e.curve)], e.segment, &a, &b);
+        const int image = drawing_find_mirror_point(drawing, a, true, false);
+        for (const Shape &shape : drawing.shapes) {
+          for (const ShapeEdge &other : shape.edges) {
+            curve_segment_points(drawing.curves[size_t(other.curve)], other.segment, &a, &b);
+            if (image >= 0 && (a == image || b == image) && std::find(side.begin(), side.end(), shape.id) != side.end()) {
+              found = shape.id;
             }
           }
         }
       }
+      return found;
+    };
+    std::set<uint64_t> select;
+    bool joined = false;
+    for (const int side : {0, 1}) {
+      how.look = side == 0 ? look : look_image(sides[1]);
+      how.look_image = how.mirrored ? look_image(sides[0]) : 0;
       if (sides[side].empty()) {
         continue;
       }
@@ -1582,35 +1653,35 @@ void vector_operators_register()
                   UNDO, editable_with_selection_poll, [](Context &C) {
                     int made = 0;
                     const Style style = C.wm ? C.wm->tool_settings.style : Style();
-                    for (Layer *layer : editable_layers(C)) {
-                      const std::vector<int> picked = drawing_selected_points(layer->drawing);
+                    each_mirror_side(C, [&](Layer &layer) {
+                      const std::vector<int> picked = drawing_selected_points(layer.drawing);
                       std::vector<bool> was_closed;
-                      for (const Curve &curve : layer->drawing.curves) {
+                      for (const Curve &curve : layer.drawing.curves) {
                         was_closed.push_back(curve.closed);
                       }
-                      const uint64_t look = join_look(C, *layer);
-                      if (picked.size() == 2 && drawing_make_segment(layer->drawing, picked[0], picked[1])) {
+                      const uint64_t look = join_look(C, layer);
+                      if (picked.size() == 2 && drawing_make_segment(layer.drawing, picked[0], picked[1])) {
                         /* The curve it closed, with nothing on it, shows as a shape. Joining two curves (their number
                          * one less) closes none. */
-                        std::vector<bool> closed(layer->drawing.curves.size(), false);
+                        std::vector<bool> closed(layer.drawing.curves.size(), false);
                         if (was_closed.size() == closed.size()) {
                           for (size_t c = 0; c < closed.size(); c++) {
-                            closed[c] = layer->drawing.curves[c].closed && !was_closed[c];
+                            closed[c] = layer.drawing.curves[c].closed && !was_closed[c];
                           }
                         }
-                        drawing_fill_bare_loops(layer->drawing, style, closed);
-                        join_shapes_after(C, *layer, look, closed);
+                        drawing_fill_bare_loops(layer.drawing, style, closed);
+                        join_shapes_after(C, layer, look, closed);
                         made++;
                       }
-                    }
+                    });
                     if (!made) {
                       /* Whole loops picked: a fill of each that has none, then one fill of them all, as F
                        * fills a loop. */
                       int filled = 0;
-                      for (Layer *layer : editable_layers(C)) {
-                        filled += drawing_fill_loops(layer->drawing, style);
-                        made += drawing_join_fills(layer->drawing) > 0;
-                      }
+                      each_mirror_side(C, [&](Layer &layer) {
+                        filled += drawing_fill_loops(layer.drawing, style);
+                        made += drawing_join_fills(layer.drawing) > 0;
+                      });
                       if (made || filled) {
                         C.undo_name = made ? "Join Fills" : "Fill Loop";
                         return OpStatus::Finished;
@@ -1625,9 +1696,7 @@ void vector_operators_register()
                   "Make one shape of the selected loops, inner loops cutting holes",
                   UNDO, editable_with_selection_poll, [](Context &C) {
                     int joined = 0;
-                    for (Layer *layer : editable_layers(C)) {
-                      joined += drawing_join_fills(layer->drawing) > 0;
-                    }
+                    each_mirror_side(C, [&](Layer &layer) { joined += drawing_join_fills(layer.drawing) > 0; });
                     if (!joined) {
                       report(ReportType::Warning, "Select two or more whole loops to fill together");
                       return OpStatus::Cancelled;
@@ -1655,9 +1724,7 @@ void vector_operators_register()
                   "Split each selected shape into a shape per loop",
                   UNDO, editable_with_selection_poll, [](Context &C) {
                     int made = 0;
-                    for (Layer *layer : editable_layers(C)) {
-                      made += drawing_separate_fills(layer->drawing);
-                    }
+                    each_mirror_side(C, [&](Layer &layer) { made += drawing_separate_fills(layer.drawing); });
                     if (!made) {
                       report(ReportType::Warning, "Select a shape of several loops to separate");
                       return OpStatus::Cancelled;
@@ -2150,7 +2217,8 @@ void vector_operators_register()
       if (active && (active->is_media() || active->is_text() ||
                      (kind != 'E' && C.wm->tool_settings.transforms_whole_layer())))
       {
-        return C.wm->tool_settings.transforms_whole_layer() ? !transform_layers(*C.document).empty() : !active->locked;
+        return C.wm->tool_settings.transforms_whole_layer() ? !transform_layers(*C.document).empty() :
+                                                               !active->locked && !reference_place_unseen(*C.document, *active);
       }
       if (active && active->is_bone_layer()) {
         /* A bone picked by its body or by either ball, here or in a sub bone group inside, or points of

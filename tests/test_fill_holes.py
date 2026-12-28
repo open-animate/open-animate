@@ -57,7 +57,10 @@ assert bar.add_primitive("BOX", [(0.25, -0.05), (0.6, 0.05)], True)
 oanim.data.layers.active = ring
 assert oanim.ops.object.modifier_add(type="BOOLEAN", targets="Bar") == {'FINISHED'}
 assert "Ring" not in shown_at(0.0, 0.0), shown_at(0.0, 0.0)
-assert "Ring" in shown_at(0.55, 0.0) or "Bar" in shown_at(0.55, 0.0)
+assert shown_at(0.55, 0.0) == ["Ring"], shown_at(0.55, 0.0)  # (The bar's end: the ring's shape now, not the bar's own.)
+# The ring cut by the bar.
+assert oanim.ops.object.modifier_boolean_set(index="0", target="Bar", operation="SUBTRACT") == {'FINISHED'}
+assert shown_at(0.3, 0.0) == [] and shown_at(-0.3, 0.0) == ["Ring"], (shown_at(0.3, 0.0), shown_at(-0.3, 0.0))
 assert oanim.ops.object.modifier_remove(index="0") == {'FINISHED'}
 
 # Separate Fills: a shape per loop again, each with the look.
@@ -65,4 +68,24 @@ ring.select_points(range(ring.point_count))
 assert oanim.ops.mesh.separate_fills() == {'FINISHED'}
 assert ring.shape_count == 2
 assert ring.shape_style(1)['has_fill']
+
+# The ring again, cut out of a square: the piece in its hole stays.
+ring.select_points(range(ring.point_count))
+assert oanim.ops.mesh.make_segment() == {'FINISHED'} and ring.shape_count == 1
+oanim.ops.layer.new()
+plate = oanim.data.layers.active
+plate.name = "Plate"
+assert plate.add_primitive("BOX", [(-0.6, -0.6), (0.6, 0.6)], True)
+assert oanim.ops.object.modifier_add(type="BOOLEAN", targets="Ring") == {'FINISHED'}
+assert oanim.ops.object.modifier_boolean_set(index="0", target="Ring", operation="SUBTRACT") == {'FINISHED'}
+assert shown_at(0.0, 0.1) == ["Plate"] and shown_at(-0.3, 0.0) == [], (shown_at(0.0, 0.1), shown_at(-0.3, 0.0))
+assert oanim.ops.object.modifier_apply(index="0") == {'FINISHED'}
+# Applied, the plate is in two pieces: another Boolean still takes it.
+oanim.ops.layer.new()
+oanim.data.layers.active.name = "Corner"
+assert oanim.data.layers.active.add_primitive("BOX", [(0.45, 0.45), (0.7, 0.7)], True)
+oanim.data.layers.active = plate
+assert oanim.ops.object.modifier_add(type="BOOLEAN", targets="Corner") == {'FINISHED'}
+assert oanim.ops.object.modifier_boolean_set(index="0", target="Corner", operation="SUBTRACT") == {'FINISHED'}
+assert shown_at(0.5, 0.5) == [] and shown_at(-0.5, 0.5) == ["Plate"], (shown_at(0.5, 0.5), shown_at(-0.5, 0.5))
 print("fill holes: ok")

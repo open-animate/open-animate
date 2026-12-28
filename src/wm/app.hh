@@ -113,6 +113,7 @@ class App {
   void render_save_as();
   void render_copy();
   void draw_unsaved_changes_prompt();
+  void draw_saved_over_prompt();
   void draw_asset_library_prompts();
   void draw_report_hint();
 

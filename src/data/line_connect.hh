@@ -22,6 +22,10 @@ struct LineConnect {
   bool fill = true;
   /* The shape whose look the result takes (its id; 0: the lowest one's). */
   uint64_t look = 0;
+  /* The lines of both sides of a drawing edited mirrored (across x = 0): what is joined on one side is joined on the
+   * other, so the result is its own mirror image. `look_image`: the look shape's image, whose look its side takes. */
+  bool mirrored = false;
+  uint64_t look_image = 0;
   /* The layer's turn and scale: gaps are measured as the layer shows them. */
   Transform2D shown;
 };
@@ -41,7 +45,8 @@ struct LineConnected {
  * one. The closest two first, each end once. Ends that nearly touch become one point, as Merge makes them; a wider gap
  * gets a segment that carries on the way both lines were going, the lines staying where they are. A line's own two ends
  * (or those of lines joined so far) join last, when no other line's end is in reach, unless they nearly touch. Shapes
- * joined become one, in `look`'s look, each line keeping its width. Nothing joined: the drawing is left as it is. */
+ * joined become one, in `look`'s look, each line keeping its width. Mirrored, an end that could go as well to a line as to
+ * that line's image goes to neither. Nothing joined: the drawing is left as it is. */
 LineConnected drawing_lines_connect(VectorDrawing &drawing, const std::vector<uint64_t> &shapes, const LineConnect &how);
 
 }  // namespace oanim

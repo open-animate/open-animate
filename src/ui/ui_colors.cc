@@ -1,6 +1,7 @@
 #include "ui/ui_colors.hh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <iterator>
 #include <map>
@@ -536,6 +537,55 @@ unsigned int ui_contrast_border_or(unsigned int otherwise)
   return g_contrast ? ui_col(UiColor::ContrastBorder) : otherwise;
 }
 
+unsigned int ui_contrast_or(UiColor on, unsigned int otherwise)
+{
+  return g_contrast ? ui_col(on) : otherwise;
+}
+
+/* How light a colour (ImU32) is, WCAG 2's, with the .05 its ratios add. */
+static double light_of(unsigned int col)
+{
+  const auto part = [&](int shift) {
+    const double v = double((col >> shift) & 0xFF) / 255.0;
+    return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * part(IM_COL32_R_SHIFT) + 0.7152 * part(IM_COL32_G_SHIFT) + 0.0722 * part(IM_COL32_B_SHIFT) + 0.05;
+}
+
+unsigned int ui_contrast_selection(unsigned int fill, unsigned int text, unsigned int selected)
+{
+  if (!g_contrast) {
+    return selected;
+  }
+  const double words = light_of(text);
+  for (int alpha = int(selected >> IM_COL32_A_SHIFT); alpha > 0; alpha -= 8) {
+    unsigned int laid = 0;
+    for (const int shift : {IM_COL32_R_SHIFT, IM_COL32_G_SHIFT, IM_COL32_B_SHIFT}) {
+      const int over = int((selected >> shift) & 0xFF), under = int((fill >> shift) & 0xFF);
+      laid |= unsigned((over * alpha + under * (255 - alpha)) / 255) << shift;
+    }
+    /* (Less than the field's own 4.5, which may be all it has: anything laid on it takes from that.) */
+    const double under = light_of(laid);
+    if (std::max(under, words) >= 3.6 * std::min(under, words)) {
+      return (selected & ~IM_COL32_A_MASK) | unsigned(alpha) << IM_COL32_A_SHIFT;
+    }
+  }
+  return selected;
+}
+
+unsigned int ui_contrast_text(unsigned int fill, unsigned int text)
+{
+  if (!g_contrast) {
+    return text;
+  }
+  const double under = light_of(fill), words = light_of(text);
+  if (std::max(under, words) >= 4.5 * std::min(under, words)) {
+    return text;
+  }
+  const unsigned int alpha = text & IM_COL32_A_MASK;
+  return 1.05 / under > under / 0.05 ? alpha | ~IM_COL32_A_MASK : alpha;
+}
+
 const char *ui_color_name(UiColor color)
 {
   return ENTRIES[int(color)].name;
@@ -704,20 +754,52 @@ const UiReadablePair *ui_readable_pair(UiColor fore)
 
 std::string ui_readable_fix_rule(UiColor fore, const ThemeColors &theme)
 {
-  const UiReadablePair *pair = ui_readable_pair(fore);
-  if (!pair) {
-    return {};
+  std::string rule = ui_color_rule(fore, theme);
+  /* What it is drawn on, whether the rule makes it readable there already, and whether it is. */
+  const auto wrapped_on = [&](const std::string &back) {
+    ColorRule on, at;
+    if (!color_rule_parse(back, &on) || !color_rule_parse(rule, &at)) {
+      return false;
+    }
+    for (const ColorRule *r = &at; r->kind == ColorRule::Readable; r = &r->args[0]) {
+      if (color_rule_text(r->args[1]) == color_rule_text(on)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto reads = [&](const UiReadablePair &pair) {
+    RuleColor c, back;
+    if (!ui_color_rule_eval(rule, theme, &c) || !ui_color_rule_eval(pair.back, theme, &back)) {
+      return true;
+    }
+    if (c.alpha < 255) {
+      c = color_mix_oklab({back.rgb, 255}, {c.rgb, 255}, float(c.alpha) / 255.0f);
+    }
+    return color_contrast(c.rgb, back.rgb) >= pair.ratio;
+  };
+  bool any = false;
+  for (const UiReadablePair &pair : ui_readable_pairs()) {
+    if (pair.fore != fore) {
+      continue;
+    }
+    const bool first = !any;
+    any = true;
+    ColorRule parsed;
+    if (first && color_rule_parse(rule, &parsed) && parsed.kind == ColorRule::Readable) {
+      /* already made readable: only its ratio raised, never wrapped twice */
+      parsed.amount = std::max(parsed.amount, pair.ratio);
+      rule = color_rule_text(parsed);
+    }
+    if (wrapped_on(pair.back) || ((!first || parsed.kind == ColorRule::Readable) && reads(pair))) {
+      continue;
+    }
+    /* (The next of its backgrounds, where the last didn't do for it.) */
+    char ratio[16];
+    std::snprintf(ratio, sizeof(ratio), "%g", double(pair.ratio));
+    rule = "readable(" + rule + ", on " + pair.back + ", " + ratio + ")";
   }
-  const std::string rule = ui_color_rule(fore, theme);
-  ColorRule parsed;
-  if (color_rule_parse(rule, &parsed) && parsed.kind == ColorRule::Readable) {
-    /* already made readable: only its ratio raised, never wrapped twice */
-    parsed.amount = std::max(parsed.amount, pair->ratio);
-    return color_rule_text(parsed);
-  }
-  char ratio[16];
-  std::snprintf(ratio, sizeof(ratio), "%g", double(pair->ratio));
-  return "readable(" + rule + ", on " + pair->back + ", " + ratio + ")";
+  return any ? rule : std::string();
 }
 
 }  // namespace oanim

@@ -396,6 +396,42 @@ assert [k["interp"] for k in pb.keyframes("position") if k["frame"] == 30] == ["
     "a speed brush's timing goes to the linked layer", pb.keyframes("position"))
 doc.time_together = True
 
+# --- Match Timing onto more frames: a turn has on each what it had there, whatever its ease ---------------------------------------------
+for interp in ("EASE_OUT", "EASE_IN_OUT", "BOUNCE", "ELASTIC"):
+    ops.wm.read_homefile(confirmed="1")
+    doc.frame_current, doc.auto_key, doc.auto_freeze_keys = 0, True, False
+    ops.layer.new_bone()
+    turning = layers.active
+    turning.name = "Rig"
+    assert ops.armature.bone_add(name="B", head_x="0", head_y="0", tail_x="1", tail_y="0") == {'FINISHED'}
+    ops.layer.select_none()
+    ops.layer.new()
+    layers.active.name = "Source"
+    layers.active.add_curve([(0, 2), (1, 2), (1, 3)], closed=True, fill=True)
+    both = {l.name: l for l in layers.all()}
+    for f in (6, 12, 18, 24):
+        doc.frame_current = f
+        both["Source"].rotation = f
+    both["Rig"].bone_set("B", angle=2.0)
+    doc.frame_current = 0
+    both["Rig"].keyframe_set('bones["B"].angle', 24, interp=interp)
+
+    def turns():
+        out = []
+        for f in (6, 12, 18, 24):
+            doc.frame_current = f
+            out.append(next(l for l in layers.all() if l.name == "Rig").bones[0]["angle"])
+        doc.frame_current = 0
+        return out
+
+    before = turns()
+    layers.active = both["Source"]
+    for l in layers.all():
+        l.selected = l.name in ("Rig", "Source")
+    assert ops.anim.match_timing() == {'FINISHED'}
+    assert max(abs(p - q) for p, q in zip(before, turns())) < 1e-3, (interp, before, turns())
+doc.time_together = True
+
 # --- Saved with the file ---------------------------------------------------------------------------------------------
 folder = tempfile.mkdtemp()
 try:

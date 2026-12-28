@@ -531,4 +531,161 @@ for kind in ("CURVE_DEFORM", "CAGE_DEFORM"):
         off = max(min(math.dist(p, q) for q in applied) for ring in shown for p in ring[::5])
         assert off < 0.01, (kind, op, "the line goes this far off the outline the sub shape leaves", off)
 
+def area_left(layer):
+    """The area of what the first shape and its sub shapes leave."""
+    area = 0.0
+    for loop in layer.shape_tree(0)["loops"]:
+        nodes, points = loop["nodes"], []
+        for a, b in zip(nodes, nodes[1:] + nodes[:1]):
+            c = (a["pos"], [p + h for p, h in zip(a["pos"], a["out"])], [p + h for p, h in zip(b["pos"], b["in"])], b["pos"])
+            points += [tuple((1 - t) ** 3 * c[0][k] + 3 * (1 - t) ** 2 * t * c[1][k] + 3 * (1 - t) * t * t * c[2][k] +
+                             t ** 3 * c[3][k] for k in (0, 1)) for t in (i / 16 for i in range(16))]
+        area += sum(a[0] * b[1] - a[1] * b[0] for a, b in zip(points, points[1:] + points[:1])) / 2
+    return abs(area)
+
+
+# --- A corner rounded by Smoothing as the sub shape goes past, a little each frame: the area changes evenly, with no corner cut
+# another way on a frame and back on the next
+BIG = [(.091, -.415), (.492, -.103), (.319, .291), (-.188, .358), (-.33, -.13)]
+SMALL = [(-.021, .485), (-.284, .349), (-.299, .053), (-.049, -.108), (.215, .028), (.229, .324)]
+for op in ("SUBTRACT", "EXCLUDE"):
+    ops.wm.read_homefile(confirmed="1")
+    doc = oanim.data.document
+    doc.auto_key = True
+    layer = L.active
+    layer.add_curve(BIG, closed=True, fill=True)
+    ops.mesh.select_none()
+    layer.add_curve(SMALL, closed=True, fill=True)
+    ops.mesh.select_none()
+    assert under(layer, 1, 0) == {"FINISHED"}
+    assert ops.mesh.shape_op_set(shape=str(ids(layer)[1]), op=op) == {"FINISHED"}
+    assert ops.mesh.shape_smoothing_set(shape=str(ids(layer)[1]), value="0.05") == {"FINISHED"}
+    doc.frame_current = 121
+    layer.select_points(layer.curve_points(1))
+    ops.mesh.translate(move_x=".05", move_y=".033")
+    areas = []
+    for f in range(8, 44):
+        doc.frame_current = f
+        areas.append(area_left(layer))
+    # How far each frame's area is off the middle of its neighbours'.
+    jumps = [abs(b - (a + c) / 2) for a, b, c in zip(areas, areas[1:], areas[2:])]
+    assert min(areas) > .05 and max(jumps) < 3e-5, (op, max(jumps), [round(a, 6) for a in areas])
+
+# --- A box going past another's edges without changing how they cross: Smoothing rounds the same on every frame, whether a crossing is
+# on one of the outline's samples, or the overlap so narrow that none falls in it
+def slid(parent, child, by, op):
+    out = []
+    for smoothing in ("0", "0.05"):
+        ops.wm.read_homefile(confirmed="1")
+        doc = oanim.data.document
+        doc.auto_key = True
+        layer = L.active
+        for x0, y0, x1, y1 in (parent, child):
+            layer.add_curve([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], closed=True, fill=True)
+            layer.select_points(layer.curve_points(layer.curve_count - 1))
+            assert ops.mesh.peak() == {"FINISHED"}
+            ops.mesh.select_none()
+        assert under(layer, 1, 0) == {"FINISHED"}
+        if op != "UNION":
+            assert ops.mesh.shape_op_set(shape=str(ids(layer)[1]), op=op) == {"FINISHED"}
+        assert ops.mesh.shape_smoothing_set(shape=str(ids(layer)[1]), value=smoothing) in ({"FINISHED"}, {"CANCELLED"})
+        doc.frame_current = 121
+        layer.select_points(layer.curve_points(1))
+        ops.mesh.translate(move_x=str(by))
+        out.append([])
+        for f in range(1, 61):
+            doc.frame_current = f
+            out[-1].append(area_left(layer))
+    return [abs(a - b) for a, b in zip(*out)]
+
+
+for parent, child, by, op in (((-.9, -.5, .9, .5), (-.4, -.1, .0, .7), .3, "UNION"), ((-.9, -.5, .9, .5), (-.4, -.1, .0, .7), .3, "SUBTRACT"),
+                              ((-.9, -.5, .9, .5), (-.34, -.785, -.26, .785), .3, "INTERSECT"),
+                              ((-.9, -.5, .9, .5), (-.4, -.785, -.2, .785), .3, "INTERSECT"),
+                              ((-.9, -.5, .9, .5), (-.4, -.785, -.2, .785), .3, "EXCLUDE")):
+    rounded = slid(parent, child, by, op)
+    assert min(rounded) > 5e-4 and max(rounded) - min(rounded) < .1 * min(rounded), (child, op, min(rounded), max(rounded))
+
+# --- A circle cut out of a box, or kept, going past the box's corner: the rounding stops at that corner, which stays, and nothing
+# leaves the box
+def outline(layer):
+    out = []
+    for loop in layer.shape_tree(0)["loops"]:
+        nodes = loop["nodes"]
+        for a, b in zip(nodes, nodes[1:] + nodes[:1]):
+            c = (a["pos"], [p + h for p, h in zip(a["pos"], a["out"])], [p + h for p, h in zip(b["pos"], b["in"])], b["pos"])
+            for t in (i / 16 for i in range(16)):
+                w = ((1 - t) ** 3, 3 * (1 - t) ** 2 * t, 3 * (1 - t) * t * t, t ** 3)
+                out.append(tuple(sum(k * p[i] for k, p in zip(w, c)) for i in (0, 1)))
+    return out
+
+
+for op in ("SUBTRACT", "INTERSECT"):
+    for smoothing in (.05, .1, .3):
+        ops.wm.read_homefile(confirmed="1")
+        doc = oanim.data.document
+        doc.auto_key = True
+        layer = L.active
+        assert layer.add_primitive("BOX", [(-.5, -.5), (.5, .5)], fill=True)
+        assert layer.add_primitive("CIRCLE", [(-.4, .2), (.1, .7)], fill=True)
+        ops.mesh.select_none()
+        assert under(layer, 1, 0) == {"FINISHED"}
+        assert ops.mesh.shape_op_set(shape=str(ids(layer)[1]), op=op) == {"FINISHED"}
+        assert ops.mesh.shape_smoothing_set(shape=str(ids(layer)[1]), value=str(smoothing)) == {"FINISHED"}
+        doc.frame_current = 61
+        layer.select_points(layer.curve_points(1))
+        ops.mesh.translate(move_x=".4", move_y="0")
+        areas = []
+        for f in range(1, 62):
+            doc.frame_current = f
+            edge = outline(layer)
+            out = max(max(abs(x), abs(y)) for x, y in edge) - .5
+            assert out < .001, (op, smoothing, f, out)
+            if op == "SUBTRACT" and f < 40:
+                assert min(math.dist(p, (.5, .5)) for p in edge) < 1e-3, (op, smoothing, f, "the corner is there")
+            areas.append(area_left(layer))
+        jumps = [abs(b - (a + c) / 2) for a, b, c in zip(areas, areas[1:], areas[2:])]
+        assert max(jumps) < 2e-3, (op, smoothing, max(jumps))
+
+# --- Moved or pasted into a layer of another size, a rounding is as big as it was, on its keyed frames too
+for how in ("move", "paste"):
+    for size in (.5, 2.0):
+        ops.wm.read_homefile(confirmed="1")
+        doc = oanim.data.document
+        doc.auto_key = True
+        layer = L.active
+        layer.name = "from"
+        layer.scale_x = layer.scale_y = size
+        assert layer.add_primitive("BOX", [(-.5 / size, -.3 / size), (.5 / size, .3 / size)], fill=True)
+        assert layer.add_primitive("BOX", [(-.2 / size, -.05 / size), (.23 / size, .5 / size)], fill=True)
+        assert under(layer, 1, 0) == {"FINISHED"}
+        assert ops.mesh.shape_op_set(shape=str(ids(layer)[1]), op="SUBTRACT") == {"FINISHED"}
+        for frame, value in ((0, .05), (10, .1)):
+            doc.frame_current = frame
+            assert ops.mesh.shape_smoothing_set(shape=str(ids(layer)[1]), value=str(value / size)) == {"FINISHED"}
+        was = []
+        for frame in (0, 10):
+            doc.frame_current = frame
+            was.append(area_left(layer) * size * size)
+        doc.frame_current = 0
+        ops.layer.select_none()
+        assert ops.layer.new() == {"FINISHED"}
+        L.active.name = "to"
+        ops.layer.select_none()
+        L.active = L["from"]
+        ops.mesh.select_all()
+        if how == "move":
+            assert ops.mesh.move_to_layer(target=str(L["to"].id)) == {"FINISHED"}
+        else:
+            assert ops.mesh.copy() == {"FINISHED"}
+            ops.layer.select_none()
+            L.active = L["to"]
+            assert ops.mesh.paste(keyframes="1") == {"FINISHED"}
+        now = []
+        for frame in (0, 10):
+            doc.frame_current = frame
+            now.append(area_left(L["to"]))
+        assert was[0] - was[1] > 1e-4 or was[1] - was[0] > 1e-4, (how, size, was)
+        assert all(abs(a - b) < 2e-5 for a, b in zip(was, now)), (how, size, was, now)
+
 print("test_shape_tree: OK")

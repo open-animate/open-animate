@@ -41,6 +41,11 @@ assert pick(RED, [("n:Red", 999), ("n:Green", -4)])["hex"] == "#FF0000"
 assert pick((1, 0, 0, .5))["hex"] == "#FF000080"
 assert pick(GREY, [("hex", "#0f0")])["hex"] == "#00FF00" and pick(GREY, [("hex", "12345678")])["hex"] == "#12345678"
 assert pick((1, 0, 0, .5), [("hex", "00FF00")])["alpha"] == 1
+# (Two digits round a part: where only the alpha's are typed, or only the colour's, the other stays as it was.)
+kept = pick((.2, .4, .9, 1), [("hex", "#3366e680")])
+assert all(near(a, b, 1e-6) for a, b in zip(kept["rgb"], (.2, .4, .9))) and near(kept["alpha"], 128 / 255, 1e-6), kept
+kept = pick((.2, .4, .9, .5), [("hex", "#FF000080")])
+assert list(kept["rgb"]) == [1, 0, 0] and kept["alpha"] == .5, kept
 bad = pick(RED, [("hex", "#12")])
 assert not bad["taken"] and bad["hex"] == "#FF0000"
 
@@ -61,6 +66,7 @@ def in_a_window():
     import sys
     import tempfile
     import time
+    import zipfile
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "remote"))
     import oa_remote
     work = tempfile.mkdtemp(prefix="oanim_color_picker_")
@@ -133,6 +139,97 @@ def in_a_window():
         go("ops.wm.read_homefile(confirmed='1')", 0.5)
         first = color()
 
+        # --- A code typed in the panel's own field, then Esc: the colour to the last digit, and no step
+        go("ops.wm.read_homefile(confirmed='1')", 0.5)
+        before, steps = color(), go("print(wm.undo_history()[1])")
+        x0, y0, x1, y1 = picker()["places"]["swatch:##color"]
+        click(x1 + 60, (y0 + y1) / 2)
+        go("wm.key_press_simulate('A', ctrl=True)", 0.15)
+        key("F13")  # (Ctrl let go of.)
+        go("wm.text_simulate('#3366E6')", 0.15)
+        assert hexed(color()) == "#3366E6" and any(abs(v * 255 - round(v * 255)) > .01 for v in before), (color(), before)
+        key("Escape")
+        assert color() == before and go("print(wm.undo_history()[1])") == steps, (color(), before)
+
+        # --- Esc on a colour given to several drawings puts back each one's own, and a theme's colour that follows another goes on
+        # following it
+        saved = os.path.join(work, "two.oanim")
+        go("L = oanim.data.layers\nops.layer.new_bone()\nrig = L.active.id\n"
+           "for n in ('One', 'Two'):\n"
+           "  ops.layer.new()\n  L.active.name = n\n  L.active.add_curve([(0, 0), (1, 0), (1, 1)], closed=True)\n"
+           "  L.active.parent or ops.layer.move_to_group(group=str(rig))\n"
+           "  ops.layer.color_set(color_set='CUSTOM', layers=str(L.active.id))\n"
+           "ops.wm.save_as_mainfile(filepath=%r)" % saved, 0.6)
+
+        def drawings(document):
+            found, todo = {}, list(document["document"]["layers"])
+            while todo:
+                l = todo.pop()
+                todo += l.get("children", [])
+                if l["name"] in ("One", "Two"):
+                    found[l["name"]] = l
+            return found
+
+        with zipfile.ZipFile(saved) as z:
+            files = {n: z.read(n) for n in z.namelist()}
+        document = json.loads(files["document.json"])
+        for l, c in zip(drawings(document).values(), ([.1, .6, .2], [.8, .2, .1])):
+            l["custom_colors"][0], l["edit_with_bones"] = c, True
+        files["document.json"] = json.dumps(document).encode()
+        with zipfile.ZipFile(saved, "w") as z:
+            for n, data in files.items():
+                z.writestr(n, data)
+        go("ops.wm.open_mainfile(filepath=%r, confirmed='1')\nL = oanim.data.layers\n"
+           "for l in L.all(): l.selected = l.name in ('One', 'Two')\n"
+           "L.active = next(l for l in L.all() if l.name == 'Two')\n"
+           "for l in L.all(): l.selected = l.name in ('One', 'Two')\nwm.properties_tab('LAYER')\nops.wm.tool_select()" % saved, 0.8)
+
+        def colors():
+            now = os.path.join(work, "now.oanim")
+            go("ops.wm.save_copy(filepath=%r)" % now, 0.2)
+            with zipfile.ZipFile(now) as z:
+                return [l["custom_colors"][0] for _, l in sorted(drawings(json.loads(z.read("document.json"))).items())]
+
+        own = colors()
+        assert len({tuple(c) for c in own}) == 2, own
+        name = "swatch:Regular"
+        # (Down to the end, where its panel is, folded.)
+        side = 1450, 560
+        for _ in range(12):
+            go("wm.mouse_simulate(%f, %f, wheel=-3)" % side, .08)
+        click(1435, 625)
+        for _ in range(12):
+            go("wm.mouse_simulate(%f, %f, wheel=-3)" % side, .08)
+        assert name in picker()["places"], (picker()["places"], go("print(wm.layer_bone_group_panel())"))
+        click(*at(name))
+        assert picker()["open"]
+        click(*at("page:HSVRGB"))
+        drag(at("track:Red", .9), at("track:Red", .4))
+        assert len({tuple(c) for c in colors()}) == 1, colors()
+        key("Escape")
+        assert colors() == own, (own, colors())
+        click(*at(name))
+        click(*at("page:Square"))
+        key("Escape")
+        go("_oanim.preferences_window_open('themes', '')", 0.8)
+        named = lambda: json.loads(go("print(_oanim.preferences_json())"))["theme"]["named"]
+        follows = "swatch:##meaning.good"
+        assert "meaning.good" not in named() and follows in picker()["places"], (named(), picker()["places"])
+        for _ in range(40):
+            y = picker()["places"][follows][1]
+            if 250 < y < 700:
+                break
+            go("wm.mouse_simulate(980, 500, wheel=%g)" % (-min(8, (y - 450) / 60) if y > 450 else min(8, (450 - y) / 60)), .12)
+        x0, y0, x1, y1 = picker()["places"][follows]
+        click(x1 + 60, (y0 + y1) / 2)
+        go("wm.key_press_simulate('A', ctrl=True)", 0.15)
+        key("F13")
+        go("wm.text_simulate('#3366E6')", 0.15)
+        assert named().get("meaning.good") == "#3366E6", named()
+        key("Escape")
+        assert "meaning.good" not in named(), named()
+        go("_oanim.preferences_window_close()\nops.wm.read_homefile(confirmed='1')", 0.5)
+
         # --- Its pages: the buttons stay where they are, and the sliders are the ones named
         opened()
         assert picker()["page"] == "Square" and "square" in picker()["places"]
@@ -142,7 +239,8 @@ def in_a_window():
             click(*at("page:" + page))
             now = picker()
             assert now["page"] == page and now["open"] and gone not in now["places"], now
-            assert all(n in now["places"] for n in there + ("track:Alpha", "hex", "original")), now
+            # (The document's Background has no alpha, so no row for one.)
+            assert all(n in now["places"] for n in there + ("hex", "original")) and "track:Alpha" not in now["places"], now
             assert {n: now["places"][n] for n in where} == where, "the buttons moved"
 
         # --- A click outside closes it; nothing changed, so nothing is kept with the last colours
@@ -229,6 +327,87 @@ def in_a_window():
         assert hexed(color()) == "#0080FF", color()
         found = [os.path.join(d, n) for d, _, names in os.walk(work) for n in names if n == "color-picker.json"]
         assert len(found) == 1 and json.load(open(found[0])) == {"page": "HSVRGB", "recent": picker()["recent"]}
+
+        # --- Kept, the picker opened again and the edit undone there: what is picked next and given up with Esc goes back to what
+        # the undo left, on each drawing, each shape, and a theme's colour that follows another
+        def kept_undone_given_up(name, what, first_one):
+            for step in ("keep", "undo and give up"):
+                click(*at(name))
+                if picker()["page"] != "HSVRGB":
+                    click(*at("page:HSVRGB"))
+                if step == "keep":
+                    drag(at("track:Red", .9), at("track:Red", .3))
+                    click(700, 860)
+                    assert what() != first_one, name
+                else:
+                    go("wm.key_press_simulate('Z', ctrl=True)", 0.3)
+                    key("F13")
+                    assert what() == first_one, (name, "undone", what())
+                    drag(at("track:Blue", .1), at("track:Blue", .9))
+                    assert what() != first_one, name
+                    key("Escape")
+            assert what() == first_one, (name, first_one, what())
+
+        go("ops.wm.open_mainfile(filepath=%r, confirmed='1')\nL = oanim.data.layers\n"
+           "L.active = next(l for l in L.all() if l.name == 'Two')\n"
+           "for l in L.all(): l.selected = l.name in ('One', 'Two')\nwm.properties_tab('LAYER')\nops.wm.tool_select()" % saved, 0.8)
+        for _ in range(12):
+            go("wm.mouse_simulate(%f, %f, wheel=-3)" % side, .08)
+        if name not in picker()["places"]:
+            click(1435, 625)
+            for _ in range(12):
+                go("wm.mouse_simulate(%f, %f, wheel=-3)" % side, .08)
+        kept_undone_given_up(name, colors, own)
+
+        go("ops.wm.read_homefile(confirmed='1')\nL = oanim.data.layers.active\n"
+           "for x in (0, 2):\n  L.add_curve([(x, 0), (x + 1, 0), (x + 1, 1)], closed=True, fill=True)\n"
+           "L.set_shape_style(0, fill=(.2, .4, .9, 1))\nL.set_shape_style(1, fill=(.9, .5, .2, 1))\n"
+           "ops.wm.tool_select()\nops.mesh.select_all()\nwm.properties_tab('SHAPE')", 0.8)
+        fills = lambda: json.loads(go("print(json.dumps([[round(v, 3) for v in oanim.data.layers.active.shape_style(i)['fill']]"
+                                      " for i in (0, 1)]))"))
+        assert fills()[0] != fills()[1]
+        kept_undone_given_up("swatch:##color", fills, fills())
+
+        go("_oanim.preferences_window_open('themes', '')", 0.8)
+        for _ in range(40):
+            y = picker()["places"][follows][1]
+            if 250 < y < 700:
+                break
+            go("wm.mouse_simulate(980, 500, wheel=%g)" % (-min(8, (y - 450) / 60) if y > 450 else min(8, (450 - y) / 60)), .12)
+        good = lambda: named().get("meaning.good")
+        kept_undone_given_up(follows, good, None)
+
+        # --- And its code's last digit taken off and typed again: Esc still leaves it following
+        code = go("print('#%06X' % _oanim.theme_color('meaning.good'))")
+        x0, y0, x1, y1 = picker()["places"][follows]
+        click(x1 + 60, (y0 + y1) / 2)
+        go("wm.key_press_simulate('A', ctrl=True)", 0.15)
+        key("F13")
+        key("End")
+        key("Backspace")
+        go("wm.text_simulate('F')", 0.15)  # (The last of its opacity's, FF.)
+        assert good() == code, (good(), code)
+        key("Escape")
+        assert good() is None, good()
+
+        # --- A colour looked at a while in the picker and given up is no step of the window's own undo
+        for text in ("#3366E6",):
+            click(x1 + 60, (y0 + y1) / 2)
+            go("wm.key_press_simulate('A', ctrl=True)", 0.15)
+            key("F13")
+            go("wm.text_simulate(%r)" % text, 0.15)
+            key("Return")
+        time.sleep(0.8)
+        click(*at(follows))
+        drag(at("track:Red", .3), at("track:Red", .9))
+        time.sleep(0.8)
+        assert good() != "#3366E6"
+        key("Escape")
+        time.sleep(0.8)
+        assert good() == "#3366E6", good()
+        mouse(980, 500)
+        go("wm.key_press_simulate('Z', ctrl=True)", 0.3)
+        assert good() is None, good()
         print("in a window", flush=True)
     finally:
         proc.kill()

@@ -53,9 +53,10 @@ that opens it is AppImage's [type2-runtime](https://github.com/AppImage/type2-ru
 The .fla and XFL importers (`scripts/modules/oanim/io_fla.py`, `io_xfl.py`) read the formats as these public projects
 describe them:
 - [fla-decoder](https://github.com/eddiemoore/fla-decoder) (MIT);
-- [fla-viewer](https://github.com/lifeart/fla-viewer) (ISC).
+- [fla-viewer](https://github.com/lifeart/fla-viewer) (ISC);
+- [flacomdoc](https://github.com/jindrapetrik/flacomdoc) (LGPL).
 
-No code was taken from either project.
+No code was taken from any of them.
 
 ## Published methods
 

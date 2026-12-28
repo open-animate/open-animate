@@ -177,4 +177,36 @@ for how in ("break", "delete"):
         apart = max(abs(a - b) for p, q in zip(was, now) for a, b in zip(p, q))
         assert max(p[1] for p in was) > .5 and apart < 1e-3, (how, opened, apart)
 
+# --- Key Whole Drawing off on the original: the copy broken has its keys and it off too, no point keyed on another's frames -----
+for how in ("break", "delete", "group"):
+    ops.wm.read_homefile(confirmed="1")
+    doc = oanim.data.document
+    doc.auto_key = True
+    doc.frame_current = 0
+    ops.layer.new()
+    L.active.name = "Orig"
+    L.active.add_curve(SQ, closed=True, fill=True)
+    find("Orig").key_whole_drawing = False
+    for f, point, to in ((5, 0, (-0.6, -0.4)), (10, 2, (1.2, 1.0))):
+        doc.frame_current = f
+        find("Orig").set_point(point, to)
+    doc.frame_current = 0
+    L.active = find("Orig")
+    if how == "group":
+        assert ops.layer.group() == {'FINISHED'}
+        L.active.name = "Group"
+    assert ops.layer.make_reference() == {'FINISHED'}
+    L.active.name = "Ref" if how != "group" else "Copies"
+    if how == "group":
+        find("Copies").children[0].name = "Ref"
+    before = {f: (setattr(doc, "frame_current", f), find("Ref").shown()[0])[1] for f in FRAMES}
+    doc.frame_current = 0
+    L.active = find({"break": "Ref", "delete": "Orig", "group": "Copies"}[how])
+    assert (ops.layer.delete() if how == "delete" else ops.layer.break_reference()) == {'FINISHED'}
+    assert find("Ref").reference_source is None and not find("Ref").key_whole_drawing, how
+    for f in FRAMES:
+        doc.frame_current = f
+        far = max(math.dist(p[:2], q[:2]) for p, q in zip(before[f], find("Ref").shown()[0]))
+        assert far < 1e-4, (how, f, far)
+
 print("reference keeps shown: ok")

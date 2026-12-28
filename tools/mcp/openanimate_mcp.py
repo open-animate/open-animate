@@ -27,6 +27,8 @@ DATA_DIR = (os.environ.get("LOCALAPPDATA", "") if os.name == "nt"
 REMOTE_FILE = os.path.join(DATA_DIR, "OpenAnimate", "remote.json")
 # One file per running Open Animate (remote/<process id>.json).
 INSTANCES_DIR = os.path.join(DATA_DIR, "OpenAnimate", "remote")
+# The Microsoft Store's copy keeps them in its package's folder.
+STORE_DIR = os.path.join(DATA_DIR, "Packages", "OpenAnimate.OpenAnimate_*", "LocalState", "OpenAnimate")
 # A build from before the rename (SkyAnimate) writes it here.
 LEGACY_REMOTE_FILE = os.path.join(DATA_DIR, "SkyAnimate", "remote.json")
 SERVER_INFO = {"name": "openanimate", "version": "0.1.0"}
@@ -139,9 +141,11 @@ def read_json(path):
 
 def instances():
     """Every running Open Animate with remote control on: dicts of port, token, pid, filepath, main."""
-    main = read_json(REMOTE_FILE) or read_json(LEGACY_REMOTE_FILE) or {}
+    stores = [os.path.join(d, "remote.json") for d in glob.glob(STORE_DIR)]
+    main = next(filter(None, map(read_json, [REMOTE_FILE, LEGACY_REMOTE_FILE] + stores)), {})
     found = []
-    for path in sorted(glob.glob(os.path.join(INSTANCES_DIR, "*.json"))):
+    for path in sorted(glob.glob(os.path.join(INSTANCES_DIR, "*.json")) +
+                       glob.glob(os.path.join(STORE_DIR, "remote", "*.json"))):
         info = read_json(path)
         if not info or not process_alive(info.get("pid")):
             continue

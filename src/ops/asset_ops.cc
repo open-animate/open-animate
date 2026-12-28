@@ -79,7 +79,18 @@ bool shown_shape_brush(Context &C, BrushSettings *r_brush)
   return false;
 }
 
-int shapes_change_brush(Context &C, const BrushSettings &before, const BrushSettings &after)
+/* A brush layer's Layer Color given whole where any of it changed: by its parts, a line of another colour got a mix of both. */
+static void layer_color_take(const BrushSettings &before, const BrushSettings &after, BrushSettings &target)
+{
+  const auto rgb = [](const BrushSettings &b) { return std::array{b.layer_color_r, b.layer_color_g, b.layer_color_b}; };
+  if (rgb(before) != rgb(after)) {
+    target.layer_color_r = after.layer_color_r;
+    target.layer_color_g = after.layer_color_g;
+    target.layer_color_b = after.layer_color_b;
+  }
+}
+
+int shapes_change_brush(Context &C, const BrushSettings &before, const BrushSettings &after, bool whole_colors)
 {
   int changed = 0;
   for (Layer *layer : editable_layers(C)) {
@@ -90,6 +101,14 @@ int shapes_change_brush(Context &C, const BrushSettings &before, const BrushSett
         BrushSettings &b = drawing.shapes[s].style.brush;
         const BrushSettings was = b;
         brush_settings_apply_changes(before, after, b);
+        if (whole_colors) {
+          layer_color_take(before, after, b);
+          if (before.dual.tip.size() == after.dual.tip.size()) {
+            for (size_t i = 0; i < std::min(after.dual.tip.size(), b.dual.tip.size()); i++) {
+              layer_color_take(before.dual.tip[i], after.dual.tip[i], b.dual.tip[i]);
+            }
+          }
+        }
         changed += b == was ? 0 : 1;
       }
     }

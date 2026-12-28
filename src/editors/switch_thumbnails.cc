@@ -151,13 +151,13 @@ void texture_take(Thumb &thumb)
 /* Whether a picture out of date may be drawn on this frame: once the document has been still a moment (a click or an undo
  * can touch every layer, and drawing a big switch's pictures again, each read back from the GPU, right then makes the click
  * itself slow), and only a few a frame. */
+uint64_t g_last_latest = 0;
 bool turn_taken(bool drawn)
 {
-  static uint64_t last_latest = 0;
   static double changed_at = 0.0;
   const double now = ImGui::GetTime();
-  if (revision_latest() != last_latest) {
-    last_latest = revision_latest();
+  if (revision_latest() != g_last_latest) {
+    g_last_latest = revision_latest();
     changed_at = now;
   }
   if (drawn && now - changed_at < QUIET) {
@@ -208,6 +208,14 @@ unsigned int frame_thumbnail(Document &doc, const Layer &owner, int drawing, uin
     stamp = mix(mix(stamp, l->id), loaded ? l->revision.value + 1 : 0);
     /* (All of them say how big it is drawn.) */
     stamp = mix(stamp, l->frame_drawings.size());
+    for (const FrameDrawing &other : l->frame_drawings) {
+      if (other.id == l->frame_loaded) {
+        stamp = mix(stamp, l->revision.value + 1);
+      }
+      from.push_back(other.id == l->frame_loaded ? nullptr :
+                     other.vector                ? std::shared_ptr<const void>(other.vector) :
+                                                   std::shared_ptr<const void>(other.raster));
+    }
   }
   if (thumb.drawn && thumb.stamp == stamp && kept.from == from) {
     return thumb.texture;
@@ -248,7 +256,11 @@ unsigned int frame_thumbnail(Document &doc, const Layer &owner, int drawing, uin
     }
     return 0;
   }
-  /* A document of these layers alone, at rest, holding the drawing. */
+  /* A document of these layers alone, at rest, holding the drawing. (Its layers are new ones: the document hasn't changed,
+   * so the other pictures don't wait for it to be still again.) */
+  struct Unchanged {
+    ~Unchanged() { g_last_latest = revision_latest(); }
+  } unchanged;
   std::vector<Layer> away;
   away.swap(doc.layers);
   Document small = doc;

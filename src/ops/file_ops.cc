@@ -35,6 +35,7 @@
 #include "wm/bug_report.hh"
 #include "wm/context.hh"
 #include "wm/file_dialog.hh"
+#include "wm/render_animation.hh"
 #include "wm/splash.hh"
 
 namespace oanim {
@@ -102,6 +103,11 @@ std::string user_data_dir()
   size_t length = 0;
   if (_wdupenv_s(&local, &length, L"LOCALAPPDATA") == 0 && local) {
     base = fs::path(local);
+    if (const std::string &package = app_store_package(); !package.empty()) {
+      /* The package's own folder by its real name: what it writes to %LOCALAPPDATA% itself, Windows puts where no
+       * other program sees it (Explorer, asked to show a crash report). */
+      base = base / "Packages" / package / "LocalState";
+    }
   }
   std::free(local);
 #else
@@ -129,6 +135,20 @@ std::string user_data_dir()
   }
   fs::create_directories(dir, ec);
   return path_to_utf8(dir);
+}
+
+std::string user_data_dir_outside_store()
+{
+#ifdef _WIN32
+  wchar_t *local = nullptr;
+  size_t length = 0;
+  if (!app_store_package().empty() && _wdupenv_s(&local, &length, L"LOCALAPPDATA") == 0 && local) {
+    const fs::path dir = fs::path(local) / "OpenAnimate";
+    std::free(local);
+    return path_to_utf8(dir);
+  }
+#endif
+  return "";
 }
 
 std::string crash_dir()
@@ -319,6 +339,7 @@ static void document_replace(Context &C, Document &&doc, const std::string &file
   /* Tab's way back from frame 0, and Play Path Range's frames. */
   C.wm->frame_before_setup = 0;
   C.wm->play_range_first = C.wm->play_range_last = 0;
+  render_animation_question_drop();
   motion_path_tool_sync(C);
   C.undo->reset(*C.document);
   /* A recovered document isn't saved anywhere yet, so it starts out with unsaved changes. */
@@ -506,6 +527,10 @@ static bool document_write(Context &C, const std::string &given_path, bool remem
     C.wm->file_stamp = file_stamp(path);
     C.wm->saved_change = C.undo->change_count();
   }
+  else if (std::error_code ec; !C.wm->filepath.empty() && fs::equivalent(path_from_utf8(path), path_from_utf8(C.wm->filepath), ec)) {
+    /* A copy onto the document's own file is this window's writing too, not another's (file_saved_over). */
+    C.wm->file_stamp = file_stamp(C.wm->filepath);
+  }
   recent_files_add(C, path);
   /* Whoever is given the file is given its brushes' pictures: say so where they are for the person's own use. */
   std::string personal;
@@ -523,22 +548,59 @@ static bool document_write(Context &C, const std::string &given_path, bool remem
 
 static std::string default_save_path(const Context &C)
 {
-  return C.wm->filepath.empty() ? C.document->name + ".oanim" : C.wm->filepath;
+  return C.wm->filepath.empty() ? name_for_file(C.document->name) + ".oanim" : C.wm->filepath;
+}
+
+/* Whether the document's file was saved over since this window opened or saved it. (One deleted meanwhile is only
+ * written again.) */
+static bool file_saved_over(const Context &C)
+{
+  const auto now = file_stamp(C.wm->filepath);
+  return now != decltype(now)() && now != C.wm->file_stamp;
+}
+
+/* Leaves the save for the window to ask about (App::draw_saved_over_prompt), `then` to go on with after it. */
+static bool confirm_saved_over(Context &C, std::function<void()> then)
+{
+  if (C.wm->background || op_arg_bool(C, "confirmed") || !file_saved_over(C)) {
+    return false;
+  }
+  C.wm->confirm_operator = "wm.save_mainfile";
+  C.wm->confirm_args.clear();
+  C.wm->confirm_then = std::move(then);
+  return true;
+}
+
+static void document_save_as_then(Context &C, std::function<void()> then);
+
+void document_save_confirmed(Context &C, bool as, const std::function<void()> &then)
+{
+  if (as) {
+    document_save_as_then(C, then);
+  }
+  else if (document_write(C, C.wm->filepath, true) && then) {
+    then();
+  }
 }
 
 void document_save_then(Context &C, std::function<void()> then)
 {
   if (!C.wm->filepath.empty()) {
-    if (document_write(C, C.wm->filepath, true)) {
+    if (!confirm_saved_over(C, then) && document_write(C, C.wm->filepath, true)) {
       then();
     }
     return;
   }
+  document_save_as_then(C, std::move(then));
+}
+
+static void document_save_as_then(Context &C, std::function<void()> then)
+{
   Context *ctx = &C;
   file_dialog_save(
       FILTER_NAME, FILTER_PATTERN, default_save_path(C),
       [ctx, then](const std::string &path) {
-        if (document_write(*ctx, path_with_extension(path), true)) {
+        if (document_write(*ctx, path_with_extension(path), true) && then) {
           then();
         }
       },
@@ -646,10 +708,20 @@ static bool has_filepath(Context &C)
   return !C.wm->filepath.empty();
 }
 
+/* Whether something is being moved with the mouse, which another document would be put under: said, and refused. */
+static bool drag_going_on(Context &C)
+{
+  if (!C.wm->modal_running) {
+    return false;
+  }
+  report(ReportType::Warning, "Finish what is being moved first: click to keep it, or press Esc");
+  return true;
+}
+
 void file_operators_register()
 {
   file_operator_add("wm.read_homefile", "New", "Start a new document", [](Context &C) {
-    if (confirm_unsaved(C, "wm.read_homefile")) {
+    if (drag_going_on(C) || confirm_unsaved(C, "wm.read_homefile")) {
       return OpStatus::Cancelled;
     }
     document_replace(C, document_new(), "", true);
@@ -665,7 +737,7 @@ void file_operators_register()
     }
     /* (A file that isn't there, or a folder, says so, without asking to save this one first.) */
     std::error_code ec;
-    if (fs::exists(path_from_utf8(path), ec) && !fs::is_directory(path_from_utf8(path), ec) && confirm_unsaved(C, "wm.open_mainfile")) {
+    if (fs::exists(path_from_utf8(path), ec) && !fs::is_directory(path_from_utf8(path), ec) && (drag_going_on(C) || confirm_unsaved(C, "wm.open_mainfile"))) {
       return OpStatus::Cancelled;
     }
     return document_open(C, path) ? OpStatus::Finished : OpStatus::Cancelled;
@@ -676,6 +748,9 @@ void file_operators_register()
                       const std::string path = op_arg(C, "filepath", C.wm->filepath);
                       if (path.empty()) {
                         return ask_for_path(C, "wm.save_mainfile", true);
+                      }
+                      if (path_normalize(path_with_extension(path)) == C.wm->filepath && confirm_saved_over(C, {})) {
+                        return OpStatus::Cancelled;
                       }
                       return document_write(C, path_with_extension(path), true) ? OpStatus::Finished
                                                                                 : OpStatus::Cancelled;
@@ -711,7 +786,7 @@ void file_operators_register()
   file_operator_add(
       "wm.revert_mainfile", "Revert", "Reload the saved file, losing unsaved changes",
       [](Context &C) {
-        if (confirm_unsaved(C, "wm.revert_mainfile")) {
+        if (drag_going_on(C) || confirm_unsaved(C, "wm.revert_mainfile")) {
           return OpStatus::Cancelled;
         }
         return document_open(C, C.wm->filepath) ? OpStatus::Finished : OpStatus::Cancelled;
@@ -721,7 +796,7 @@ void file_operators_register()
   file_operator_add(
       "wm.recover_last_session", "Recover Last Session", "Open the document as it was when Open Animate last quit",
       [](Context &C) {
-        if (confirm_unsaved(C, "wm.recover_last_session")) {
+        if (drag_going_on(C) || confirm_unsaved(C, "wm.recover_last_session")) {
           return OpStatus::Cancelled;
         }
         Document doc;
@@ -817,7 +892,7 @@ void file_operators_register()
                         return ask_for_path(C, "wm.recover_auto_save", false,
                                             autosave_dir() + char(fs::path::preferred_separator));
                       }
-                      if (confirm_unsaved(C, "wm.recover_auto_save")) {
+                      if (drag_going_on(C) || confirm_unsaved(C, "wm.recover_auto_save")) {
                         return OpStatus::Cancelled;
                       }
                       Document doc;

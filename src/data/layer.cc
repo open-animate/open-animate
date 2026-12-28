@@ -279,7 +279,8 @@ static bool mask_step_on_base(const LayerMask &card, size_t index)
 static bool mask_steps_same_shape(const MaskStep &a, const MaskStep &b)
 {
   return a.grow == b.grow && a.fills_only == b.fills_only && a.strokes_only == b.strokes_only && a.filled == b.filled &&
-         a.inside_stroke == b.inside_stroke && a.extend == b.extend && a.hidden_masks == b.hidden_masks;
+         a.inside_stroke == b.inside_stroke && a.extend == b.extend && a.hidden_masks == b.hidden_masks &&
+         a.left_out == b.left_out;
 }
 
 /* How a group's children make one Combine step: + then all +, all -, or all Keep Only; false if they don't. */

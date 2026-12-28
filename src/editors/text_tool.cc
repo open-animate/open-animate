@@ -29,9 +29,14 @@ struct Editing {
   /* The caret, and where the selection began (the same: nothing selected). */
   int cursor = 0;
   int anchor = 0;
-  /* The text when typing began, and each change since (Ctrl Z steps back through them). */
+  /* The text when typing began, and before each change since, with the caret and what was selected (Ctrl Z steps back through
+   * them), and what it stepped back from (Ctrl Shift Z). */
   TextSettings before;
-  std::vector<TextSettings> history;
+  struct Step {
+    TextSettings text;
+    int cursor = 0, anchor = 0;
+  };
+  std::vector<Step> history, undone;
   /* The undo steps made when `before` was taken: a step made since (a style set in the Text tab) holds the text. */
   uint64_t steps = 0;
   bool focus = false;
@@ -39,6 +44,8 @@ struct Editing {
   /* The Text tab has the mouse or the keyboard (its fields, a list or colour picker of theirs, the eyedropper): what is
    * picked here stays, for the style to be set on, and the keyboard comes back once it is done. */
   bool in_panel = false;
+  /* Nothing there had them a frame ago either: a field left by a click writes its value only after this is drawn. */
+  bool panel_idle = false;
   /* The text as that began: what Ctrl Z here goes back to from a style set there. */
   TextSettings panel_before;
   bool selecting = false;
@@ -525,12 +532,15 @@ void text_editing_input(Context &C, const TextToolView &view, bool hovered, ImDr
     return;
   }
   const bool in_panel = g_edit.in_panel;
-  if (in_panel && (ImGui::GetActiveID() == 0 || has_keys) && !menu_open && !text_panel_eyedropper() && !ImGui::IsAnyMouseDown() &&
-      !ImGui::IsMouseReleased(ImGuiMouseButton_Left))
-  {
+  const bool idle = in_panel && (ImGui::GetActiveID() == 0 || has_keys) && !menu_open && !text_panel_eyedropper() &&
+                    !ImGui::IsAnyMouseDown() && !ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+  const bool settled = idle && g_edit.panel_idle;
+  g_edit.panel_idle = idle && !settled;
+  if (settled) {
     g_edit.in_panel = false;
     if (!(layer.text == g_edit.panel_before)) {
-      g_edit.history.push_back(g_edit.panel_before);
+      g_edit.history.push_back({g_edit.panel_before, g_edit.cursor, g_edit.anchor});
+      g_edit.undone.clear();
     }
     g_edit.focus = true;
     g_edit.focus_wait = 3;
@@ -547,7 +557,8 @@ void text_editing_input(Context &C, const TextToolView &view, bool hovered, ImDr
   const auto changed = [&]() {
     /* Unsaved from the first letter; its step comes as typing ends. */
     C.undo->mark_changed();
-    g_edit.history.push_back(layer.text);
+    g_edit.history.push_back({layer.text, g_edit.cursor, g_edit.anchor});
+    g_edit.undone.clear();
     if (g_edit.history.size() > 200) {
       g_edit.history.erase(g_edit.history.begin());
     }
@@ -630,11 +641,17 @@ void text_editing_input(Context &C, const TextToolView &view, bool hovered, ImDr
     }
   }
   else if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Z, true)) {
-    if (!g_edit.history.empty()) {
+    std::vector<Editing::Step> &back = shift ? g_edit.undone : g_edit.history;
+    if (!back.empty()) {
       C.undo->mark_changed();
-      layer.text = g_edit.history.back();
-      g_edit.history.pop_back();
-      g_edit.cursor = g_edit.anchor = std::min(g_edit.cursor, text_length(layer.text));
+      Editing::Step to_step = std::move(back.back());
+      back.pop_back();
+      (shift ? g_edit.history : g_edit.undone).push_back({layer.text, g_edit.cursor, g_edit.anchor});
+      layer.text = std::move(to_step.text);
+      const int length = text_length(layer.text);
+      g_edit.cursor = std::clamp(to_step.cursor, 0, length);
+      g_edit.anchor = std::clamp(to_step.anchor, 0, length);
+      g_edit.blink_from = ImGui::GetTime();
     }
   }
   else if (ctrl && (ImGui::IsKeyPressed(ImGuiKey_B, false) || ImGui::IsKeyPressed(ImGuiKey_I, false))) {

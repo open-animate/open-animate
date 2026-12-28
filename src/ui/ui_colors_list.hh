@@ -1591,16 +1591,16 @@ UI_COLOR(ModalText, "modal.text",
 /* Keyed fields and the last drawn colours (named 2026-12-16). */
 UI_COLOR(FieldAnimated, "field.animated",
          "An animated field (green; its hover a little lighter).",
-         "#477333", "#477333")
+         "#477333", "readable(#477333, on {main.text}, 4.5)")
 UI_COLOR(FieldAnimatedLit, "field.animated_lit",
          "A ticked animated checkbox, or the animated choice pressed.",
-         "#5C9E42", "#5C9E42")
+         "#5C9E42", "readable(#5C9E42, on {main.text}, 4.5)")
 UI_COLOR(FieldKeyed, "field.keyed",
          "A field keyed on this frame (yellow).",
-         "#8F8021", "#8F8021")
+         "#8F8021", "readable(#8F8021, on {main.text}, 4.5)")
 UI_COLOR(FieldKeyedLit, "field.keyed_lit",
          "A ticked keyed checkbox, or the keyed choice pressed.",
-         "#CCB329", "#CCB329")
+         "#CCB329", "readable(#CCB329, on {main.text}, 4.5)")
 UI_COLOR(LayersDotHover, "layers.dot_hover",
          "A Layers editor dot under the pointer.",
          "#F0F0F0", "#F0F0F0")

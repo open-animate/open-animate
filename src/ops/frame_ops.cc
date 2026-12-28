@@ -289,11 +289,13 @@ void frame_operators_register()
                        return OpStatus::Cancelled;
                      }
                    }
+                   const ClipTaken clip = clip_taken_from(doc, ids);
                    Layer &group = document_add_layer(doc, LayerType::Group,
                                                      document_layer_unique_name(doc, "Frame by Frame Group"));
                    group.frame_by_frame = true;
                    group.key_whole_drawing = false;
                    const uint64_t group_id = group.id;
+                   clip_give(doc, group_id, ids, clip);
                    /* The lead first, whose timing the empty group takes. */
                    on_mainline_while(doc, [&] {
                      document_reparent_layer(doc, lead, group_id, 0);

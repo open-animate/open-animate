@@ -24,15 +24,19 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "imgui.h"
 #include "imgui_internal.h"
 
+#include "anim/animation.hh"
+#include "data/document.hh"
 #include "editors/number_pen.hh"
 #include "editors/ui.hh"
 #include "ops/undo.hh"
+#include "wm/context.hh"
 #include "wm/pen_input.hh"
 #include "wm/trackpad.hh"
 #include "ui/theme.hh"
@@ -366,6 +370,27 @@ void ui_right_click_spend()
 static int g_modal_clicks_frame = -10;
 static bool g_modal_clicked[2] = {};
 
+/* While it plays, the document shown (else null), and it as it was when the drag going on began: the frames played through
+ * meanwhile take keys, which a drag let go of takes back. */
+static Document *g_playing_doc = nullptr;
+static std::unique_ptr<Document> g_play_before;
+static bool g_play_put_back = false;
+
+void ui_drags_frame_begin(Context &C)
+{
+  if (g_play_put_back && g_play_before && C.document) {
+    const int frame = C.document->frame_current;
+    document_restore(*C.document, std::move(*g_play_before));
+    C.document->frame_current = frame;
+    animation_evaluate(*C.document, frame);
+  }
+  if (g_play_put_back || GImGui->ActiveId == 0) {
+    g_play_before.reset();
+  }
+  g_play_put_back = false;
+  g_playing_doc = C.wm && C.wm->playing ? C.document : nullptr;
+}
+
 void ui_modal_clicks_take()
 {
   g_modal_clicks_frame = ImGui::GetFrameCount();
@@ -397,6 +422,12 @@ void ui_right_click_frame_begin()
   ImGuiIO &io = ImGui::GetIO();
   io.MouseReleased[ImGuiMouseButton_Right] = false;
   g_right_spent = io.MouseDown[ImGuiMouseButton_Right];
+}
+
+bool ui_number_dragged()
+{
+  const ImGuiContext &g = *GImGui;
+  return g.ActiveId != 0 && g_drag.id == g.ActiveId && g.TempInputId != g.ActiveId;
 }
 
 bool ui_drag_let_go()
@@ -525,6 +556,7 @@ bool ui_number(const char *id_text, double *value, const NumberField &f)
       g_drag.start = g_drag.raw = *value;
       g_drag.press = io.MousePos;
       g_drag.pen = tablet_state().touching;
+      g_play_before = g_playing_doc ? std::make_unique<Document>(*g_playing_doc) : nullptr;
       g_drag.resumed = g_drag.pen && number_clutch_resumes(g_clutch, id, ImGui::GetTime());
       g_clutch = {};
       g_drag.lo = limited ? std::min(f.soft_min, *value) : -DBL_MAX;
@@ -545,6 +577,11 @@ bool ui_number(const char *id_text, double *value, const NumberField &f)
       if (g_drag.dragging) {
         set(g_drag.start);
         release_cursor(g_drag.press);
+        if (g_play_before) {
+          /* No edit is left: nothing to make a step of. */
+          g_play_put_back = true;
+          g.ActiveIdHasBeenEditedBefore = false;
+        }
       }
       /* The others go back too (they read the change until the button is let go). */
       g_multi.delta = 0.0;
@@ -702,12 +739,18 @@ bool ui_number(const char *id_text, double *value, const NumberField &f)
      * (Properties' Selected Points dropped the change, so the first value typed did nothing). It is still held. */
     const bool handover = g.ActiveId == id && g.TempInputId != id;
     const ImGuiDeactivatedItemData deactivated_before = g.DeactivatedItemData;
+    const ImU32 fill = ImGui::GetColorU32(ImGuiCol_FrameBg), words = ui_contrast_text(fill, ImGui::GetColorU32(ImGuiCol_Text));
+    ImGui::PushStyleColor(ImGuiCol_Text, words);
+    ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, ui_contrast_selection(fill, words, ImGui::GetColorU32(ImGuiCol_TextSelectedBg)));
     const bool done = ImGui::TempInputText(frame_bb, id, id_text, buf, sizeof(buf), ImGuiInputTextFlags_None);
+    ImGui::PopStyleColor(2);
     if (handover && g.ActiveId == id && g.DeactivatedItemData.ID == id) {
       g.DeactivatedItemData = deactivated_before;
     }
     g.LastItemData.ItemFlags &= ~ImGuiItemFlags_NoMarkEdited;
-    if (done) {
+    /* (While it plays the value has moved on under the text: Esc, or Enter with nothing typed, is no edit.) */
+    const bool typed = g.InputTextState.ID != id || g.InputTextState.EditedBefore;
+    if (done && typed && !ImGui::IsKeyPressed(ImGuiKey_Escape)) {
       double v;
       if (ui_number_evaluate(buf, &v)) {
         set(v);
@@ -763,11 +806,13 @@ bool ui_number(const char *id_text, double *value, const NumberField &f)
   const ImU32 frame_col = ImGui::GetColorU32(active || picked || hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg);
   const ImDrawFlags corners = ui_corners_and(join, f.pressure ? ImDrawFlags_RoundCornersLeft : ImDrawFlags_RoundCornersAll);
   dl->AddRectFilled(frame_bb.Min, frame_bb.Max, frame_col, style.FrameRounding, corners);
+  float filled = frame_bb.Min.x;
   if (factor) {
     const float t = float(std::clamp((*value - f.soft_min) / (f.soft_max - f.soft_min), 0.0, 1.0));
     if (t > 0.0f) {
       const float x = frame_bb.Min.x + t * frame_bb.GetWidth();
       const bool full = x >= frame_bb.Max.x - style.FrameRounding;
+      filled = x;
       dl->AddRectFilled(frame_bb.Min, ImVec2(std::max(x, frame_bb.Min.x + 2.0f), frame_bb.Max.y), COL_FILL,
                         style.FrameRounding,
                         full ? corners : ImDrawFlags(ui_corners_and(corners, ImDrawFlags_RoundCornersLeft)));
@@ -777,12 +822,29 @@ bool ui_number(const char *id_text, double *value, const NumberField &f)
     dl->AddRect(frame_bb.Min, frame_bb.Max, ImGui::GetColorU32(ImGuiCol_Border), style.FrameRounding, corners,
                 style.FrameBorderSize);
   }
-  const ImU32 text_col = ImGui::GetColorU32(ImGuiCol_Text);
+  const ImU32 text_col = g.CurrentItemFlags & ImGuiItemFlags_Disabled ?
+                             ImGui::GetColorU32(ImGuiCol_Text) :
+                             ui_contrast_text(frame_col, ImGui::GetColorU32(ImGuiCol_Text));
   const std::string shown = format_value(fmt, *value, f.is_int);
   const float pad = std::max(style.FramePadding.x, h * 0.35f);
   const ImVec2 value_size = ImGui::CalcTextSize(shown.c_str());
   ImGui::PushClipRect(frame_bb.Min, frame_bb.Max, true);
   const float text_y = frame_bb.GetCenter().y - value_size.y * 0.5f;
+  /* Words over the filled part of a slider in its own colour where a high contrast theme needs one (cut where the fill ends). */
+  const ImU32 on_fill = g.CurrentItemFlags & ImGuiItemFlags_Disabled ? text_col :
+                                                                       ui_contrast_or(UiColor::AccentButtonsOn, text_col);
+  const auto words = [&](ImVec2 at, const char *text) {
+    if (filled <= frame_bb.Min.x || on_fill == text_col) {
+      dl->AddText(at, text_col, text);
+      return;
+    }
+    ImGui::PushClipRect(ImVec2(filled, frame_bb.Min.y), frame_bb.Max, true);
+    dl->AddText(at, text_col, text);
+    ImGui::PopClipRect();
+    ImGui::PushClipRect(frame_bb.Min, ImVec2(filled, frame_bb.Max.y), true);
+    dl->AddText(at, on_fill, text);
+    ImGui::PopClipRect();
+  };
   if (!fmt.label.empty()) {
     /* The value always shows whole; a label that doesn't fit beside it loses its end. */
     const float gap = ImGui::CalcTextSize(" ").x * 2.0f;
@@ -794,11 +856,11 @@ bool ui_number(const char *id_text, double *value, const NumberField &f)
       }
       label = label.empty() ? std::string() : label + "..";
     }
-    dl->AddText(ImVec2(frame_bb.Min.x + pad, text_y), text_col, label.c_str());
-    dl->AddText(ImVec2(frame_bb.Max.x - pad - value_size.x, text_y), text_col, shown.c_str());
+    words(ImVec2(frame_bb.Min.x + pad, text_y), label.c_str());
+    words(ImVec2(frame_bb.Max.x - pad - value_size.x, text_y), shown.c_str());
   }
   else {
-    dl->AddText(ImVec2(frame_bb.GetCenter().x - value_size.x * 0.5f, text_y), text_col, shown.c_str());
+    words(ImVec2(frame_bb.GetCenter().x - value_size.x * 0.5f, text_y), shown.c_str());
   }
   ImGui::PopClipRect();
   return changed;

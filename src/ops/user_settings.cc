@@ -135,6 +135,25 @@ void settings_dir_prepare()
   if (has_settings(own)) {
     return;
   }
+  /* The Store's copy, started for the first time: those of one installed from elsewhere come along. A copy, each version's
+   * by itself, so an older one's are offered as they are anywhere. */
+  if (const std::string outside = user_data_dir_outside_store();
+      !outside.empty() && newest_with_settings({-1, -1}).empty())
+  {
+    std::error_code ec;
+    for (const fs::directory_entry &entry :
+         fs::directory_iterator(fs::path(std::u8string(outside.begin(), outside.end())), ec))
+    {
+      const std::string name = utf8(entry.path().filename());
+      const std::pair<int, int> version = version_of(name);
+      if (version.first >= 0 && version <= version_of(app_version_series()) && has_settings(entry.path())) {
+        copy_settings(entry.path(), shared / name);
+      }
+    }
+    if (has_settings(own)) {
+      return;
+    }
+  }
   /* Before versions kept their own, the settings lay in the shared folder. A copy: an older build still open goes on
    * using those. Only for the first version to come: a later one is offered the version's before it. */
   if (newest_with_settings({-1, -1}).empty() && has_settings(shared)) {

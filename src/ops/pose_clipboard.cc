@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 #include "anim/animation.hh"
+#include "anim/bone_curve.hh"
 #include "anim/bone_family.hh"
 #include "anim/controller.hh"
 #include "anim/deform.hh"
@@ -162,6 +163,16 @@ json pose_record(Document &doc, const std::vector<Layer *> &rigs, const std::vec
       if (bone_is_controller(b)) {
         bj["frame_size"] = controller_unit(b);
       }
+      /* A bendy bone's bend, as its curve's handles are here. */
+      if (b.bendy) {
+        json bend = json::object(), bend_add = json::object();
+        bone_curve_channels(b, [&](std::string_view name, const float &value, const Channel<float> &keys) {
+          bend[std::string(name)] = value - keys.from_action_bones;
+          bend_add[std::string(name)] = keys.from_action_bones;
+        });
+        bj["bend"] = std::move(bend);
+        bj["bend_add"] = std::move(bend_add);
+      }
       bones.push_back(std::move(bj));
     }
     if (!bones.empty()) {
@@ -257,7 +268,7 @@ static std::vector<Layer *> pose_all_drawings(Document &doc)
 {
   std::vector<Layer *> out;
   for (const Layer *l : document_layers_flat(doc)) {
-    if (l->type == LayerType::Vector && !l->is_reference()) {
+    if (l->type == LayerType::Vector && !l->is_reference() && !l->locked) {
       out.push_back(layer_find(doc, l->id));
     }
   }
@@ -363,17 +374,31 @@ static bool pose_target_flipped(Document &doc, const std::vector<Layer *> &drawi
   if (!source || source->type != LayerType::Vector) {
     return false;
   }
-  Layer *partner = source;
-  if (const std::string other = bone_mirror_name(source->name); other != source->name) {
-    for (const Layer *l : document_layers_flat(doc)) {
-      if (l->name == other && l->type == LayerType::Vector && !l->is_reference()) {
-        partner = layer_find(doc, l->id);
+  const auto partner_of = [&](Layer *of) {
+    Layer *other = layer_mirror_partner(doc, of->id);
+    return other && other->type == LayerType::Vector && !other->is_reference() ? other : of;
+  };
+  const auto edited = [&](const Layer *l) { return std::find(drawings.begin(), drawings.end(), l) != drawings.end(); };
+  Layer *partner = partner_of(source);
+  if (!edited(source) && !edited(partner)) {
+    /* Another character's is being edited: its drawing of that name stands for the one copied from, or its other side does. */
+    const std::string other = bone_mirror_name(name);
+    Layer *same = nullptr;
+    for (Layer *l : drawings) {
+      if (l->name == name || (l->name == other && partner_of(l)->name == name)) {
+        same = l->name == name ? l : partner_of(l);
         break;
       }
     }
+    if (!same || same->drawing.points.size() != source->drawing.points.size() ||
+        same->drawing.curves.size() != source->drawing.curves.size())
+    {
+      return false;
+    }
+    source = same;
+    partner = partner_of(source);
   }
-  /* Itself, it must be one being edited; a partner is the other side of one that is. */
-  if (partner == source && std::find(drawings.begin(), drawings.end(), source) == drawings.end()) {
+  if (partner->locked) {
     return false;
   }
   t.layer = partner;
@@ -386,6 +411,13 @@ static bool pose_target_flipped(Document &doc, const std::vector<Layer *> &drawi
   const std::vector<int> images = layer_mirror_images(doc, *source, *partner, all);
   for (size_t i = 0; i < all.size() && i < images.size(); i++) {
     t.image[source->drawing.points[i].id] = images[i];
+  }
+  /* (A character's like it can have points of other ids: by their order.) */
+  for (const json &pj : lj["points"]) {
+    const size_t at = pj.value("index", size_t(0));
+    if (const uint64_t pid = pj.value("id", uint64_t(0)); !t.image.contains(pid) && at < images.size()) {
+      t.image[pid] = images[at];
+    }
   }
   for (const json &pj : lj["points"]) {
     const auto it = t.image.find(pj.value("id", uint64_t(0)));
@@ -689,6 +721,22 @@ OpStatus pose_apply(Context &C, const json &pose, bool flipped, const PoseApplyO
     }
     ontos.push_back(std::move(o));
   }
+  /* A hand's bones can go onto a character with no bone layer for it, but not onto a bone that another copied bone layer
+   * has a pose for: its own first (the bone layer of that name), else the first copied. */
+  const auto by_name = [](const Onto &o) { return o.from->name == o.copied->value("name", std::string()); };
+  std::map<const Bone *, const Onto *> takes;
+  for (const bool named : {true, false}) {
+    for (const Onto &o : ontos) {
+      for (const auto &[b, bj] : o.bones) {
+        if (by_name(o) == named) {
+          takes.emplace(b, &o);
+        }
+      }
+    }
+  }
+  for (Onto &o : ontos) {
+    std::erase_if(o.bones, [&](const auto &b) { return takes[b.first] != &o; });
+  }
   /* On Selected Only: onto the copied bones and points selected now, or all of them if none is, the
    * selection counted across every bone layer and drawing (the teeth's sub bone group with the face's), not one at a
    * time. */
@@ -789,6 +837,21 @@ OpStatus pose_apply(Context &C, const json &pose, bool flipped, const PoseApplyO
       b->transform = b->transform + (transform - b->transform) * factor;
       b->turn = b->turn + (turn - b->turn) * factor;
       b->scale = b->scale + (scale - b->scale) * factor;
+      /* Its bend, where both bend (a pose saved before it was taken along leaves the bend as it is). Flipped, the other way. */
+      if (const auto bend = bj->find("bend"); b->bendy && bend != bj->end() && bend->is_object()) {
+        const json none = json::object();
+        const auto add = bj->find("bend_add");
+        const json &added = add != bj->end() && add->is_object() ? *add : none;
+        bone_curve_channels(*b, [&](std::string_view channel, float &value, Channel<float> &keys) {
+          const std::string name(channel);
+          if (!bend->contains(name)) {
+            return;
+          }
+          const float copied = float_of(*bend, name.c_str()) + (look ? float_of(added, name.c_str()) : 0.0f);
+          const float to = (flipped && bone_curve_channel_is_angle(channel) ? -copied : copied) + added_here(keys, look);
+          value += (to - value) * factor;
+        });
+      }
       bone_values_from_changes(*b);
       bones_pasted++;
       if (options.r_bones) {
@@ -1143,7 +1206,7 @@ void pose_clipboard_operators_register()
     OperatorType ot;
     ot.idname = "pose.copy";
     ot.name = "Copy Pose";
-    ot.description = "Copy the selected bones' and points' pose (Ctrl C off the setup frame)";
+    ot.description = "Copy the selected bones' and points' pose, a bendy bone's bend with it (Ctrl C off the setup frame)";
     ot.flag = OPTYPE_REGISTER;
     ot.poll = [](Context &C) { return C.document && C.document->frame_current != 0 && pose_anything_selected(C); };
     ot.exec = [](Context &C) {

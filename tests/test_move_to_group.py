@@ -331,4 +331,94 @@ pick("Inner", "Leg")
 assert _oanim.move_pick_click(by_name("Skin").id), "a drawing clicked: into its bone group"
 assert bone("Body", "Leg") and by_name("Art").parent.id == by_name("Body").id
 
+# --- Between a bone group that is flipped and one that isn't: a drawing keyed in itself goes the way it went, and so does a group ------------
+def box_on(name, group, bone_name, inside=None):
+    assert ops.layer.select_none() == {'FINISHED'} and ops.layer.new() == {'FINISHED'}
+    layers.active.name = name
+    by_name(name).add_curve([(1.2, 0), (1.5, 0), (1.5, .2), (1.2, .3)], closed=True, fill=True)
+    if inside:
+        assert ops.layer.new_group() == {'FINISHED'}
+        layers.active.name = inside
+        layers.active = by_name(name)
+        assert ops.layer.move_to_group(group=str(by_name(inside).id)) == {'FINISHED'}
+        name = inside
+    layers.active = by_name(name)
+    assert ops.layer.move_to_group(group=str(by_name(group).id)) == {'FINISHED'}
+    layers.active = by_name(name)
+    assert ops.layer.parent_bone_set(bone=bone_name) == {'FINISHED'}
+    return name
+
+
+for flipped, turned, held in (("From", 0, None), ("To", 0, None), ("To", 30, None), ("From", 30, "Held")):
+    assert ops.wm.read_homefile(confirmed="1") == {'FINISHED'}
+    doc, layers = oanim.data.document, oanim.data.layers
+    doc.frame_current, doc.auto_key = 0, True
+    for name, inside in (("Body", None), ("From", "Body"), ("To", "Body")):
+        assert ops.layer.select_none() == {'FINISHED'} and ops.layer.new_bone() == {'FINISHED'}
+        layers.active.name = name
+        parent = by_name(name).parent
+        if inside and (parent is None or parent.name != inside):
+            assert ops.layer.move_to_group(group=str(by_name(inside).id)) == {'FINISHED'}
+        layers.active = by_name(name)
+        if name == flipped:
+            by_name(name).scale_x = -1
+        if name == "To":
+            by_name(name).rotation = turned
+        for b, head, tail in {"Body": (("Hip", (0, -1), (0, 0)),), "From": (("Up", (.6, .1), (1.1, .3)), ("Low", (1.1, .3), (1.5, .2))),
+                              "To": (("Other", (2, 2), (2.5, 2)),)}[name]:
+            assert ops.armature.bone_add(name=b, head_x=str(head[0]), head_y=str(head[1]), tail_x=str(tail[0]), tail_y=str(tail[1]),
+                                         parent="Up" if b == "Low" else "") == {'FINISHED'}
+            ops.armature.select_none()
+    top = box_on("Art", "From", "Low", held)
+    doc.frame_current = 10
+    art = by_name(top)
+    art.location_x, art.location_y, art.rotation, art.scale_x, art.shear_x = .3, .1, 40, 1.4, 12
+    if held:
+        # (What is in a group moved on its own there goes on as it did, too.)
+        by_name("Art").rotation, by_name("Art").location_x = 25, -.2
+    doc.frame_current = 5
+    layers.active = by_name("From")
+    by_name("From").bone_set("Up", angle=1.0)
+    doc.frame_current = 0
+    reopen()
+    doc, layers = oanim.data.document, oanim.data.layers
+
+    def art_shown():
+        out = []
+        for frame in (0, 3, 5, 10):
+            doc.frame_current = frame
+            out += [by_name("Art").to_document(p[:2]) for p in by_name("Art").evaluated()[0]]
+        doc.frame_current = 0
+        return out
+
+    was = art_shown()
+    pick("From", "Up")
+    assert ops.armature.move_to_group(target="To") == {'FINISHED'}
+    assert by_name(top).parent.name == "To"
+    off = max(math.dist(p, q) for p, q in zip(was, art_shown()))
+    assert off < 2e-3, (flipped, turned, held, off)
+
+# --- Out of their bone group without what they hung from: roots there, which the status bar says; hanging across, nothing is said -----
+rig()
+layers.active = by_name("Inner")
+for name, x, parent in (("Fin", 1, "Arm"), ("Claw", 2, "Fin"), ("Spur", 3, "Arm")):
+    assert ops.armature.bone_add(name=name, head_x=str(x), head_y=".5", tail_x=str(x + 1), tail_y=".5", parent=parent) == {'FINISHED'}
+for names, said in ((("Fin", "Claw"), "Fin has no parent there"), (("Spur", "Fin"), "Fin, Spur have no parent there")):
+    layers.active = by_name("Inner")
+    ops.armature.select_none()
+    for name in names:
+        by_name("Inner").select_bone(name, extend=True)
+    was = {name: world("Inner", name) for name in names}
+    assert ops.armature.move_to_group(target="Body") == {'FINISHED'}
+    assert said in wm.banner_report()[3], (said, wm.banner_report())
+    assert not bone("Body", "Fin")["parent"]
+    for name in names:
+        assert close(was[name], world("Body", name), 1e-3), (name, was[name], world("Body", name))
+    assert ops.ed.undo() == {'FINISHED'}
+layers.active = by_name("Body")
+ops.armature.select_none()
+by_name("Body").select_bone("Leg", extend=False)
+assert ops.armature.move_to_group(target="Inner") == {'FINISHED'}
+assert "no parent" not in wm.banner_report()[3], wm.banner_report()
+
 print("test_move_to_group: OK")

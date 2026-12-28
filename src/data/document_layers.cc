@@ -891,6 +891,33 @@ ClipState layers_clip_state(const Document &doc, const std::vector<const Layer *
   return state;
 }
 
+ClipTaken clip_taken_from(const Document &doc, const std::vector<uint64_t> &ids)
+{
+  ClipTaken clip;
+  clip.on = std::all_of(ids.begin(), ids.end(), [&](uint64_t id) {
+    const Layer *l = layer_find(doc, id);
+    return l && l->clip_to_below && layer_clip_base(doc, *l);
+  });
+  if (const Layer *active = layer_find(doc, doc.active_layer)) {
+    clip.fills_only = active->clip_exclude_strokes;
+    clip.show = active->clip_show;
+  }
+  return clip;
+}
+
+void clip_give(Document &doc, uint64_t group, const std::vector<uint64_t> &ids, const ClipTaken &clip)
+{
+  Layer &to = *layer_find(doc, group);
+  to.clip_to_below = clip.on;
+  if (clip.on) {
+    to.clip_exclude_strokes = clip.fills_only;
+    to.clip_show = clip.show;
+    for (const uint64_t id : ids) {
+      layer_find(doc, id)->clip_to_below = false;
+    }
+  }
+}
+
 void layers_clip_join(Document &doc, const std::vector<uint64_t> &ids, const std::map<uint64_t, uint64_t> &before)
 {
   for (const uint64_t id : ids) {
@@ -938,16 +965,43 @@ static bool merges(const Layer &a, uint64_t b)
   return false;
 }
 
-/* Whether `id`'s layer is hidden: its own eye or a group's above it off, or switched out by a switch above it. */
+static thread_local std::vector<uint64_t> g_masks_shown_within;
+
+/* Whether `id`'s layer is hidden: its own eye or a group's above it off, or switched out by a switch above it. (In a masking
+ * group being drawn, up to that group: MasksShownWithin.) */
 static bool mask_layer_hidden(const Document &doc, uint64_t id)
 {
   Document &d = const_cast<Document &>(doc);
-  for (const Layer *l = layer_find(d, id); l; l = layer_parent(d, l->id)) {
+  const std::vector<uint64_t> &within = g_masks_shown_within;
+  for (const Layer *l = layer_find(d, id); l && std::find(within.begin(), within.end(), l->id) == within.end();
+       l = layer_parent(d, l->id))
+  {
     if (!l->visible || l->switched_out) {
       return true;
     }
   }
   return false;
+}
+
+MasksShownWithin::MasksShownWithin(const Document &doc, uint64_t id)
+{
+  /* (A group in a hidden one that is being drawn, masking in there, leaves that one as it is: what else is in it shows.) */
+  if (mask_layer_hidden(doc, id)) {
+    g_masks_shown_within.push_back(id);
+    added_ = true;
+  }
+}
+
+MasksShownWithin::~MasksShownWithin()
+{
+  if (added_) {
+    g_masks_shown_within.pop_back();
+  }
+}
+
+const std::vector<uint64_t> &masks_shown_within()
+{
+  return g_masks_shown_within;
 }
 
 static void mask_leaves(const Layer &layer, std::vector<const Layer *> &r_leaves)
@@ -961,11 +1015,35 @@ static void mask_leaves(const Layer &layer, std::vector<const Layer *> &r_leaves
   }
 }
 
+/* Whether `group`, or a group inside it with a layer shown in it, is see-through (`hidden`: the layers that aren't). */
+static bool group_faded(const Layer &group, const std::vector<uint64_t> &hidden)
+{
+  std::vector<const Layer *> leaves;
+  mask_leaves(group, leaves);
+  if (std::all_of(leaves.begin(), leaves.end(),
+                  [&](const Layer *l) { return std::find(hidden.begin(), hidden.end(), l->id) != hidden.end(); }))
+  {
+    return false;
+  }
+  return group.opacity < 1.0f || std::any_of(group.children.begin(), group.children.end(),
+                                             [&](const Layer &l) { return l.is_group() && group_faded(l, hidden); });
+}
+
+/* Whether `group`, or a layer in it, is kept inside others by masks of its own (one in it by a Clip to Below too): its layers
+ * named by themselves would mask with all of them. */
+static bool group_kept_inside(const Layer &group)
+{
+  return std::any_of(group.masks.begin(), group.masks.end(), [](const LayerMask &m) { return m.enabled || m.render; }) ||
+         std::any_of(group.children.begin(), group.children.end(),
+                     [](const Layer &l) { return l.clip_to_below || group_kept_inside(l); });
+}
+
 /* Masks While Hidden off on an area naming a group: each layer inside it counts by its own eye (and its groups' in
  * between), so a group with some of them hidden gives way to the ones shown; with none shown it is nothing, as a
  * hidden layer is. Done before the card is flattened, so a group of + this group and - another stays a group.
- * Whether anything changed. */
-static bool mask_group_children_shown(const Document &doc, MaskStep &s)
+ * An Alpha Mask's see-through group stays whole, the hidden layers left out of its picture (MaskStep::left_out): the ones
+ * shown would mask at full strength without it; so does one with layers kept inside others. Whether anything changed. */
+static bool mask_group_children_shown(const Document &doc, MaskStep &s, MaskKind kind)
 {
   if (s.hidden_masks || s.layers.empty()) {
     return false;
@@ -981,14 +1059,18 @@ static bool mask_group_children_shown(const Document &doc, MaskStep &s)
     }
     std::vector<const Layer *> leaves;
     mask_leaves(*group, leaves);
-    std::vector<uint64_t> shown;
+    std::vector<uint64_t> shown, hidden;
     for (const Layer *leaf : leaves) {
-      if (!mask_layer_hidden(doc, leaf->id)) {
-        shown.push_back(leaf->id);
-      }
+      (mask_layer_hidden(doc, leaf->id) ? hidden : shown).push_back(leaf->id);
     }
     if (shown.size() == leaves.size()) {
       out.push_back(s.layers[i]);
+      continue;
+    }
+    if (kind == MaskKind::Alpha && (group_faded(*group, hidden) || group_kept_inside(*group))) {
+      out.push_back(s.layers[i]);
+      s.left_out.insert(s.left_out.end(), hidden.begin(), hidden.end());
+      changed = true;
       continue;
     }
     /* The layers shown stand for the group where one shape of them is the same: a Union, a lone group, a group cut
@@ -1185,13 +1267,17 @@ static std::vector<LayerMask> mask_cards_shown(const Document &doc, const Layer 
         step.children[k].order = int(k + 1);
       }
       pruned |= std::erase_if(step.children, [](const MaskStep &c) { return c.muted; }) > 0;
-      pruned |= mask_group_children_shown(doc, step);
+      pruned |= mask_group_children_shown(doc, step, kind);
       for (MaskStep &child : step.children) {
-        pruned |= mask_group_children_shown(doc, child);
+        pruned |= mask_group_children_shown(doc, child, kind);
         /* (Before they are made one area: a Keep Only left out then took the whole group with it.) */
         prune(child);
       }
       std::erase_if(step.children, mask_step_empty);
+      if (!step.group) {
+        /* (Before the card is made flat, which goes by what masks: a Hide All left with nothing to show hides all.) */
+        prune(step);
+      }
     }
     cards.push_back(mask_card_flatten(shown));
   }
@@ -1214,11 +1300,23 @@ static std::vector<LayerMask> mask_cards_shown(const Document &doc, const Layer 
 
 std::vector<LayerMask> layer_alpha_cards(const Document &doc, const Layer &layer, bool render)
 {
-  std::vector<LayerMask> cards = mask_cards_shown(doc, layer, MaskKind::Alpha);
-  /* (One with every area's eye shut, or none, masks nothing: from Hide All it hid the whole layer.) */
-  std::erase_if(cards, [&](const LayerMask &m) {
-    return m.kind != MaskKind::Alpha || m.steps.empty() || !(render ? m.render : m.enabled);
-  });
+  std::vector<LayerMask> all = mask_cards_shown(doc, layer, MaskKind::Alpha), cards;
+  const auto shut = [](const MaskStep &s) {
+    return s.muted || (s.group && std::all_of(s.children.begin(), s.children.end(), [](const MaskStep &c) { return c.muted; }));
+  };
+  for (size_t i = 0; i < all.size(); i++) {
+    LayerMask &m = all[i];
+    if (m.kind != MaskKind::Alpha || !(render ? m.render : m.enabled)) {
+      continue;
+    }
+    /* One with every area's eye shut, or none, masks nothing: from Hide All it hid the whole layer. (Left with no area as
+     * what it masks by is hidden, it does hide it, as a clip to a hidden layer.) */
+    const std::vector<MaskStep> &steps = layer.masks[i].steps;
+    if (m.steps.empty() && std::all_of(steps.begin(), steps.end(), shut)) {
+      continue;
+    }
+    cards.push_back(std::move(m));
+  }
   return cards;
 }
 
@@ -1408,6 +1506,7 @@ Layer layer_copy_with_new_ids(Document &doc, const Layer &layer, std::map<uint64
   std::map<uint64_t, uint64_t> remap;
   assign_new_ids(doc, copy, remap);
   remap_references(copy, remap);
+  switch_links_copied(doc, copy, remap);
   if (r_remap) {
     r_remap->insert(remap.begin(), remap.end());
   }
@@ -1475,6 +1574,9 @@ static Layer reference_of(Document &doc, const Layer &source)
   ref.clip_show = source.clip_show;
   for (const Layer &child : source.children) {
     ref.children.push_back(reference_of(doc, child));
+    /* What is hidden in the group is in its copy too. */
+    ref.children.back().visible = child.visible;
+    ref.children.back().visible_keys = child.visible_keys;
   }
   return ref;
 }
@@ -1511,19 +1613,7 @@ static void break_references_to(Document &doc, const std::vector<uint64_t> &gone
       ids.push_back(layer->id);
     }
   }
-  std::vector<std::string> bent;
-  for (const uint64_t id : ids) {
-    if (const Layer *layer = layer_find(std::as_const(doc), id); layer && reference_bends_apart(doc, *layer)) {
-      bent.push_back(layer->name);
-    }
-  }
-  /* (By id: breaking one may work the frame out again, which makes what referenced groups hold anew.) */
-  for (const uint64_t id : ids) {
-    if (Layer *layer = layer_find(doc, id); layer && layer->is_reference()) {
-      reference_break(doc, *layer);
-    }
-  }
-  reference_bends_apart_say(bent);
+  references_break(doc, ids, gone);
 }
 
 static void unlink_references_tree(Document &doc, const Layer &removed)
@@ -1725,6 +1815,7 @@ bool document_reparent_layer(Document &doc, uint64_t id, uint64_t new_parent, in
       return false;
     }
   }
+  switch_links_before_move(doc, id, new_parent);
   const Layer *was_in = layer_armature(doc, id);
   const Layer *goes_in = nullptr;
   if (new_parent) {

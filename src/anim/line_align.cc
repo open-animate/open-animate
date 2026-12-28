@@ -459,7 +459,8 @@ struct Run {
 void fit_widths(std::vector<Run> &runs);
 void run_joints(Run &run);
 /* Half how wide the line along each of a shape's edges is: its own, or, in a shape tree's result, that of the sub shape
- * whose own line runs there (Use Parent Line off, anim/shape_tree.cc), where the root's is hidden. The root and every
+ * whose own line runs there (Use Parent Line off, anim/shape_tree.cc), where the root's is hidden; none where that has its
+ * Outline off, and the fill goes to the edge. The root and every
  * such sub shape, on copies of one outline, are so moved alike, and the fill reaches the middle of each line. */
 std::vector<float> line_halves(const VectorDrawing &drawing, const Shape &shape)
 {
@@ -485,7 +486,8 @@ std::vector<float> line_halves(const VectorDrawing &drawing, const Shape &shape)
   }
   std::fill(halves.begin(), halves.end(), 0.5f * root->style.line_width);
   for (const Shape &sub : drawing.shapes) {
-    if (&sub == root || sub.parent == 0 || !sub.merge_made || !shape_aligned(sub) || root_of(sub) != root ||
+    const bool bare = !sub.has_outline && sub.shown && !sub.hidden && !sub.merged_line;
+    if (&sub == root || sub.parent == 0 || !sub.merge_made || (!bare && !shape_aligned(sub)) || root_of(sub) != root ||
         sub.edges.size() != halves.size())
     {
       continue;
@@ -493,7 +495,7 @@ std::vector<float> line_halves(const VectorDrawing &drawing, const Shape &shape)
     for (size_t i = 0; i < halves.size(); i++) {
       const ShapeEdge &e = sub.edges[i];
       if (!drawing.curves[size_t(e.curve)].points[size_t(e.segment)].edge_hidden) {
-        halves[i] = 0.5f * sub.style.line_width;
+        halves[i] = bare ? 0.0f : 0.5f * sub.style.line_width;
       }
     }
   }

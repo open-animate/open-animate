@@ -32,6 +32,7 @@
 #include "core/parallel.hh"
 #include "anim/line_align.hh"
 #include "anim/gradient_shown.hh"
+#include "anim/reference.hh"
 #include "anim/shape_tree.hh"
 #include "data/fill_area.hh"
 #include "anim/controller.hh"
@@ -54,6 +55,7 @@
 #include "data/driver.hh"
 #include "anim/keep_poses.hh"
 #include "anim/motion_path.hh"
+#include "editors/color_picker.hh"
 #include "editors/header_row.hh"
 #include "editors/timeline_path.hh"
 #include "editors/camera_view.hh"
@@ -104,6 +106,7 @@
 #include "ops/media_ops.hh"
 #include "ops/operator.hh"
 #include "ops/undo.hh"
+#include "ops/view_state.hh"
 #include "python/py_runtime.hh"
 #include "wm/context.hh"
 #include "wm/cursor.hh"
@@ -201,6 +204,16 @@ static bool select_box_let_go()
 {
   g_right_click_spent |= ImGui::IsMouseClicked(ImGuiMouseButton_Right);
   return select_box_cancelled();
+}
+
+/* Esc while a stroke is drawn drops it. (Not a right-click: many pens' side button is one, and is pressed by slip.) */
+static bool stroke_let_go()
+{
+  if (!ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+    return false;
+  }
+  report_banner(ReportType::Info, "Stroke dropped: nothing was changed");
+  return true;
 }
 
 /* ---------------------------------------------------------------------------------
@@ -440,6 +453,8 @@ struct PenState {
   uint64_t opened = documents_opened();
   uint64_t shape_id = 0;
   std::vector<std::pair<uint64_t, bool>> points;
+  /* The ids of the curve's points that were there before the pen took it up. */
+  std::set<uint64_t> had;
 };
 
 /* The viewports drawn: which has a drag that is one's alone (AreasDrawn::elsewhere). */
@@ -998,6 +1013,8 @@ static std::optional<PathControlHover> g_path_control_hover;
 /* The viewport with a path handle's tip or a control point (or its handle) under the mouse, as last drawn (0: none): an
  * Alt press there takes it (Alt drags one handle alone), never the bone or point under it. */
 static int g_path_handle_under = 0;
+/* The same for a dot or key of a path Edit Path is on: Alt puts a key or control point there. */
+static int g_path_dot_under = 0;
 
 /* Where along `arc` (0 at its start, 1 at its end, by length) the nearest place to `at` is. */
 static float arc_fraction(const std::vector<float2> &arc, float2 at)
@@ -2041,7 +2058,7 @@ static bool motion_path_edit_modals(Context &C, const Area &area, const ViewMapp
       factor = std::round(factor * 10.0f) / 10.0f;
     }
     if (gk.num.any()) {
-      offset = float2{gk.num.value(0, offset.x), gk.num.value(1, offset.y)};
+      offset = float2{gk.num.value(0, 0.0f), gk.num.value(1, 0.0f)};
       angle = gk.num.value(0, angle * 180.0f / 3.14159265f) * 3.14159265f / 180.0f;
       factor = gk.num.value(0, factor);
     }
@@ -2150,6 +2167,9 @@ static void draw_selected_path_dots(Context &C, const ViewMapping &view, ImDrawL
 static struct {
   char adjust = 0;
   int adjust_area = 0;
+  /* The UI frame it last had the mouse on, and the brush being sized (brushes_adjust_leave_check). */
+  int adjust_frame = 0;
+  PathBrush adjust_brush = {};
   ImVec2 anchor;
   float base_x = 0.0f;
   bool slow = false;
@@ -2196,6 +2216,7 @@ static constexpr float PATH_STRENGTH_PX = 200.0f;
 static bool draw_surface_ghost(ImDrawList *dl, const ViewMapping &view, const SculptStroke &stroke,
                                const Document *edges_of = nullptr);
 
+static bool layer_pick_wanted(Context &C, const ViewMapping &view, bool alt, ImVec2 mouse);
 static void motion_path_brush_input(Context &C, Area &area, const ViewMapping &view, ImDrawList *dl, bool hovered,
                                     int first, int last, const std::optional<OpArgs> &pick = std::nullopt)
 {
@@ -2205,11 +2226,12 @@ static void motion_path_brush_input(Context &C, Area &area, const ViewMapping &v
   const ImGuiIO &io = ImGui::GetIO();
   auto &g = g_path_brush;
   /* F and Shift F size the brush picked (Edit Timing's: Shift's, Blend Speed). */
-  PathBrushSettings &picked = ts.path_brush_settings(
-      path_brush_has_radius(ts.path_brush) ? ts.path_brush : path_brush_shifted(ts.path_brush));
+  const PathBrush sized = path_brush_has_radius(ts.path_brush) ? ts.path_brush : path_brush_shifted(ts.path_brush);
+  PathBrushSettings &picked = ts.path_brush_settings(sized);
   if (wm.path_adjust_request && hovered && !g.active) {
     g.adjust = wm.path_adjust_request;
     g.adjust_area = area.id;
+    g.adjust_brush = sized;
     g.was = g.adjust == 'R' ? picked.radius : picked.strength;
     const float reach = g.adjust == 'R' ? picked.radius : picked.strength * PATH_STRENGTH_PX;
     g.anchor = io.MousePos;
@@ -2220,6 +2242,7 @@ static void motion_path_brush_input(Context &C, Area &area, const ViewMapping &v
   adjust_request_done(wm.path_adjust_request, area.id);
   hovered = hovered && !adjust_elsewhere(g.adjust, g.adjust_area, area.id);
   if (g.adjust && g.adjust_area == area.id) {
+    g.adjust_frame = ImGui::GetFrameCount();
     const float reach = adjust_reach(g.base_x, g.slow, g.slow_x, g.slow_reach);
     char text[64];
     if (g.adjust == 'R') {
@@ -2235,13 +2258,13 @@ static void motion_path_brush_input(Context &C, Area &area, const ViewMapping &v
     }
     dl->AddText(g.anchor + ImVec2(-ImGui::CalcTextSize(text).x * 0.5f, -ImGui::GetFontSize() * 0.5f),
                 ui_col(UiColor::CanvasInk), text);
-    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+    if (ui_modal_clicked(ImGuiMouseButton_Left) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
       g.adjust = 0;
       g_adjust_settled = ImGui::GetFrameCount();
     }
-    else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    else if (ui_modal_clicked(ImGuiMouseButton_Right) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
       (g.adjust == 'R' ? picked.radius : picked.strength) = g.was;
-      g_right_click_spent |= ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+      g_right_click_spent |= ui_modal_clicked(ImGuiMouseButton_Right);
       g.adjust = 0;
       g_adjust_settled = ImGui::GetFrameCount();
     }
@@ -2351,6 +2374,10 @@ static void motion_path_brush_input(Context &C, Area &area, const ViewMapping &v
   };
   if (!g.active) {
     if (!hovered || !ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+      return;
+    }
+    /* (An Alt click picks the layer under it: no stroke on the path being left.) */
+    if (io.KeyAlt && layer_pick_wanted(C, view, true, io.MousePos)) {
       return;
     }
     g.active = true;
@@ -2740,6 +2767,9 @@ static void draw_motion_paths(Context &C, Area &area, const ViewMapping &view, I
   const bool handle_under = g_path_handle_under == area.id;
   if (handle_under || !g_viewports_drawn.elsewhere(g_path_handle_under, area.id)) {
     g_path_handle_under = 0;
+  }
+  if (g_path_dot_under == area.id || !g_viewports_drawn.elsewhere(g_path_dot_under, area.id)) {
+    g_path_dot_under = 0;
   }
   if (!doc.motion_paths && !tool) {
     return;
@@ -3354,6 +3384,9 @@ static void draw_motion_paths(Context &C, Area &area, const ViewMapping &view, I
                                        std::binary_search(hover_path->keys.begin(), hover_path->keys.end(), hover_frame) ||
                                            (hover_frame == 0 && motion_path_setup_key(doc, hover_path->target)),
                                        ImGui::GetIO().KeyAlt));
+  if (tool && path_edit && hover_path && hovered) {
+    g_path_dot_under = area.id;
+  }
   if (tool) {
     if (motion_path_edit_modals(C, area, view, dl, hovered, first, last, cache.paths)) {
       return;
@@ -3603,6 +3636,16 @@ static void pen_find_again(const Document &doc)
       return;
     }
     g_pen.curve = found;
+    /* All the pen put on it undone: it may run the other way again, or be a line the pen went on to after the one now
+     * begun. The next click goes by what is picked, as the first did. */
+    const auto added = [&](uint64_t id) { return !g_pen.had.contains(id); };
+    const std::vector<CurvePoint> &there = drawing.curves[size_t(found)].points;
+    if (std::any_of(g_pen.points.begin(), g_pen.points.end(), [&](const auto &p) { return added(p.first); }) &&
+        std::none_of(there.begin(), there.end(), [&](const CurvePoint &cp) { return added(drawing.points[size_t(cp.point)].id); }))
+    {
+      g_pen = {};
+      return;
+    }
   }
   if (g_pen.shape_id) {
     g_pen.shape = -1;
@@ -3898,7 +3941,7 @@ static const ToolInfo TOOLS[] = {
      "Draw notes and guides, never rendered.\nRight-click to pick the variant",
      "wm.tool_annotate"},
     {Tool::Draw, "Draw",
-     "Draw lines and fills, or erase them.\nRight-click to pick the kind",
+     "Draw lines and fills, or erase them.\nEsc while drawing drops the line.\nRight-click to pick the kind",
      "wm.tool_draw"},
     {Tool::Shape, "Shape",
      "Drag to draw a box or circle.\nRight-click to pick the shape",
@@ -4015,7 +4058,7 @@ static ToolState tool_state(Context &C, Tool tool)
     case Tool::TransformLayer:
       state.shown = active != nullptr;
       if (state.shown && transform_layers(*C.document).empty()) {
-        state.reason = "The layer is locked: unlock it in the Layers editor";
+        state.reason = transform_layers_refused(*C.document);
         return state;
       }
       break;
@@ -7691,13 +7734,21 @@ static bool pressure_curve_box(const char *id, float2 &a_handle, float2 &b_handl
   ImGui::InvisibleButton(id, ImVec2(size, size));
   const auto place = [&](float2 p) { return at + ImVec2(p.x, 1.0f - p.y) * size; };
   static float2 *dragged = nullptr;
+  static float2 was;
   bool changed = false;
   if (ImGui::IsItemActivated()) {
     const ImVec2 mouse = ImGui::GetIO().MousePos, to_a = mouse - place(a_handle), to_b = mouse - place(b_handle);
     const bool nearer_a = to_a.x * to_a.x + to_a.y * to_a.y <= to_b.x * to_b.x + to_b.y * to_b.y;
     dragged = nearer_a ? &a_handle : &b_handle;
+    was = *dragged;
   }
-  if (ImGui::IsItemActive() && (dragged == &a_handle || dragged == &b_handle)) {
+  const bool dragging = ImGui::IsItemActive() && (dragged == &a_handle || dragged == &b_handle);
+  if (dragging && ui_drag_let_go()) {
+    changed = !(was.x == dragged->x && was.y == dragged->y);
+    *dragged = was;
+    dragged = nullptr;
+  }
+  else if (dragging) {
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     const float2 to = {std::clamp((mouse.x - at.x) / size, 0.0f, 1.0f),
                        std::clamp(1.0f - (mouse.y - at.y) / size, 0.0f, 1.0f)};
@@ -9413,7 +9464,7 @@ static void header_draw(Area &area, Context &C, ImVec2 origin, float width)
     operator_call(C, "layer.mirror_x_set");
   }
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-    ImGui::SetTooltip("Mirror X, for this layer\nEdits and drawing mirror across the layer's vertical axis, and into _L / _R partners");
+    ImGui::SetTooltip("Mirror X, for this layer\nEdits and drawing mirror across the layer's vertical axis, and into _L / _R partners\nA posed limb that only goes along with its parent leaves its partner in its own pose");
   }
   ImGui::SameLine(0.0f, h * 0.6f);
   snap_buttons(C, ts, h, arrow_w);
@@ -9928,12 +9979,14 @@ static void modal_touch(Context &C, ModalLayers &layers)
 
 static void modal_mirror(Context &C, const ModalTransform &modal, ModalLayers &layers)
 {
+  std::map<uint64_t, std::vector<MirrorPair>> pairs;
   for (const ModalTransform::Item &item : modal.items) {
-    if (item.mirror_source < 0) {
-      continue;
+    if (item.mirror_source >= 0) {
+      pairs[item.layer].push_back({modal.items[item.mirror_source].point, item.point, true, false});
     }
-    const ModalTransform::Item &source = modal.items[item.mirror_source];
-    drawing_apply_mirror(layers[item.layer].first->drawing, {{source.point, item.point, true, false}});
+  }
+  for (const auto &[layer, of] : pairs) {
+    drawing_apply_mirror(layers[layer].first->drawing, of);
   }
   for (const ModalTransform::Item &item : modal.items) {
     if (item.curve < 0 || !item.direct || !layer_mirror_x_self(*C.document, item.layer)) {
@@ -11733,12 +11786,21 @@ static void pen_click(Context &C, Layer &layer, float2 mouse, float radius, bool
         count++;
       }
     }
-    const CurveEnd end = count == 1 ? drawing_curve_end_at(drawing, selected) : CurveEnd();
+    CurveEnd end = count == 1 ? drawing_curve_end_at(drawing, selected) : CurveEnd();
+    /* A line only begun, on another's end (the click that took it to a second point undone), goes on, not that other. */
+    for (int c = 0; end.curve >= 0 && c < int(drawing.curves.size()); c++) {
+      if (const Curve &begun = drawing.curves[size_t(c)]; begun.points.size() == 1 && begun.points[0].point == selected) {
+        end = {c, true};
+      }
+    }
     if (end.curve >= 0) {
       if (!end.at_end) {
         drawing_reverse_curve(drawing, end.curve);
       }
       g_pen = {layer.id, end.curve, -1};
+      for (const CurvePoint &cp : drawing.curves[size_t(end.curve)].points) {
+        g_pen.had.insert(drawing.points[size_t(cp.point)].id);
+      }
       drawing_pen_end_press(drawing, selected);
       /* Reuse an outline that covers the whole curve, so the new segment joins it. */
       for (size_t s = 0; s < drawing.shapes.size(); s++) {
@@ -11756,6 +11818,7 @@ static void pen_click(Context &C, Layer &layer, float2 mouse, float radius, bool
     Curve &curve = drawing.curves[g_pen.curve];
     /* Alt-click on the point just placed: sharp, or smooth again (found whether points snap or not). */
     if (alt && !curve.points.empty() && drawing_pick_point(drawing, mouse, radius) == curve.points.back().point) {
+      const PartnerMirror partners = layer_mirror_partners_begin(*C.document, {layer.id});
       CurvePoint &last = curve.points.back();
       const bool sharp = last.curvature >= CURVATURE_SMOOTH * 0.5f;
       last.curvature = sharp ? CURVATURE_PEAKED : CURVATURE_SMOOTH;
@@ -11763,6 +11826,16 @@ static void pen_click(Context &C, Layer &layer, float2 mouse, float radius, bool
       if (curve.points.size() >= 2) {
         curve.points[curve.points.size() - 2].handles_set = false;
       }
+      /* (Its mirror image too, both ends of the segment.) */
+      if (layer_mirror_x_self(*C.document, layer.id)) {
+        for (size_t k = curve.points.size() - std::min<size_t>(curve.points.size(), 2); k < curve.points.size(); k++) {
+          const int src = curve.points[k].point, dst = drawing_find_mirror_point(drawing, src, true, false);
+          if (dst >= 0) {
+            drawing_mirror_handles(drawing, src, dst, true, false);
+          }
+        }
+      }
+      layer_mirror_partners_end(*C.document, partners);
       g_drag.pen_no_step = true;
       push_undo(C, sharp ? "Sharp Point" : "Smooth Point");
       return;
@@ -11822,6 +11895,9 @@ static void pen_click(Context &C, Layer &layer, float2 mouse, float radius, bool
   curve.points.push_back({point});
   drawing.curves.push_back(curve);
   g_pen = {layer.id, int(drawing.curves.size()) - 1, -1};
+  if (snap >= 0) {
+    g_pen.had.insert(drawing.points[size_t(snap)].id);
+  }
   deselect_all(drawing);
   drawing.points[point].selected = true;
   g_drag.pen_point = snap >= 0 ? -1 : point;
@@ -13570,11 +13646,11 @@ static float &draw_adjust_value(ToolSettings &ts, bool sizing, bool on_screen, D
 
 /* Left by another tool, pen, mode or frame before a click settled it: put back, as Esc does (it would wait for the
  * tool's return, and take its first press). */
-static void draw_adjust_leave_check(Context &C, const Area &area)
+static void draw_adjust_leave_check(Context &C)
 {
   DrawAdjust &adjust = g_draw_adjust;
   ToolSettings &ts = C.wm->tool_settings;
-  if (!adjust.kind || adjust.area != area.id ||
+  if (!adjust.kind ||
       (adjust.frame >= ImGui::GetFrameCount() - 1 && adjust.mode == ts.draw_mode))
   {
     return;
@@ -13643,13 +13719,13 @@ static bool draw_adjust_input(Context &C, Area &area, float pixel, bool hovered,
   const ImVec2 text_size = ImGui::CalcTextSize(text), text_at = adjust.anchor - text_size * 0.5f;
   dl->AddRectFilled(text_at - ImVec2(6, 3), text_at + text_size + ImVec2(6, 3), ui_col(UiColor::LabelBack, 220), 4.0f);
   dl->AddText(text_at, ui_col(UiColor::CanvasInk), text);
-  if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+  if (ui_modal_clicked(ImGuiMouseButton_Left) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
     adjust.kind = 0;
     g_adjust_settled = ImGui::GetFrameCount();
   }
-  else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+  else if (ui_modal_clicked(ImGuiMouseButton_Right) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
     value = adjust.was;
-    g_right_click_spent |= ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    g_right_click_spent |= ui_modal_clicked(ImGuiMouseButton_Right);
     adjust.kind = 0;
     g_adjust_settled = ImGui::GetFrameCount();
   }
@@ -13753,6 +13829,7 @@ struct SculptState {
    * tenth as fast from where it was pressed. `was` comes back on Esc. */
   char adjust = 0;
   int adjust_area = 0;
+  int adjust_frame = 0; /* The UI frame it last had the mouse on. */
   ImVec2 anchor;
   float base_x = 0.0f;
   bool slow = false;
@@ -13787,6 +13864,7 @@ static void sculpt_input(Context &C, Area &area, const ViewMapping &view, bool h
   adjust_request_done(wm.sculpt_adjust_request, area.id);
   hovered = hovered && !adjust_elsewhere(g_sculpt.adjust, g_sculpt.adjust_area, area.id);
   if (g_sculpt.adjust && g_sculpt.adjust_area == area.id) {
+    g_sculpt.adjust_frame = ImGui::GetFrameCount();
     const float reach = adjust_reach(g_sculpt.base_x, g_sculpt.slow, g_sculpt.slow_x, g_sculpt.slow_reach);
     char text[64];
     if (g_sculpt.adjust == 'R') {
@@ -13815,14 +13893,14 @@ static void sculpt_input(Context &C, Area &area, const ViewMapping &view, bool h
     }
     dl->AddText(g_sculpt.anchor + ImVec2(-ImGui::CalcTextSize(text).x * 0.5f, -ImGui::GetFontSize() * 0.5f),
                 ui_col(UiColor::CanvasInk), text);
-    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+    if (ui_modal_clicked(ImGuiMouseButton_Left) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
       g_sculpt.adjust = 0;
       g_adjust_settled = ImGui::GetFrameCount();
     }
-    else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    else if (ui_modal_clicked(ImGuiMouseButton_Right) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
       (g_sculpt.adjust == 'R' ? ts.sculpt_radius : g_sculpt.adjust == 'D' ? ts.sculpt_resolution : ts.sculpt_strength) =
           g_sculpt.was;
-      g_right_click_spent |= ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+      g_right_click_spent |= ui_modal_clicked(ImGuiMouseButton_Right);
       g_sculpt.adjust = 0;
       g_adjust_settled = ImGui::GetFrameCount();
     }
@@ -14001,6 +14079,7 @@ static struct {
   /* F ('R') and Shift F ('S'). */
   char adjust = 0;
   int adjust_area = 0;
+  int adjust_frame = 0; /* The UI frame it last had the mouse on. */
   ImVec2 anchor;
   float was = 0.0f, base_x = 0.0f, slow_x = 0.0f, slow_reach = 0.0f;
   bool slow = false;
@@ -14091,6 +14170,7 @@ static void raster_sculpt_header(Context &C)
   }
   ui_popover_under(at.x, at.y + h + 2.0f, 0.0f);
   if (ImGui::BeginPopup("##warp_falloff_menu")) {
+    ui_popup_is_menu();
     ui_popover_fit();
     ui_popover_escape();
     const float row_h = ImGui::GetFrameHeight();
@@ -14242,6 +14322,7 @@ static void raster_sculpt_input(Context &C, Area &area, const ViewMapping &view,
   adjust_request_done(wm.sculpt_adjust_request, area.id);
   hovered = hovered && !adjust_elsewhere(g_warp.adjust, g_warp.adjust_area, area.id);
   if (g_warp.adjust && g_warp.adjust_area == area.id) {
+    g_warp.adjust_frame = ImGui::GetFrameCount();
     const float reach = adjust_reach(g_warp.base_x, g_warp.slow, g_warp.slow_x, g_warp.slow_reach);
     char text[64];
     if (g_warp.adjust == 'R') {
@@ -14258,13 +14339,13 @@ static void raster_sculpt_input(Context &C, Area &area, const ViewMapping &view,
     }
     dl->AddText(g_warp.anchor + ImVec2(-ImGui::CalcTextSize(text).x * 0.5f, -ImGui::GetFontSize() * 0.5f),
                 ui_col(UiColor::CanvasInk), text);
-    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+    if (ui_modal_clicked(ImGuiMouseButton_Left) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
       g_warp.adjust = 0;
       g_adjust_settled = ImGui::GetFrameCount();
     }
-    else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    else if (ui_modal_clicked(ImGuiMouseButton_Right) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
       (g_warp.adjust == 'R' ? ts.warp_radius : ts.warp_pressure) = g_warp.was;
-      g_right_click_spent |= ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+      g_right_click_spent |= ui_modal_clicked(ImGuiMouseButton_Right);
       g_warp.adjust = 0;
       g_adjust_settled = ImGui::GetFrameCount();
     }
@@ -14814,6 +14895,8 @@ struct BoneModal {
     BoneCounter counter;
   };
   std::vector<Also> also;
+  /* The bone layers inside with bones hung from them: their pinned points, and with Move Without Children those bones. */
+  HungChildrenKeep hung;
   /* Points picked with the bones (A picks the drawings' edited with them too): where they showed as the move began,
    * moved after the bones each update (points_with_bones_apply); `with_points` false: none. */
   ModalTransform points;
@@ -14912,7 +14995,7 @@ static std::vector<ShapeLoop> custom_shape_loops(const Document &doc, const Bone
   if (!source || source->type != LayerType::Vector) {
     return {};
   }
-  const VectorDrawing drawing = layer_setup_drawing(doc, *source, false);
+  const VectorDrawing drawing = layer_setup_drawing_placed(doc, *source, false);
   const Transform2D map = sb.moved * layer_setup_world_transform(doc, source->id);
   std::vector<ShapeLoop> loops;
   for (const Shape &shape : drawing.shapes) {
@@ -15898,7 +15981,11 @@ static const char *layers_transform_name(char mode, bool several)
 static void layer_keep_point(Layer &layer, const Transform2D &parent, float2 local, float2 target)
 {
   const Transform2D now = parent * layer.local_transform();
-  layer.position = layer.position + parent.inverted().apply_vector(target - now.apply(local));
+  const float2 at = now.apply(local), off = target - at;
+  /* (Off by rounding alone, it is where it was: moved by that, its Location would be keyed with its turn.) */
+  if (length(off) > 1e-6f * std::max({1.0f, length(at), length(float2(parent.tx, parent.ty))})) {
+    layer.position = layer.position + parent.inverted().apply_vector(off);
+  }
 }
 
 /* Sets `layer`'s Location, Scale and Shear to make its local transform `t`, its Rotation kept as it is (so a
@@ -15973,7 +16060,9 @@ static bool layer_modal_start(Context &C, Area &area, char kind, float2 mouse_do
   if (whole) {
     layer = layers.empty() ? nullptr : layer_find(doc, layers.front());
   }
-  if (!layer || !(whole || layer->is_media() || layer->is_text()) || layer->locked || kind == 'E') {
+  if (!layer || !(whole || layer->is_media() || layer->is_text()) || layer->locked || reference_place_unseen(doc, *layer) ||
+      kind == 'E')
+  {
     return false;
   }
   LayerModal modal;
@@ -16458,30 +16547,38 @@ static Transform2D picked_bones_shown(const Document &doc, const Layer &armature
 
 /* Whether something picked carries bone layer `inner` whole, in the bone layers up to `outer`: it comes along then, as a
  * picked bone's child does, and moving its own bones as well would count twice. */
-static bool carried_by_picked(Document &doc, const Layer &inner, uint64_t outer)
+static bool carried_by_picked(Document &doc, const Layer &inner, uint64_t outer, bool children_stay)
 {
+  if (doc.frame_current == 0) {
+    /* (At rest a layer stays where it is, whatever the bone it follows does.) */
+    return false;
+  }
   for (const Layer *l = &inner; l && l->id != outer; l = layer_parent(doc, l->id)) {
     const Layer *rig = l->followed_bone() != 0 ? layer_armature(doc, l->id) : nullptr;
-    for (const Bone *b = rig ? bone_find(*rig, l->followed_bone()) : nullptr; b; b = bone_find(*rig, b->parent)) {
-      if (b->selected || b->select_head || b->select_tail) {
-        return true;
-      }
+    if (rig && bone_moves_along(*rig, bone_find(*rig, l->followed_bone()), children_stay)) {
+      return true;
     }
   }
   return false;
 }
 
 /* The bone layers G, R and S move working in `armature`: it and the bone layers of its family inside it that have bones
- * picked (armature_and_inside), its own first. */
-static std::vector<Layer *> bones_moving(Document &doc, const Layer &armature)
+ * picked (armature_and_inside), its own first. `children_stay`: with Move Without Children. `resizing` (S): on frame 0 every picked end spreads from the middle
+ * itself, none carried along. */
+static std::vector<Layer *> bones_moving(Document &doc, const Layer &armature, bool children_stay = false, bool resizing = false)
 {
   std::vector<Layer *> moving;
   for (Layer *l : armature_and_inside(doc, armature.id)) {
-    if (armature_any_picked(*l) && !carried_by_picked(doc, *l, armature.id)) {
+    if (armature_any_picked(*l) && !carried_by_picked(doc, *l, armature.id, children_stay)) {
       moving.push_back(l);
     }
   }
-  bones_mark_carried(doc, moving);
+  bones_mark_carried(doc, moving, children_stay);
+  for (Layer *l : resizing && doc.frame_current == 0 ? moving : std::vector<Layer *>()) {
+    for (Bone &b : l->bones) {
+      b.outer_carried = false;
+    }
+  }
   return moving;
 }
 
@@ -16584,6 +16681,16 @@ static bool bones_move_refused(const Document &doc)
   return true;
 }
 
+/* What the move keeps in the bone layers inside the ones moving, as `doc` has them. */
+static HungChildrenKeep bone_modal_hung(const Document &doc, const BoneModal &modal)
+{
+  std::vector<uint64_t> moving = {modal.armature};
+  for (const BoneModal::Also &also : modal.also) {
+    moving.push_back(also.armature);
+  }
+  return HungChildrenKeep(doc, moving);
+}
+
 static bool bone_modal_start(Context &C, Area &area, char kind, float2 mouse_document)
 {
   Document &doc = *C.document;
@@ -16591,7 +16698,7 @@ static bool bone_modal_start(Context &C, Area &area, char kind, float2 mouse_doc
   if (!active || !active->is_bone_layer() || kind == 'E') {
     return false;
   }
-  const std::vector<Layer *> moving = bones_moving(doc, *active);
+  const std::vector<Layer *> moving = bones_moving(doc, *active, doc.frame_current != 0 && move_without_children_on(doc), kind == 'S');
   if (moving.empty()) {
     return false;
   }
@@ -16636,6 +16743,7 @@ static bool bone_modal_start(Context &C, Area &area, char kind, float2 mouse_doc
   if (!modal.setup_frame && move_only_bones_on(doc)) {
     modal.counter = bone_counter_capture(doc, armature->id);
   }
+  modal.hung = bone_modal_hung(doc, modal);
   modal.with_points = points_with_bones_capture(C, kind, modal.points, true);
   modal.points_pivot = modal.pivot;
   modal.start_mouse = mouse_document;
@@ -16769,7 +16877,13 @@ static void controllers_setup_follow(Layer &armature, const std::vector<Bone> &o
   }
 }
 
-/* After each update has moved the bones: children kept, mirrors, controllers' setup, action bone actions played
+/* Move Without Children in the move going on: each update's moves put back what hangs from the bones moved. */
+static bool bone_modal_children_stay(const Context &C)
+{
+  return !g_bone_modal.setup_frame && move_without_children_on(*C.document);
+}
+
+/* After each update has moved the bones: mirrors, controllers' setup, action bone actions played
  * again, Move Only Bones and the points picked with the bones moved, and what changed marked. */
 static void bone_modal_follow(Context &C, Layer &armature, float2 delta, float degrees, float factor)
 {
@@ -16781,22 +16895,27 @@ static void bone_modal_follow(Context &C, Layer &armature, float2 delta, float d
       }
     }
   };
-  const bool children_stay = !g_bone_modal.setup_frame && move_without_children_on(*C.document);
-  if (children_stay) {
-    armature_keep_children(armature, g_bone_modal.bones, false);
-    for_also([](Layer &l, BoneModal::Also &also) { armature_keep_children(l, also.bones, false); });
-  }
+  const bool children_stay = bone_modal_children_stay(C);
+  /* (Alt on one bone: what hangs from the one it stretches.) */
+  const Bone *dragged = bm.kind == 'D' && bm.stretch ? bone_find(armature, bm.drag_bone) : nullptr;
+  const uint64_t stays = dragged ? armature_bone_drag_stays(armature, size_t(dragged - armature.bones.data()), bm.drag_part) : 0;
   if (armature.mirror_x) {
-    armature_mirror_edits(armature, g_bone_modal.bones, g_bone_modal.setup_frame, children_stay);
+    armature_mirror_edits(armature, g_bone_modal.bones, g_bone_modal.setup_frame, children_stay, bm.stretch, stays);
   }
   for_also([&](Layer &l, BoneModal::Also &also) {
     if (l.mirror_x) {
-      armature_mirror_edits(l, also.bones, bm.setup_frame, children_stay);
+      armature_mirror_edits(l, also.bones, bm.setup_frame, children_stay, bm.stretch);
     }
   });
+  if (!bm.setup_frame) {
+    bm.hung.put_back(*C.document, children_stay, bm.stretch, false, stays);
+    bm.hung.show_let_go(*C.document);
+  }
   if (bm.setup_frame) {
     controllers_setup_follow(armature, g_bone_modal.bones);
     for_also([](Layer &l, BoneModal::Also &also) { controllers_setup_follow(l, also.bones); });
+    bm.hung.put_back_setup(*C.document);
+    bm.hung.each([&](uint64_t id, const std::vector<Bone> &was) { controllers_setup_follow(*layer_find(*C.document, id), was); });
   }
   /* Each update starts the bones again from how they were, which undoes what action bone actions did to
    * the bones they drive: play them again from the bones as they are now, so an action bone being
@@ -16832,10 +16951,13 @@ static void bone_modal_grab(Context &C, Layer &armature, float2 delta, bool alt)
 {
   BoneModal &bm = g_bone_modal;
   bm.stretch = alt && !bm.setup_frame;
-  armature_grab_selected(armature, bm.bones, bm.to_armature.apply_vector(delta), bm.setup_frame, bm.stretch);
+  const bool children_stay = bone_modal_children_stay(C);
+  armature_grab_selected(armature, bm.bones, bm.to_armature.apply_vector(delta), bm.setup_frame, bm.stretch, children_stay,
+                         g_bone_modal.hung.before_hold(armature.id));
   for (BoneModal::Also &also : bm.also) {
     if (Layer *l = layer_find(*C.document, also.armature)) {
-      armature_grab_selected(*l, also.bones, also.to_armature.apply_vector(delta), bm.setup_frame, bm.stretch);
+      armature_grab_selected(*l, also.bones, also.to_armature.apply_vector(delta), bm.setup_frame, bm.stretch, children_stay,
+                             g_bone_modal.hung.before_hold(l->id));
     }
   }
 }
@@ -16846,18 +16968,29 @@ static void bone_modal_rotate(Context &C, Layer &armature, float degrees)
 {
   const BoneModal &bm = g_bone_modal;
   const float turn = degrees * PI / 180.0f;
-  armature_rotate_selected(armature, bm.bones, turn * turn_sense(bm.to_armature), bm.setup_frame);
+  const bool children_stay = bone_modal_children_stay(C);
+  armature_rotate_selected(armature, bm.bones, turn * turn_sense(bm.to_armature), bm.setup_frame, children_stay,
+                           g_bone_modal.hung.before_hold(armature.id));
   for (const BoneModal::Also &also : bm.also) {
     if (Layer *l = layer_find(*C.document, also.armature)) {
-      armature_rotate_selected(*l, also.bones, turn * turn_sense(also.to_armature), bm.setup_frame);
+      armature_rotate_selected(*l, also.bones, turn * turn_sense(also.to_armature), bm.setup_frame, children_stay,
+                               g_bone_modal.hung.before_hold(l->id));
     }
   }
 }
 
-static void bone_modal_drag(Layer &armature, float2 mouse, bool alt);
+static void bone_modal_drag(const Context &C, Layer &armature, float2 mouse, bool alt);
+
+/* A drag's bones are held on their pins as the operator it ends in holds them: with Auto Keying off, or on for keys already
+ * there alone, without the keys that hold them otherwise. */
+static bool drag_makes_no_key(const Document &doc)
+{
+  return doc.frame_current != 0 && (!doc.auto_key || doc.auto_key_mode == AutoKeyMode::Replace);
+}
 
 static std::string bone_modal_update(Context &C, const ViewMapping &view)
 {
+  const IKUnkeyedScope unkeyed(drag_makes_no_key(*C.document));
   Layer *armature = layer_find(*C.document, g_bone_modal.armature);
   if (!armature) {
     bone_modal_end(C, false);
@@ -16919,7 +17052,7 @@ static std::string bone_modal_update(Context &C, const ViewMapping &view)
   };
   if (g_bone_modal.kind == 'D') {
     delta = mouse - g_bone_modal.start_mouse;
-    bone_modal_drag(*armature, mouse, io.KeyAlt);
+    bone_modal_drag(C, *armature, mouse, io.KeyAlt);
     std::snprintf(text, sizeof(text), "Drag Bone%s", bm.stretch ? "  stretching" : "");
   }
   else if (g_bone_modal.kind == 'G') {
@@ -16972,9 +17105,13 @@ static std::string bone_modal_update(Context &C, const ViewMapping &view)
     if (num.any()) {
       factor = num.value(0, 1.0f);
     }
-    armature_scale_selected(*armature, g_bone_modal.bones, factor, bm.setup_frame, bm.axis, bm.squash);
+    const bool children_stay = bone_modal_children_stay(C);
+    const float2 about = bm.to_armature.apply(bm.pivot);
+    armature_scale_selected(*armature, g_bone_modal.bones, factor, bm.setup_frame, bm.axis, bm.squash, children_stay,
+                            bm.also.empty() ? nullptr : &about);
     for_also([&](Layer &l, BoneModal::Also &also) {
-      armature_scale_selected(l, also.bones, factor, bm.setup_frame, bm.axis, bm.squash);
+      const float2 also_about = also.to_armature.apply(bm.pivot);
+      armature_scale_selected(l, also.bones, factor, bm.setup_frame, bm.axis, bm.squash, children_stay, &also_about);
     });
     std::snprintf(text, sizeof(text), "%s  %s%s",
                   bm.setup_frame ? "Resize Bones" : bm.squash ? "Squash & Stretch" : "Scale Bones",
@@ -17174,12 +17311,13 @@ static bool bone_press_drag_begin(Context &C, Area &area, Layer &armature, const
     bm.drag_bone = press->layer->bones[press->index].id;
     bm.drag_part = *press->part;
     bm.to_armature = bone_drag_to_layer(*C.document, *press->layer, press->index);
+    bm.hung = bone_modal_hung(*C.document, bm);
   }
   return true;
 }
 
 /* A bone drag's update: the bone dragged from the press to `mouse` (document space), Alt stretching. */
-static void bone_modal_drag(Layer &armature, float2 mouse, bool alt)
+static void bone_modal_drag(const Context &C, Layer &armature, float2 mouse, bool alt)
 {
   BoneModal &bm = g_bone_modal;
   bm.stretch = alt;
@@ -17188,7 +17326,8 @@ static void bone_modal_drag(Layer &armature, float2 mouse, bool alt)
     return;
   }
   armature_bone_drag(armature, bm.bones, size_t(bone - armature.bones.data()), bm.drag_part,
-                     bm.to_armature.apply(bm.start_mouse), bm.to_armature.apply(mouse), alt);
+                     bm.to_armature.apply(bm.start_mouse), bm.to_armature.apply(mouse), alt,
+                     bone_modal_children_stay(C));
 }
 
 bool bone_press_test(Context &C, float2 at, float zoom, bool transform_tool, bool shift)
@@ -17234,9 +17373,10 @@ bool bone_drag_update_test(Context &C, float2 to, bool alt)
   if (!armature) {
     return false;
   }
+  const IKUnkeyedScope unkeyed(drag_makes_no_key(*C.document));
   const float2 delta = to - g_bone_modal.start_mouse;
   if (g_bone_modal.kind == 'D') {
-    bone_modal_drag(*armature, to, alt);
+    bone_modal_drag(C, *armature, to, alt);
   }
   else {
     bone_modal_grab(C, *armature, delta, alt);
@@ -17273,6 +17413,7 @@ bool bone_rotate_drag_update_test(Context &C, float degrees)
   if (!armature) {
     return false;
   }
+  const IKUnkeyedScope unkeyed(drag_makes_no_key(*C.document));
   bone_modal_rotate(C, *armature, degrees);
   bone_modal_follow(C, *armature, float2(), degrees, 1.0f);
   return true;
@@ -17707,15 +17848,11 @@ struct CageSession {
   /* The document put back as it was before the first drag, on the frame and with the view it is seen with now. */
   static void put_back(Document &doc, const Document &from)
   {
-    const int at_frame = doc.frame_current;
-    const ViewportOverlays overlays = doc.overlays;
-    const ViewportShading shading = doc.shading;
+    ViewState view = view_state_get(doc);
     GizmoBoxes boxes = doc.gizmo_boxes;
     document_restore(doc, Document(from));
     doc.gizmo_boxes = std::move(boxes);
-    doc.frame_current = at_frame;
-    doc.overlays = overlays;
-    doc.shading = shading;
+    view_state_restore(doc, view);
   }
   void keep(const Context &C, uint64_t at_layer, uint64_t at_selection, const GizmoCage &bent, float at_axes)
   {
@@ -17911,6 +18048,8 @@ struct BoneGizmo {
   BoxDrag box;
   /* Move Only Bones while dragging (empty: off). */
   BoneCounter counter;
+  /* The bones hung from its own in the bone layers inside, which the box leaves where they are (posing). */
+  HungChildrenKeep hung;
   /* Scale handle: 0-3 corners (bottom-left, top-left, top-right, bottom-right), 4-7 sides (left,
    * right, top, bottom). For a Cage drag, what of Warp's grid (see gizmo_cage_hit). */
   int handle = 0;
@@ -18306,6 +18445,7 @@ static int gizmo_flip_buttons()
     {
       clicked = vertical ? 1 : 0;
     }
+    color_picker_place_add(vertical ? "flip:vertical" : "flip:horizontal", ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
       ImGui::SetTooltip(vertical ? "Flip Vertical: top to bottom, about the pivot"
                                  : "Flip Horizontal: left to right, about the pivot");
@@ -18567,7 +18707,7 @@ static float gizmo_orient_angle(BoxDrag &box, float &turned, float start, float2
 }
 
 /* The readout by the cursor for a drag. */
-static std::string gizmo_live_text(GizmoMode mode, bool distort, const GizmoLive &live)
+static std::string gizmo_live_text(GizmoMode mode, bool distort, const GizmoLive &live, float turn_sign = 1.0f)
 {
   char text[96] = "";
   switch (mode) {
@@ -18575,7 +18715,7 @@ static std::string gizmo_live_text(GizmoMode mode, bool distort, const GizmoLive
       std::snprintf(text, sizeof(text), "X %.3f  Y %.3f", live.offset.x, live.offset.y);
       break;
     case GizmoMode::Rotate:
-      std::snprintf(text, sizeof(text), "%.1f\xC2\xB0", live.degrees);
+      std::snprintf(text, sizeof(text), "%.1f\xC2\xB0", live.degrees * turn_sign);
       break;
     case GizmoMode::Scale:
       if (distort) {
@@ -18873,6 +19013,7 @@ static void transform_bones_input(Context &C, Area &area, Layer &armature, const
         }
       }
       g.bones = armature.bones;
+      g.hung = !gizmo_moving(mode) ? HungChildrenKeep() : HungChildrenKeep(doc, {armature.id});
       g.counter = {};
       if (!setup && move_only_bones_on(doc) && mode != GizmoMode::Select && mode != GizmoMode::Pivot) {
         g.counter = bone_counter_capture(doc, armature.id);
@@ -18883,6 +19024,7 @@ static void transform_bones_input(Context &C, Area &area, Layer &armature, const
     if (g.capture) {
       g.capture = false;
       g.bones = armature.bones;
+      g.hung = HungChildrenKeep(doc, {armature.id});
       g.counter = {};
       if (!setup && move_only_bones_on(doc)) {
         g.counter = bone_counter_capture(doc, armature.id);
@@ -19010,6 +19152,7 @@ static void transform_bones_input(Context &C, Area &area, Layer &armature, const
           rest_of_frame();
           return;
         }
+        const IKUnkeyedScope unkeyed(drag_makes_no_key(doc));
         if (g.mode == GizmoMode::Cage) {
           g.cage_now = gizmo_cage_dragged(g.cage_start, g.handle, g.grab, mouse - g.start);
           const GizmoCage &warp = g.cage_now;
@@ -19058,6 +19201,13 @@ static void transform_bones_input(Context &C, Area &area, Layer &armature, const
         if (armature.mirror_x) {
           /* (The box leaves what hangs from the picked bones where it is.) */
           armature_mirror_edits(armature, g.bones, setup, true);
+        }
+        if (setup) {
+          g.hung.put_back_setup(doc);
+        }
+        else {
+          g.hung.put_back(doc, true, false, false);
+          g.hung.show_let_go(doc);
         }
         if (!g.counter.layers.empty()) {
           animation_refresh_action_bones(doc);
@@ -19128,6 +19278,7 @@ static void transform_bones_input(Context &C, Area &area, Layer &armature, const
             /* Scaled along a turned box's axes: no Transform Bones scale says that, so as the box's corners
              * where the drag took them (exactly: the map is affine). */
             armature.bones = g.bones;
+            g.hung.take_back(doc);
             bone_counter_restore(doc, g.counter);
             GizmoCage out;
             out.reset(lo0, hi0, 1);
@@ -19138,6 +19289,7 @@ static void transform_bones_input(Context &C, Area &area, Layer &armature, const
           }
           else {
             armature.bones = g.bones;
+            g.hung.take_back(doc);
             bone_counter_restore(doc, g.counter);
             float2 origin, live_pivot;
             GizmoLive again;
@@ -19286,6 +19438,12 @@ static bool point_gizmo_busy()
 static Transform2D point_gizmo_space(const Document &doc)
 {
   return doc.active_layer ? layer_world_transform(doc, doc.active_layer) : Transform2D();
+}
+
+/* -1 where that space is mirrored: a turn in it goes the other way on the canvas, which mesh.transform_selected goes by. */
+static float point_gizmo_turn_sign(const Document &doc)
+{
+  return doc.active_layer ? layer_turn_sign(doc, doc.active_layer) : 1.0f;
 }
 
 /* Where the selected points and handles picked on their own are shown, in the gizmo's space. */
@@ -19505,7 +19663,8 @@ void points_transform_preview(Context &C, float2 pivot, float2 move, float2 scal
   static Area area;
   ModalTransform moving;
   if (modal_collect(C, area, 'G', {}, moving, false)) {
-    point_gizmo_place(C, moving, point_gizmo_space(*C.document), map_about(pivot, move, scale, degrees * PI / 180.0f));
+    point_gizmo_place(C, moving, point_gizmo_space(*C.document),
+                      map_about(pivot, move, scale, degrees * point_gizmo_turn_sign(*C.document) * PI / 180.0f));
   }
 }
 
@@ -19621,8 +19780,11 @@ static OpStatus bones_transform_exec(Context &C, char kind)
   if (!active || !active->is_bone_layer()) {
     return OpStatus::Cancelled;
   }
+  const bool setup = doc.frame_current == 0;
+  /* On the setup frame bones move without their children anyway, as in an edit mode. */
+  const bool without_children = kind != 'T' && kind != 'C' && !setup && op_arg_bool(C, "without_children");
   /* G, R and S take in the sub bone groups inside it; the Transform Bones tool's box is around the active one's. */
-  std::vector<Layer *> moving = bones_moving(doc, *active);
+  std::vector<Layer *> moving = bones_moving(doc, *active, without_children, kind == 'S');
   if (kind == 'T' || kind == 'C') {
     moving.clear();
     if (armature_any_picked(*active)) {
@@ -19651,7 +19813,6 @@ static OpStatus bones_transform_exec(Context &C, char kind)
   if (moving.empty()) {
     return OpStatus::Cancelled;
   }
-  const bool setup = doc.frame_current == 0;
   GizmoCage cage;
   if (kind == 'C' && !cage_from_args(C, cage)) {
     return OpStatus::Cancelled;
@@ -19672,8 +19833,6 @@ static OpStatus bones_transform_exec(Context &C, char kind)
   if (by_nothing) {
     return OpStatus::Finished;
   }
-  /* On the setup frame bones move without their children anyway, as in an edit mode. */
-  const bool without_children = kind != 'T' && kind != 'C' && !setup && op_arg_bool(C, "without_children");
   struct Moved {
     Layer *armature;
     std::vector<Bone> start;
@@ -19693,15 +19852,26 @@ static OpStatus bones_transform_exec(Context &C, char kind)
   /* Points picked with the bones move with them (after them, below). */
   ModalTransform points;
   const bool with_points = points_with_bones_capture(C, kind, points, true);
-  const float2 pivot = with_points ? bones_moving_middle(doc, moving, setup) : float2();
+  const float2 pivot = with_points || moving.size() > 1 ? bones_moving_middle(doc, moving, setup) : float2();
   if (with_points) {
     for (const Layer &l : points.snapshot.layers) {
       moved_ids.push_back(l.id);
     }
   }
+  HungChildrenKeep hung(doc, moved_ids);
+  if (setup) {
+    /* (Their setup changes too, for Keep Poses.) */
+    for (const uint64_t inside : hung.layers()) {
+      moved_ids.push_back(inside);
+    }
+  }
+  const IKUnkeyedScope unkeyed(!doc.auto_key || doc.auto_key_mode == AutoKeyMode::Replace);
   const SetupSnapshot kept = keep_poses_begin(C, moved_ids);
   const float2 move(op_arg_float(C, "move_x", 0.0f), op_arg_float(C, "move_y", 0.0f));
   const float degrees = op_arg_float(C, "angle", 0.0f);
+  const uint64_t stays = kind == 'D' && op_arg_bool(C, "stretch") ?
+                             armature_bone_drag_stays(*moved.front().armature, drag_index, drag_part) :
+                             0;
   for (const Moved &m : moved) {
     Layer *armature = m.armature;
     const std::vector<Bone> &start = m.start;
@@ -19710,25 +19880,28 @@ static OpStatus bones_transform_exec(Context &C, char kind)
       const float2 press(op_arg_float(C, "x", 0.0f), op_arg_float(C, "y", 0.0f));
       const float2 to(op_arg_float(C, "to_x", 0.0f), op_arg_float(C, "to_y", 0.0f));
       armature_bone_drag(*armature, start, drag_index, drag_part, to_layer.apply(press), to_layer.apply(to),
-                         op_arg_bool(C, "stretch"));
+                         op_arg_bool(C, "stretch"), without_children);
       C.undo_name = "Drag Bone";
     }
     else if (kind == 'G') {
-      armature_grab_selected(*armature, start, m.to_armature.apply_vector(move), setup, op_arg_bool(C, "stretch"));
+      armature_grab_selected(*armature, start, m.to_armature.apply_vector(move), setup, op_arg_bool(C, "stretch"),
+                             without_children, hung.before_hold(armature->id));
       if (op_arg_bool(C, "knob_snap")) {
         armature_snap_knobs(*armature);
       }
     }
     else if (kind == 'R') {
-      armature_rotate_selected(*armature, start, degrees * PI / 180.0f * turn_sense(m.to_armature), setup);
+      armature_rotate_selected(*armature, start, degrees * PI / 180.0f * turn_sense(m.to_armature), setup, without_children,
+                               hung.before_hold(armature->id));
     }
     else if (kind == 'S') {
       const int axis = std::clamp(op_arg_int(C, "axis", 0), 0, 2);
       const bool squash = op_arg_bool(C, "squash") && !setup;
       /* Held to its option's range: by ten thousand each drawing's deform work took seconds, by INT_MAX it never
        * ended. */
+      const float2 about = m.to_armature.apply(pivot);
       armature_scale_selected(*armature, start, std::clamp(op_arg_float(C, "scale", 1.0f), -1e3f, 1e3f), setup, axis,
-                              squash);
+                              squash, without_children, moved.size() > 1 ? &about : nullptr);
       C.undo_name = setup ? "Resize Bones" : squash ? "Squash & Stretch" : "Scale Bones";
     }
     else if (kind == 'C') {
@@ -19744,12 +19917,18 @@ static OpStatus bones_transform_exec(Context &C, char kind)
       const float2 scale(op_arg_float(C, "scale_x", 1.0f), op_arg_float(C, "scale_y", 1.0f));
       armature_map_selected(*armature, start, map_about(origin, move, scale, degrees * PI / 180.0f), setup);
     }
-    if (without_children) {
-      armature_keep_children(*armature, start, setup);
-    }
     if (armature->mirror_x) {
-      armature_mirror_edits(*armature, start, setup, without_children || kind == 'C' || kind == 'T');
+      armature_mirror_edits(*armature, start, setup, without_children || kind == 'C' || kind == 'T',
+                            (kind == 'G' || kind == 'D') && op_arg_bool(C, "stretch"), stays);
     }
+  }
+  /* (The box leaves what hangs from the picked bones where it is, as in their own bone layer.) */
+  const bool stretch = (kind == 'G' || kind == 'D') && op_arg_bool(C, "stretch");
+  if (setup) {
+    hung.put_back_setup(doc);
+  }
+  else {
+    hung.put_back(doc, without_children || kind == 'T' || kind == 'C', stretch, doc.auto_key, stays);
   }
   animation_refresh_action_bones(doc);
   for (const Moved &m : moved) {
@@ -19840,6 +20019,12 @@ static OpStatus bones_clear_exec(Context &C, int kind)
       counters.push_back(bone_counter_capture(doc, armature->id));
     }
   }
+  std::vector<uint64_t> clearing_ids;
+  for (const Layer *armature : clearing) {
+    clearing_ids.push_back(armature->id);
+  }
+  HungChildrenKeep hung(doc, clearing_ids);
+  const IKUnkeyedScope unkeyed(!doc.auto_key || doc.auto_key_mode == AutoKeyMode::Replace);
   bool any = false;
   for (Layer *armature : clearing) {
     const std::vector<Bone> start = armature->bones;
@@ -19853,6 +20038,12 @@ static OpStatus bones_clear_exec(Context &C, int kind)
       Bone &b = armature->bones[i];
       const Bone &was = start[i];
       if (kind == 0) {
+        /* (Clearing nothing it stays to the last bit: there and back through its Transform an arm that isn't picked came out a
+         * hair off, which read as moved by hand, and its hand wasn't held on its pin.) */
+        if (distance(b.position, was.position) < 1e-6f) {
+          b.position = was.position;
+          continue;
+        }
         const float2 from = bone_transform_from_position(was, was.position);
         const float2 to = bone_transform_from_position(b, b.position);
         const float2 t(along_x ? from.x + (to.x - from.x) * amount : from.x,
@@ -19866,15 +20057,15 @@ static OpStatus bones_clear_exec(Context &C, int kind)
         b.scale = was.scale + (b.scale - was.scale) * amount;
       }
     }
-    if (without_children) {
-      armature_keep_children(*armature, start, false);
-    }
+    const std::vector<bool> put_back =
+        without_children ? armature_keep_children(*armature, start, false) : std::vector<bool>();
     /* Pinned points: a chain cleared of its scale reaches back to its pin; those left alone hold. */
-    armature_ik_clear_hold(*armature, start, kind == 2);
+    armature_ik_clear_hold(*armature, start, kind == 2, put_back);
   }
   if (!any) {
     return OpStatus::Cancelled;
   }
+  hung.put_back(doc, without_children, false, doc.auto_key);
   animation_refresh_action_bones(doc);
   for (const BoneCounter &counter : counters) {
     if (!counter.layers.empty()) {
@@ -19976,7 +20167,8 @@ static SnapSelection snap_selection(Context &C)
   }
   /* A Media or text layer (or any, with Transform Layer, and those picked with it): the layers themselves. */
   if (whole ? !transform_layers(*C.document).empty()
-            : active && (active->is_media() || active->is_text()) && !active->locked)
+            : active && (active->is_media() || active->is_text()) && !active->locked &&
+                  !reference_place_unseen(*C.document, *active))
   {
     return SnapSelection::Media;
   }
@@ -20152,10 +20344,16 @@ static bool snap_bone_joints_to(Context &C, const std::function<float2(float2)> 
   const Transform2D shown = layer_world_transform(doc, active->id);
   const Transform2D back = shown.inverted();
   const std::vector<Bone> start = active->bones;
-  const SetupSnapshot kept = keep_poses_begin(C, {active->id});
+  HungChildrenKeep hung(doc, {active->id});
+  std::vector<uint64_t> changing = hung.layers();
+  changing.push_back(active->id);
+  const SetupSnapshot kept = keep_poses_begin(C, changing);
   const bool moved = armature_snap_joints(*active, [&](float2 p) { return back.apply(target(shown.apply(p))); });
   if (moved && active->mirror_x) {
     armature_mirror_edits(*active, start, true);
+  }
+  if (moved) {
+    hung.put_back_setup(doc);
   }
   animation_refresh_action_bones(doc);
   keep_poses_end(C, kept);
@@ -21073,7 +21271,7 @@ static void primitive_operators_register()
     ot.idname = "mesh.primitive_line_add";
     ot.name = "Add Line";
     ot.description = "Add a straight line to the active vector layer";
-    ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+    ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_DRAWS;
     ot.props = {panel_float("x", "Location X", "Its middle, across (the layer's space)", "0", -1e4f, 1e4f, 0.01f),
                 panel_float("y", "Y", "Its middle, up (the layer's space)", "0", -1e4f, 1e4f, 0.01f),
                 panel_float("length", "Length", "How long", "1", 1e-4f, 1e4f, 0.01f),
@@ -21135,7 +21333,7 @@ static void primitive_operators_register()
     ot.description = "Add a " + name + " to the active vector layer" +
                      (kind == PrimitiveKind::Grid ? std::string(" (columns= by rows= cells)")
                                                   : std::string(" (fill=1 fills it)"));
-    ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+    ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO | OPTYPE_DRAWS;
     OpProperty columns, rows;
     for (OpProperty *p : {&columns, &rows}) {
       p->kind = OpProperty::Kind::Int;
@@ -21259,7 +21457,7 @@ void viewport_operators_register()
     const float2 pivot(op_arg_float(C, "pivot_x", middle.x), op_arg_float(C, "pivot_y", middle.y));
     const float2 move(op_arg_float(C, "move_x", 0.0f), op_arg_float(C, "move_y", 0.0f));
     const float2 scale(op_arg_float(C, "scale_x", 1.0f), op_arg_float(C, "scale_y", 1.0f));
-    const float angle = op_arg_float(C, "angle", 0.0f) * PI / 180.0f;
+    const float angle = op_arg_float(C, "angle", 0.0f) * point_gizmo_turn_sign(*C.document) * PI / 180.0f;
     /* Nothing moved, turned or scaled: nothing to do (the map would only round the points it puts back). */
     if (move.x == 0.0f && move.y == 0.0f && scale.x == 1.0f && scale.y == 1.0f && angle == 0.0f) {
       return OpStatus::Cancelled;
@@ -21416,7 +21614,23 @@ static void transform_points_header(Context &C)
   const float2 pivot = any ? turn.apply((rlo + rhi) * 0.5f + g.pivot_offset) : float2();
   ImGui::BeginDisabled(!any);
   if (const int flip = gizmo_flip_buttons(); flip >= 0) {
-    point_gizmo_apply(C, pivot, {}, flip == 1 ? float2(1.0f, -1.0f) : float2(-1.0f, 1.0f), 0.0f);
+    Transform2D leaning;
+    if (doc.active_layer && layer_canvas_flip_leans(doc, doc.active_layer, flip == 1, leaning)) {
+      /* No scale and turn in the layer's space is that flip: a cage's corners carried along are, about the pivot. */
+      const float size = std::max({length(rhi - rlo), length(g.pivot_offset), 1e-3f});
+      GizmoCage cage;
+      cage.reset(pivot - float2(size, size), pivot + float2(size, size), 1);
+      for (float2 &p : cage.nodes) {
+        p = pivot + leaning.apply_vector(p - pivot);
+      }
+      point_gizmo_cage(C, cage, "Transform Points");
+    }
+    else {
+      /* Across the canvas's axes, whichever way the layer is turned: flipped along the layer's own, then turned the rest. */
+      const float axis = doc.active_layer ? layer_canvas_axis(doc, doc.active_layer, flip == 1) : 0.0f;
+      point_gizmo_apply(C, pivot, {}, flip == 1 ? float2(1.0f, -1.0f) : float2(-1.0f, 1.0f),
+                        2.0f * axis * point_gizmo_turn_sign(doc) * 180.0f / PI);
+    }
   }
   ImGui::EndDisabled();
 }
@@ -21813,7 +22027,7 @@ static void transform_points_input(Context &C, Area &area, const ViewMapping &vi
             g.moving = ModalTransform();
             g.mode = GizmoMode::None;
             if (fits) {
-              point_gizmo_apply(C, about, move, scale, degrees);
+              point_gizmo_apply(C, about, move, scale, degrees * point_gizmo_turn_sign(doc));
             }
             else {
               GizmoCage out;
@@ -21887,7 +22101,7 @@ static void transform_points_input(Context &C, Area &area, const ViewMapping &vi
                   g.live_map, handles, g.mode != GizmoMode::None && g.mode != GizmoMode::Orient ? g.live_pivot : pivot,
                   g.pivot, base_space.apply(g.orient_centre), hot, hot_handle, g.area == area.id);
   if (g.mode != GizmoMode::None && g.mode != GizmoMode::Pivot && g.area == area.id) {
-    gizmo_readout(dl, io.MousePos, gizmo_live_text(g.mode, g.box.distort, g.live).c_str());
+    gizmo_readout(dl, io.MousePos, gizmo_live_text(g.mode, g.box.distort, g.live, point_gizmo_turn_sign(doc)).c_str());
   }
 }
 
@@ -22235,7 +22449,7 @@ static void transform_pixels_input(Context &C, Area &area, const ViewMapping &vi
           }
           else if (mode == GizmoMode::Rotate) {
             const float2 p = turn.apply(g.pivot);
-            run("raster.transform_rotate", {{"angle", arg_number(g.live.degrees)},
+            run("raster.transform_rotate", {{"angle", arg_number(g.live.degrees * layer_turn_sign(doc, t->layer))},
                                             {"pivot_x", arg_number(p.x)},
                                             {"pivot_y", arg_number(p.y)}});
           }
@@ -22291,7 +22505,7 @@ static void transform_pixels_input(Context &C, Area &area, const ViewMapping &vi
                   g.mode, g.box, g.live_map, handles, shown_pivot, g.pivot, base_space.apply(g.orient_centre), hot,
                   hot_handle, g.area == area.id);
   if (g.mode != GizmoMode::None && g.mode != GizmoMode::Pivot && g.area == area.id) {
-    gizmo_readout(dl, io.MousePos, gizmo_live_text(g.mode, g.box.distort, g.live).c_str());
+    gizmo_readout(dl, io.MousePos, gizmo_live_text(g.mode, g.box.distort, g.live, point_gizmo_turn_sign(doc)).c_str());
   }
 }
 
@@ -22834,6 +23048,8 @@ static struct {
   uint64_t layer = 0;
   IKPoint point;
   std::vector<Bone> was;
+  /* And what is held in the bone layers inside. */
+  HungChildrenKeep hung;
   ImVec2 start;
   float2 offset;
   int more = 0;
@@ -23425,6 +23641,7 @@ static bool ik_point_input(Context &C, const Area &area, Layer &armature, const 
     }
     if (ui_drag_let_go()) {
       armature.bones = g_ik_drag.was;
+      g_ik_drag.hung.take_back(doc);
       g_ik_drag.active = false;
       C.wm->modal_running = false;
       C.wm->modal_keys.clear();
@@ -23504,7 +23721,10 @@ static bool ik_point_input(Context &C, const Area &area, Layer &armature, const 
     how.flip = g_ik_drag.flip;
     how.stretch = io.KeyAlt;
     armature_ik_reach(armature, g_ik_drag.point.bone, g_ik_drag.point.type, goal, how);
+    const IKUnkeyedScope unkeyed(!doc.auto_key || doc.auto_key_mode == AutoKeyMode::Replace);
     armature_ik_hold(armature, g_ik_drag.was, g_ik_drag.point.bone, g_ik_drag.point.type, io.KeyAlt);
+    g_ik_drag.hung.put_back(doc, false, io.KeyAlt, false);
+    g_ik_drag.hung.show_let_go(doc);
     return true;
   }
   if (!hovered || !ImGui::IsMouseClicked(ImGuiMouseButton_Left) || io.KeyShift || io.KeyCtrl ||
@@ -23530,6 +23750,8 @@ static bool ik_point_input(Context &C, const Area &area, Layer &armature, const 
   g_ik_drag.layer = armature.id;
   g_ik_drag.point = *p;
   g_ik_drag.was = armature.bones;
+  g_ik_drag.hung = HungChildrenKeep(doc, {armature.id});
+  g_ik_drag.hung.held_already(armature.id);
   g_ik_drag.start = io.MousePos;
   /* The dot sits past the point: the point keeps its place from the mouse. */
   g_ik_drag.offset = armature_ik_point(armature, poses, p->bone, p->type) - mouse;
@@ -25545,7 +25767,7 @@ static bool layer_pick_wanted(Context &C, const ViewMapping &view, bool alt, ImV
   /* The Motion Path tool's Alt click on a bone or point picks that instead (motion_path_pick_click), and on a path
    * handle or control point takes that. */
   if (ts.tool == Tool::MotionPath && C.document->motion_paths &&
-      (g_path_handle_under || motion_path_pick_click(C, view, mouse, false, false)))
+      (g_path_handle_under || g_path_dot_under || motion_path_pick_click(C, view, mouse, false, false)))
   {
     return false;
   }
@@ -26035,7 +26257,7 @@ static void draw_keyed_hover(ImDrawList *dl, Context &C, const ViewMapping &view
       if (path.rfind("bones[\"", 0) != 0) {
         continue;
       }
-      const std::string name = path.substr(7, path.find("\"]", 7) - 7);
+      const std::string name = path.substr(7, bone_path_name_end(path) - 7);
       for (size_t i = 0; i < layer->bones.size() && i < poses.size(); i++) {
         if (layer->bones[i].name != name) {
           continue;
@@ -26448,12 +26670,14 @@ void viewport_drag_follow_playback(Document &dragged, Document &now)
         also.bones = armature->bones;
       }
     }
+    g_bone_modal.hung = bone_modal_hung(g_bone_modal.snapshot, g_bone_modal);
   }
   if (gizmo_moving(g_gizmo.mode)) {
     Layer *was = layer_find(dragged, g_gizmo.armature);
     Layer *is = layer_find(now, g_gizmo.armature);
     if (was && is) {
       animation_follow_playback(g_gizmo.bones, was->bones, is->bones, held);
+      g_gizmo.hung = HungChildrenKeep(now, {g_gizmo.armature});
     }
   }
 }
@@ -26632,6 +26856,11 @@ static void raster_draw_input(Context &C, Area &area, const ViewMapping &view, b
     }
     if (!layer || layer->id != g_drag.raster_stroke.layer) {
       /* The layer went (an undo meanwhile): the stroke with it. */
+      g_drag = {};
+      return;
+    }
+    if (stroke_let_go()) {
+      layer->raster = g_drag.raster_stroke.before;
       g_drag = {};
       return;
     }
@@ -26884,6 +27113,35 @@ static void modal_cursor(const Context & /*C*/, const Area &area, const ViewMapp
   cursor_grab_want(lo.x, lo.y, hi.x, hi.y, turn_or_scale);
   if (turn_or_scale) {
     modal_helpline(dl, pivot, mouse, kind);
+  }
+}
+
+/* Whether a brush is being sized or its strength set (F, Shift F, R): the click that ends it is its own. */
+static bool brush_adjusting()
+{
+  return g_draw_adjust.kind || g_sculpt.adjust || g_warp.adjust || g_path_brush.adjust;
+}
+
+/* The same for the other tools' brushes as draw_adjust_leave_check: a key that took another tool, layer, frame or brush, hid
+ * the overlays or closed the viewport while F was sizing one. Waiting on, it would keep every click in the app to itself. */
+static void brushes_adjust_leave_check(Context &C)
+{
+  ToolSettings &ts = C.wm->tool_settings;
+  const int last = ImGui::GetFrameCount() - 1;
+  if (g_sculpt.adjust && g_sculpt.adjust_frame < last) {
+    (g_sculpt.adjust == 'R' ? ts.sculpt_radius : g_sculpt.adjust == 'D' ? ts.sculpt_resolution : ts.sculpt_strength) = g_sculpt.was;
+    g_sculpt.adjust = 0;
+  }
+  if (g_warp.adjust && g_warp.adjust_frame < last) {
+    (g_warp.adjust == 'R' ? ts.warp_radius : ts.warp_pressure) = g_warp.was;
+    g_warp.adjust = 0;
+  }
+  auto &path = g_path_brush;
+  const PathBrush sized = path_brush_has_radius(ts.path_brush) ? ts.path_brush : path_brush_shifted(ts.path_brush);
+  if (path.adjust && (path.adjust_frame < last || path.adjust_brush != sized)) {
+    PathBrushSettings &bs = ts.path_brush_settings(path.adjust_brush);
+    (path.adjust == 'R' ? bs.radius : bs.strength) = path.was;
+    path.adjust = 0;
   }
 }
 
@@ -27567,6 +27825,7 @@ static void viewport_draw_contents(Area &area, Context &C)
      * renderer, draw_live_brushed, and keeps every effect). */
     renderer->set_solid(!doc.shading.rendered(), doc.shading.solid_line_art);
     renderer->set_glaze_plain(!doc.shading.rendered());
+    renderer->set_over_page(true);
     /* A line just drawn is finished from what the live line painted (draw_live_brushed's renderer). */
     {
       const auto live = g_live_renderers.find(area.id);
@@ -27820,6 +28079,7 @@ static void viewport_draw_contents(Area &area, Context &C)
           r.set_local_view(doc, drawn_layers);
           r.set_mask_preview(0, false, -1, -1);
           r.set_zooming(false);
+          r.set_over_page(true);
           r.set_solid(!doc.shading.rendered(), doc.shading.solid_line_art);
           r.set_glaze_plain(!doc.shading.rendered());
           r.set_content(content);
@@ -28017,7 +28277,8 @@ static void viewport_draw_contents(Area &area, Context &C)
   raster_view.to_screen = [&](float2 p) { return view.to_screen(p); };
   raster_view.to_document = [&](ImVec2 p) { return view.to_document(p); };
   raster_select_check(C);
-  draw_adjust_leave_check(C, area);
+  draw_adjust_leave_check(C);
+  brushes_adjust_leave_check(C);
   /* Transform Pixels' box is applied when its layer stops being worked on: another tool, layer or frame. */
   if (const PixelTransformPtr lifted = doc.pixel_transform; lifted && !viewport_pixel_gizmo_busy() &&
       (ts.tool != Tool::Select || doc.active_layer != lifted->layer || doc.frame_current != 0))
@@ -28488,6 +28749,11 @@ static void viewport_draw_contents(Area &area, Context &C)
             drawing->points[g_drag.pen_point].pos = mouse_layer;
           }
           pen_point_sharp_set(*drawing, io.KeyAlt);
+          break;
+        }
+        if (stroke_let_go()) {
+          g_drag = {};
+          let_go = true;
           break;
         }
         if (g_drag.quick) {
@@ -29098,7 +29364,7 @@ static void viewport_draw_contents(Area &area, Context &C)
     ui_right_click_spend();
   }
   if ((g_modal.active && !g_modal.tweak) || (g_bone_modal.active && !g_bone_modal.tweak) || g_layer_modal.active ||
-      g_radius_modal.active || g_path_scale.active || g_path_keys.active || g_path_dots.active)
+      g_radius_modal.active || g_path_scale.active || g_path_keys.active || g_path_dots.active || brush_adjusting())
   {
     ui_modal_clicks_take();
   }

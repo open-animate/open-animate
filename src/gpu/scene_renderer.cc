@@ -600,6 +600,7 @@ void SceneRenderer::clear_within(const PixelRect &rect, const Color &color)
 }
 
 static uint64_t hash_mix(uint64_t h, uint64_t v);
+static uint64_t hash_color(uint64_t h, const Color &c);
 static uint64_t hash_transform(uint64_t h, const Transform2D &t);
 
 unsigned int SceneRenderer::render(const Document &doc, int width, int height, const Transform2D &document_to_pixels,
@@ -767,6 +768,11 @@ unsigned int SceneRenderer::render(const Document &doc, int width, int height, c
   std::fill(std::begin(partial_box_), std::end(partial_box_), 0);
   whole_reason_ = "";
   changed_list_.clear();
+  /* The page only where a layer mixes with it: its colour changes nothing else here. */
+  const std::vector<const Layer *> flat = document_layers_flat(doc);
+  const bool page_seen = over_page_ && background == nullptr && !doc.render_transparent &&
+                         std::any_of(flat.begin(), flat.end(), [](const Layer *l) { return l->blend_mode > 0; });
+  page_ = page_seen ? Color{doc.background.r, doc.background.g, doc.background.b, 1.0f} : Color{0.0f, 0.0f, 0.0f, 0.0f};
   /* The shading mode too: Solid and Rendered lay the same stamps and shapes differently (set_solid, set_glaze_plain),
    * so a partial render after a switch would find nothing changed and redraw nothing. */
   const uint64_t settings =
@@ -775,8 +781,7 @@ unsigned int SceneRenderer::render(const Document &doc, int width, int height, c
                             uint64_t(solid_ && solid_line_art_) << 20 | uint64_t(glaze_plain_) << 21 |
                             uint64_t(paint_light_) << 22,
                         brushes_generation()),
-               mix(mask_preview_layer_, ghosts_.look));
-  const std::vector<const Layer *> flat = document_layers_flat(doc);
+               mix(mix(mask_preview_layer_, ghosts_.look), page_.a > 0.0f ? hash_color(1, page_) : 0));
   const bool may_partial =
       interactive_ && !final_render_ && mask_preview_layer_ == 0 && last_output_ && last_complete_ &&
       settings == last_settings_ && std::memcmp(&document_to_pixels_, &last_to_pixels_, sizeof(Transform2D)) == 0 &&
@@ -1223,6 +1228,9 @@ bool SceneRenderer::shown(const Layer &layer) const
 {
   /* An Alpha Mask's masking layer is drawn shown or hidden (a mask shape is often kept hidden), as a switch shows. */
   if (alpha_source_pass_) {
+    if (alpha_left_out_ && std::find(alpha_left_out_->begin(), alpha_left_out_->end(), layer.id) != alpha_left_out_->end()) {
+      return false;
+    }
     return final_render_ ? !layer.switched_out : !layer.edit_out;
   }
   if (!force_shown_.empty() && force_shown_.contains(layer.id)) {
@@ -1328,7 +1336,7 @@ void SceneRenderer::draw_ghosts(Target *target)
 
 void SceneRenderer::draw_step(const Document &doc, const DrawStep &step, Target *target)
 {
-  if (step.layer == ghosts_under_) {
+  if (step.layer == ghosts_under_ && !alpha_source_pass_) {
     draw_ghosts(target);
   }
   step_masks_ = step.masked;
@@ -1345,6 +1353,10 @@ void SceneRenderer::draw_step(const Document &doc, const DrawStep &step, Target 
   edge_free_stencil_ = 0;
   fill_free_stencil_ = 0;
 }
+
+/* The masking layer being drawn for an Alpha Mask: it masks under its own masks, but not cut by its own Clip to Below, which
+ * says how it shows (0: none). */
+static thread_local uint64_t g_clip_aside = 0;
 
 static bool clip_pictured(const Document &doc, const Layer &layer, bool stamp_alpha);
 static std::vector<LayerMask> alpha_cards_pictured(const Document &doc, const Layer &layer, bool render,
@@ -1404,9 +1416,9 @@ void SceneRenderer::draw_layer(const Document &doc, const Layer &layer, const Tr
     release_target(own);
     return;
   }
-  /* Alpha Masks or Line: Under: its picture made whole first. */
+  /* Alpha Masks or Line: Under: its picture made whole first, a layer's masking this one too. */
   if (picturing_layer_ != layer.id && !lines_only_ && !coverage_pass_ &&
-      ((!alpha_source_pass_ && layer_masks_need_picture(layer)) || clip_pictured(doc, layer, !solid_)) &&
+      (layer_masks_need_picture(layer) || clip_pictured(doc, layer, !solid_)) &&
       std::find(clip_busy_.begin(), clip_busy_.end(), layer.id) == clip_busy_.end())
   {
     /* (One reached again through its own masks' layers, drawn plainly.) */
@@ -1676,7 +1688,7 @@ bool SceneRenderer::draw_layer_pictured(const Document &doc, const Layer &layer,
           draw_clip_source(doc, id, step->fills_only, slots.target);
         }
         else {
-          draw_alpha_source(doc, id, slots.target);
+          draw_alpha_source(doc, id, step->left_out, slots.target);
         }
       });
     }
@@ -1873,7 +1885,7 @@ SceneRenderer::AlphaMaskImage SceneRenderer::alpha_mask_area(const Document &doc
       draw_clip_source(doc, id, step.fills_only, picture);
     }
     else {
-      draw_alpha_source(doc, id, picture);
+      draw_alpha_source(doc, id, step.left_out, picture);
     }
     resolve(picture);
   };
@@ -1910,7 +1922,7 @@ SceneRenderer::AlphaMaskImage SceneRenderer::alpha_mask_area(const Document &doc
   return {area, true, false};
 }
 
-void SceneRenderer::draw_alpha_source(const Document &doc, uint64_t id, Target *into)
+void SceneRenderer::draw_alpha_source(const Document &doc, uint64_t id, const std::vector<uint64_t> &left_out, Target *into)
 {
   if (!std::exchange(slot_clear_, false)) {
     bind_target(into);
@@ -1922,13 +1934,60 @@ void SceneRenderer::draw_alpha_source(const Document &doc, uint64_t id, Target *
   }
   draw_unmasked([&] {
     const bool was = std::exchange(alpha_source_pass_, true);
-    draw_layer(doc, *source, Transform2D(), into, 1.0f);
+    /* A group that masks looks as it does shown, whatever its own eye: so do the masks of what is in it. */
+    const MasksShownWithin within(doc, id);
+    /* What is left out is left out of this one's picture alone, not of those of its layers' own masks. */
+    const std::vector<uint64_t> *left_out_was = std::exchange(alpha_left_out_, left_out.empty() ? nullptr : &left_out);
+    const uint64_t aside_was = std::exchange(g_clip_aside, id);
+    /* As it renders: under its own masks. (Masked by itself through others, it is drawn without them the second time,
+     * alpha_sources_.) */
+    const bool again = std::find(alpha_sources_.begin(), alpha_sources_.end(), id) != alpha_sources_.end();
+    alpha_sources_.push_back(id);
+    const auto draw_it = [&] {
+      if (again) {
+        draw_layer(doc, *source, Transform2D(), into, 1.0f);
+        return;
+      }
+      DrawStep step;
+      step.layer = source;
+      step.masked = {source};
+      draw_step(doc, step, into);
+    };
+    if (!alpha_left_out_ && !left_out_was) {
+      draw_it();
+    }
+    else {
+      /* (Where its groups are, worked out without those, is no other area's.) */
+      const auto regions = std::exchange(regions_[true], {});
+      draw_it();
+      regions_[true] = regions;
+    }
+    alpha_left_out_ = left_out_was;
     alpha_source_pass_ = was;
+    alpha_sources_.pop_back();
+    g_clip_aside = aside_was;
   });
+}
+
+SceneRenderer::LocalViewAway::LocalViewAway(SceneRenderer &renderer) : renderer_(renderer), away_(!renderer.local_view_.empty())
+{
+  if (away_) {
+    ids_ = std::exchange(renderer_.local_view_, {});
+    regions_ = std::exchange(renderer_.regions_[false], {});
+  }
+}
+
+SceneRenderer::LocalViewAway::~LocalViewAway()
+{
+  if (away_) {
+    renderer_.local_view_ = std::move(ids_);
+    renderer_.regions_[false] = std::move(regions_);
+  }
 }
 
 void SceneRenderer::draw_clip_source(const Document &doc, uint64_t id, bool fills_only, Target *into)
 {
+  const LocalViewAway away(*this);
   if (!std::exchange(slot_clear_, false)) {
     bind_target(into);
     clear(Color{0, 0, 0, 0});
@@ -1989,27 +2048,17 @@ static uint64_t g_alpha_stencil_taken = 0;
  * `stamp_alpha` (Rendered, and every render to a file), a brushed line over its fill is not: the picture keeps its
  * stamps' soft outer pixels, which a Shape Mask's coverage leaves out (a test rig's irises: a ring a pixel or two wide,
  * up to 130 levels off); Solid takes the stencil's edge for the speed. */
-/* In Solid, masking layers with masks of their own through the stencil too: on, but for comparing. */
-static bool g_masks_under_masks = true;
-
-bool masks_under_masks(int on)
-{
-  if (on >= 0) {
-    g_masks_under_masks = on != 0;
-  }
-  return g_masks_under_masks;
-}
-
-/* (layer_draws_hard works it out.) A masking layer's own masks don't count: they mask how it shows, not the shape it
- * lends (draw_alpha_source draws it without them). A render keeps such a card's picture, whose soft edges are a little
- * different (`stamp_alpha` off is Solid's). */
+/* (layer_draws_hard works it out.) A masking layer with masks of its own is pictured: it masks as it renders, under them,
+ * and the coverage leaves them out. */
 static bool alpha_card_hard(const Document &doc, const LayerMask &card, bool stamp_alpha)
 {
-  const bool own_masks = !stamp_alpha && g_masks_under_masks;
   const auto hard = [&](auto &&self, const MaskStep &s) -> bool {
+    if (!s.left_out.empty()) {
+      return false;
+    }
     for (const uint64_t id : s.layers) {
       const Layer *l = layer_find(doc, id);
-      if (l && !layer_draws_hard(*l, own_masks, stamp_alpha)) {
+      if (l && !layer_draws_hard(*l, false, stamp_alpha)) {
         return false;
       }
     }
@@ -2023,7 +2072,7 @@ static bool alpha_card_hard(const Document &doc, const LayerMask &card, bool sta
  * comparing, every layer's but a group's, whose place in the order goes by what it is. */
 static bool clip_pictured(const Document &doc, const Layer &layer, bool stamp_alpha)
 {
-  return layer.clip_to_below && layer.clip_show &&
+  return layer.clip_to_below && layer.clip_show && layer.id != g_clip_aside &&
          (layer_clip_soft(doc, layer, stamp_alpha) ||
           (!g_alpha_stencil_on && !layer.is_group() && layer_clip_base(doc, layer)));
 }
@@ -2266,7 +2315,7 @@ static std::vector<CardRows> cards_of(const Document &doc, const Layer &layer, b
     /* An Alpha Mask whose layers are hard (alpha_card_hard) is a Shape Mask of them As Drawn: through the stencil,
      * sample for sample, with no images of its own. The others are pictured (draw_layer_pictured). */
     const bool alpha = m.kind == MaskKind::Alpha;
-    if (m.clip && clip_pictured(doc, layer, stamp_alpha)) {
+    if (m.clip && (layer.id == g_clip_aside || clip_pictured(doc, layer, stamp_alpha))) {
       continue;
     }
     if (alpha && !alpha_card_hard(doc, m, stamp_alpha)) {
@@ -2333,19 +2382,22 @@ static const std::vector<CardRows> &kept_cards(const Document &doc, const Layer 
   struct Kept {
     uint64_t latest = ~uint64_t(0);
     const Document *doc = nullptr;
-    bool alpha_on = true, under_on = true;
+    bool alpha_on = true, clip_aside = false;
+    /* (In a hidden group's picture they aren't what they are elsewhere: MasksShownWithin.) */
+    std::vector<uint64_t> within;
     std::vector<CardRows> cards;
   };
   static std::unordered_map<uint64_t, Kept> kept;
   Kept &k = kept[layer.id << 2 | (render ? 1 : 0) | (stamp_alpha ? 2 : 0)];
   if (k.latest != revision_latest() || k.doc != &doc || k.alpha_on != g_alpha_stencil_on ||
-      k.under_on != g_masks_under_masks)
+      k.within != masks_shown_within() || k.clip_aside != (layer.id == g_clip_aside))
   {
     k.cards = cards_of(doc, layer, render, stamp_alpha);
     k.latest = revision_latest();
     k.doc = &doc;
     k.alpha_on = g_alpha_stencil_on;
-    k.under_on = g_masks_under_masks;
+    k.within = masks_shown_within();
+    k.clip_aside = layer.id == g_clip_aside;
   }
   return k.cards;
 }
@@ -2553,11 +2605,8 @@ bool SceneRenderer::changed_region(const Document &doc, const std::vector<DrawSt
   };
   /* Where a layer drew in the render that last drew it (layer_bounds_, in the document): one with no place noted
    * drew nothing then. */
-  const std::function<bool(const Layer &)> drew = [&](const Layer &layer) {
-    if (layer.is_group()) {
-      return std::all_of(layer.children.begin(), layer.children.end(), drew);
-    }
-    const auto it = layer_bounds_.find(layer.id);
+  const auto drew_one = [&](uint64_t id) {
+    const auto it = layer_bounds_.find(id);
     if (it == layer_bounds_.end()) {
       return true;
     }
@@ -2571,6 +2620,9 @@ bool SceneRenderer::changed_region(const Document &doc, const std::vector<DrawSt
       }
     }
     return true;
+  };
+  const std::function<bool(const Layer &)> drew = [&](const Layer &layer) {
+    return layer.is_group() ? std::all_of(layer.children.begin(), layer.children.end(), drew) : drew_one(layer.id);
   };
   const auto make = [&](const Layer &layer) { make_drawn(doc, layer); };
   /* (What is made here doesn't count against this render's time for making drawings.) */
@@ -2590,7 +2642,11 @@ bool SceneRenderer::changed_region(const Document &doc, const std::vector<DrawSt
     const float2 lo_was = lo, hi_was = hi;
     lo = float2(1e30f, 1e30f);
     hi = float2(-1e30f, -1e30f);
-    const bool drew_known = drew(layer);
+    bool drew_known = drew(layer);
+    /* (A group drawn as one: those deleted from it since, or moved out, drew there too.) */
+    if (layer.is_group() && last_inside_.size() == steps.size()) {
+      drew_known = drew_known && std::all_of(last_inside_[i].begin(), last_inside_[i].end(), drew_one);
+    }
     const float2 then_lo = lo, then_hi = hi;
     lo = float2(std::min(lo.x, lo_was.x), std::min(lo.y, lo_was.y));
     hi = float2(std::max(hi.x, hi_was.x), std::max(hi.y, hi_was.y));
@@ -2864,13 +2920,17 @@ bool SceneRenderer::masks_bound(const Document &doc, const Layer &layer, PixelRe
          * lends only what shows.) */
         PixelRect r;
         if (clip) {
+          const LocalViewAway away(*this);
           make_drawn(doc, *l);
           r = layer_shown_region(doc, *l);
         }
         else {
+          /* (Nor is what the picture being drawn leaves out left out of its layers' own masks: draw_alpha_source.) */
           const bool alpha_was = std::exchange(alpha_source_pass_, true);
+          const std::vector<uint64_t> *left_out_was = std::exchange(alpha_left_out_, nullptr);
           make_drawn(doc, *l);
           r = mask_source_region(doc, *l, !alpha);
+          alpha_left_out_ = left_out_was;
           alpha_source_pass_ = alpha_was;
         }
         if (r.whole) {
@@ -3245,6 +3305,7 @@ void SceneRenderer::draw_mask_preview(const Document &doc, const Layer &layer)
 void SceneRenderer::draw_clip_base(const Document &doc, const Layer &layer, unsigned bit, bool nested, unsigned free,
                                     std::vector<const Layer *> &chain)
 {
+  const LocalViewAway away(*this);
   /* Hidden layers (and guides in a render) don't show, so they don't clip, unlike a mask row's. */
   if (!shown(layer) || layer.opacity <= 0.0f) {
     return;
@@ -3538,6 +3599,21 @@ int SceneRenderer::boil_step(const Document &doc, const Layer &layer, const Brus
   const std::lock_guard<std::mutex> lock(boil_mutex_);
   boil_steps_[key] = step;
   return step;
+}
+
+static bool shape_boils(const Shape &s)
+{
+  return s.has_outline && s.style.brush.boil_mode != int(BrushBoil::Off) && !s.style.brush.name.empty();
+}
+
+uint64_t SceneRenderer::boil_hash(uint64_t h, const Document &doc, const Layer &layer, const VectorDrawing &drawing)
+{
+  for (const Shape &s : drawing.shapes) {
+    if (shape_boils(s)) {
+      h = hash_mix(h, uint64_t(uint32_t(boil_step(doc, layer, s.style.brush))) + 1);
+    }
+  }
+  return h;
 }
 
 /* The setup pose brushed lines lay their stamps out on: the points' and handles' rest places. */
@@ -5296,6 +5372,9 @@ void SceneRenderer::draw_drawing(const Document &doc, const Layer &layer, const 
       shapes_part = hash_mix(shapes_part, setup_hash(layer.drawing));
       key = hash_mix(key, uint64_t(final_render_) | uint64_t(solid_) << 1 | uint64_t(solid_ && solid_line_art_) << 2 |
                               uint64_t(glaze_plain_) << 3);
+      key = boil_hash(key, doc, layer, drawing);
+      /* (Where papers are laid from, and how big they are: both go by the document's size.) */
+      key = hash_float(hash_float(key, traced_paper_frame()), traced_paper_pixel());
     }
     key = hash_mix(key, uint64_t(quality_) | uint64_t(gpu_geometry_ && !coverage_pass_) << 8);
     key = hash_mix(key, uint64_t(coverage_pass_) | uint64_t(mask_pass_.stage) << 1 |
@@ -7082,9 +7161,11 @@ uint64_t SceneRenderer::layer_signature(const Document &doc, const Layer &layer)
         it = evaluated_.emplace(layer.id, std::move(e)).first;
       }
       h = hash_transform(hash_mix(h, geometry_hash(layer, it->second.drawing, true)), it->second.rigid);
+      h = boil_hash(h, doc, layer, it->second.drawing);
     }
     else {
       h = hash_mix(h, geometry_hash(layer, layer_drawing(doc, layer), false));
+      h = boil_hash(h, doc, layer, layer_drawing(doc, layer));
     }
   }
   h = hash_mix(h, masks_signature(doc, layer));
@@ -7293,7 +7374,8 @@ std::vector<char> SceneRenderer::clean_steps(const Document &doc, const std::vec
     {
       continue;
     }
-    bool plain = true;
+    /* (A line that boils looks another way at each step, with no new revision.) */
+    bool plain = std::none_of(layer.drawing.shapes.begin(), layer.drawing.shapes.end(), shape_boils);
     for (const Modifier &m : layer.modifiers) {
       plain = plain && m.type == ModifierType::Armature;
     }
@@ -7328,6 +7410,37 @@ void SceneRenderer::draw_layers_in_runs(const Document &doc, const std::vector<D
       rests[i] = clean[i] && last_rests_known ? last_rests_[i] : step_rest_signature(doc, steps[i]);
     }
   }
+  /* What this render drew, for the next to be told from. */
+  const auto remember = [&] {
+    std::vector<std::vector<uint64_t>> inside(steps.size());
+    for (size_t i = 0; i < steps.size(); i++) {
+      if (!steps[i].layer->is_group()) {
+        continue;
+      }
+      if (last_inside_.size() == steps.size() && last_layers_.size() == steps.size() && last_signatures_.size() == steps.size() &&
+          last_layers_[i] == layers[i] && last_signatures_[i] == signatures[i])
+      {
+        inside[i] = std::move(last_inside_[i]);
+        continue;
+      }
+      const auto add = [&](auto &&self, const Layer &group) -> void {
+        for (const Layer &child : group.children) {
+          if (child.is_group()) {
+            self(self, child);
+          }
+          else {
+            inside[i].push_back(child.id);
+          }
+        }
+      };
+      add(add, *steps[i].layer);
+    }
+    last_inside_ = std::move(inside);
+    last_layers_ = layers;
+    last_signatures_ = signatures;
+    last_rests_ = rests;
+    last_view_ = view;
+  };
   /* The view has just moved (a zoom, a pan past the margin): every step drawn as it is, with no image made of it (the
    * next frame most likely moves the view again). What was drawn is noted, so a next render at this view redraws only
    * what changes: the camera moving under a canvas held still (Solid) drew it all again, its first step after a stop
@@ -7337,11 +7450,8 @@ void SceneRenderer::draw_layers_in_runs(const Document &doc, const std::vector<D
     for (const DrawStep &step : steps) {
       draw_step(doc, step, output_);
     }
-    last_layers_ = layers;
-    last_signatures_ = signatures;
-    last_rests_ = rests;
     last_live_.clear();
-    last_view_ = view;
+    remember();
     return;
   }
 
@@ -7360,10 +7470,7 @@ void SceneRenderer::draw_layers_in_runs(const Document &doc, const std::vector<D
     /* Only the part that changed is drawn: an image made of a run now would hold that part alone. */
     runs_let_go();
     draw_all();
-    last_layers_ = layers;
-    last_signatures_ = signatures;
-    last_rests_ = rests;
-    last_view_ = view;
+    remember();
     return;
   }
   if (!held) {
@@ -7381,10 +7488,7 @@ void SceneRenderer::draw_layers_in_runs(const Document &doc, const std::vector<D
     last_live_ = live;
     if (live.size() > LIVE_MAX || steps.empty() || !again) {
       draw_all();
-      last_layers_ = layers;
-      last_signatures_ = signatures;
-      last_rests_ = rests;
-      last_view_ = view;
+      remember();
       return;
     }
     /* A blended step is laid on everything under it, which a run's image (begun clear) hasn't got: never in a run,
@@ -7440,10 +7544,7 @@ void SceneRenderer::draw_layers_in_runs(const Document &doc, const std::vector<D
     draw_step(doc, steps[i], output_);
     i++;
   }
-  last_layers_ = layers;
-  last_signatures_ = signatures;
-  last_rests_ = rests;
-  last_view_ = view;
+  remember();
   /* A drawing drawn as made for another zoom (still being made) mustn't stay in a run's image. */
   if (!complete_) {
     /* (Their images kept for the next runs.) */
@@ -7525,6 +7626,10 @@ void SceneRenderer::lay_layer_blended(const Target *layer, Target *under, int mo
   draw.texture = device_->resolved_texture(layer->target);
   draw.base = device_->resolved_texture(under->target);
   draw.line_blend = mode;
+  if (under == output_) {
+    const float page[4] = {page_.r, page_.g, page_.b, page_.a};
+    std::copy_n(page, 4, draw.page);
+  }
   draw.opacity = 1.0f;
   draw.count = 3;
   device_->draw(draw);

@@ -391,7 +391,7 @@ void export_draw(Context &C)
     }
     const std::string name = brush_name_clean(w.name, "Brushes");
     const OpArgs args = {{"library", w.library ? "1" : "0"},
-                         {"presets", names.dump()},
+                         {"presets", names.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)},
                          {"name", name},
                          {"author", prefs.brush_author},
                          {"licence", prefs.brush_licence}};
@@ -499,13 +499,21 @@ void import_draw(Context &C)
       r.on = set > 0;
     }
   }
+  /* The library's brushes that are written over: one the same as such a brush is gone unless it comes in too. */
+  std::set<std::string> over;
+  for (size_t i = 0; i < w.rows.size(); i++) {
+    if (w.rows[i].on && w.rows[i].match == PackMatch::NameUsed && w.rows[i].clash == Clash::Replace) {
+      over.insert(w.pack.brushes[i].name);
+    }
+  }
   if (list_begin(w.rows.size())) {
     for (size_t i = 0; i < w.rows.size(); i++) {
       ImportRow &r = w.rows[i];
       const PackBrush &b = w.pack.brushes[i];
       const bool clash = r.match == PackMatch::NameUsed, pick = clash && r.on;
       /* A maker who isn't the pack's is named here, or their credit would come in unseen. */
-      const std::string note = r.match == PackMatch::Same ? r.there == b.name ? "You have this one"
+      const std::string note = r.match == PackMatch::Same && over.contains(r.there) ? "The same as " + r.there + ", which is replaced"
+                               : r.match == PackMatch::Same ? r.there == b.name ? "You have this one"
                                                                                 : "You have this one as " + r.there
                                : clash                                          ? "Name used in " + r.there
                                : !b.author.empty() && b.author != w.pack.author ? "By " + b.author

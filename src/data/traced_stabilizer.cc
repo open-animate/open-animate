@@ -187,11 +187,6 @@ double TracedStabilizer::before_pressure() const
   return s_.pen ? 0.0 : recent_.front().pressure;
 }
 
-void TracedStabilizer::set_pen(bool pen)
-{
-  s_.pen = pen;
-}
-
 void TracedStabilizer::grow(double &n, double &pace, double moved) const
 {
   const double w = double(s_.window);

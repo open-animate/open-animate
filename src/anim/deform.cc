@@ -121,6 +121,15 @@ static std::vector<BoneWeight> point_weights(const Deformer &d, const MeshPoint 
   return weights;
 }
 
+/* A reference with Match Original on: its original, whose modifiers and bones shape it. */
+static const Layer *matched_original(const Document &doc, const Layer &layer)
+{
+  if (!layer.is_reference() || !layer.reference.match_original) {
+    return nullptr;
+  }
+  return layer_find(doc, layer.reference_source);
+}
+
 /* Whether the bones of `armature` move this drawing: its points, or it (or a group around it) as a whole. Being inside
  * the bone layer isn't enough: with no weights, nothing there moves it. A reference goes by its original's. */
 static bool bones_carry(const Document &doc, const Layer &layer, const Layer &armature)
@@ -129,9 +138,9 @@ static bool bones_carry(const Document &doc, const Layer &layer, const Layer &ar
     return true;
   }
   Deformer d;
-  const bool matched = layer.is_reference() && layer.reference.match_original;
-  if ((matched || layer_bones_bend(doc, layer)) && deformer_init(doc, layer, d) && d.armature == &armature &&
-      (d.whole_bone != 0 || layer.is_reference() || layer_weighted(layer)))
+  const Layer *original = matched_original(doc, layer);
+  if ((original || layer_bones_bend(doc, layer)) && deformer_init(doc, layer, d) && d.armature == &armature &&
+      (d.whole_bone != 0 || layer_weighted(original ? *original : layer)))
   {
     return true;
   }
@@ -334,7 +343,14 @@ static void deform(const Deformer &d, VectorDrawing &drawing, Transform2D *r_rig
           const float turn = std::atan2(was.x * now.y - was.y * now.x, dot(was, now));
           const float stretch = length(now) / len_was;
           const float co = std::cos(turn) * stretch, si = std::sin(turn) * stretch;
-          const auto follow = [&](float2 h) { return float2{co * h.x - si * h.y, si * h.x + co * h.y}; };
+          /* (Turned over too where the drawing is there, a flipped bone: about the line itself.) */
+          const Transform2D &skin = skins[size_t(cp.point)];
+          const bool over = skin.a * skin.d - skin.b * skin.c < 0.0f;
+          const float2 way = was / len_was;
+          const auto follow = [&](float2 h) {
+            h = over ? way * (2.0f * dot(h, way)) - h : h;
+            return float2{co * h.x - si * h.y, si * h.x + co * h.y};
+          };
           cp.handle_in = follow(cp.handle_in);
           cp.handle_out = follow(cp.handle_out);
           continue;
@@ -353,15 +369,6 @@ static void deform(const Deformer &d, VectorDrawing &drawing, Transform2D *r_rig
 static bool modifier_on(const Modifier &m, bool /*render*/)
 {
   return m.show;
-}
-
-/* A reference with Match Original on: its original, whose modifiers and bones shape it. */
-static const Layer *matched_original(const Document &doc, const Layer &layer)
-{
-  if (!layer.is_reference() || !layer.reference.match_original) {
-    return nullptr;
-  }
-  return layer_find(doc, layer.reference_source);
 }
 
 /* --- Deforms on groups ---------------------------------------------------------------------- */
@@ -402,10 +409,13 @@ struct GroupDeform {
 static std::vector<GroupDeform> group_deforms(const Document &doc, const Layer &layer, bool render)
 {
   std::vector<GroupDeform> found;
-  if ((layer.type != LayerType::Vector && !layer.is_bone_layer()) || layer.ignore_group_deforms) {
+  const Layer *original = matched_original(doc, layer);
+  if ((layer.type != LayerType::Vector && !layer.is_bone_layer()) || layer.ignore_group_deforms ||
+      (original && original->ignore_group_deforms))
+  {
     return found;
   }
-  const Layer *original = matched_original(doc, layer);
+  const std::vector<Modifier> &stack = original ? original->modifiers : layer.modifiers;
   const auto gather = [&](const Layer &from) {
     Document &d = const_cast<Document &>(doc);
     for (const Layer *group = from.is_bone_layer() ? &from : layer_parent(d, from.id); group;
@@ -421,7 +431,7 @@ static std::vector<GroupDeform> group_deforms(const Document &doc, const Layer &
       for (const Modifier &m : group->modifiers) {
         /* The shape itself, kept inside the group, stays as it is drawn. */
         /* A drawing following this shape with a Follow Deform stays rigid on it: the group doesn't bend it as well. */
-        const bool followed = std::any_of(layer.modifiers.begin(), layer.modifiers.end(), [&](const Modifier &own) {
+        const bool followed = std::any_of(stack.begin(), stack.end(), [&](const Modifier &own) {
           return own.type == ModifierType::FollowDeform && modifier_on(own, render) &&
                  own.deform_layer == m.deform_layer && own.deform_shape == m.deform_shape;
         });
@@ -502,6 +512,28 @@ static void transform_drawing(VectorDrawing &drawing, const Transform2D &t)
   }
 }
 
+/* A reference's drawing put where its original shows, `match` (reference_match_transform), its lines as much wider there. */
+static void drawing_matched(VectorDrawing &drawing, const Transform2D &match)
+{
+  transform_drawing(drawing, match);
+  const float by = match.scale();
+  if (by > 1e-6f && std::isfinite(by) && std::fabs(by - 1.0f) > 1e-5f) {
+    for (Shape &shape : drawing.shapes) {
+      style_lengths_scale(shape.style, by);
+    }
+  }
+}
+
+/* Whether a Match Original reference can be drawn with where its original shows, not its points moved there: nothing bends or
+ * joins them where the reference itself is. A bone that sizes or stretches the original does its lines and brushes the same then. */
+static bool match_drawn_with(const Document &doc, const Layer &layer, const std::vector<GroupDeform> &around, bool render)
+{
+  return std::none_of(around.begin(), around.end(),
+                      [&](const GroupDeform &g) { return layer_inside(doc, layer.id, g.group->id); }) &&
+         std::none_of(layer.modifiers.begin(), layer.modifiers.end(),
+                      [&](const Modifier &m) { return modifier_on(m, render) && m.type == ModifierType::Boolean; });
+}
+
 /* Resample, with From Bones: the new points weighted from the nearest bones of `layer`'s bone layer. */
 static VectorDrawing subdivided(const Document &doc, const Layer &layer, VectorDrawing drawing, const Modifier &m,
                                 bool render)
@@ -569,7 +601,19 @@ static void follow_deform_run(const Document &doc, const Layer &layer, const Mod
 static void group_deforms_run(const Document &doc, const Layer &layer, const std::vector<GroupDeform> &deforms,
                               VectorDrawing &drawing, bool render)
 {
+  const Layer *original = matched_original(doc, layer);
   for (const GroupDeform &g : deforms) {
+    if (original && !layer_inside(doc, layer.id, g.group->id)) {
+      /* A group its original is in and it isn't bends it as it does the original, where that is: moved aside, it was bent
+       * by the shape left there. */
+      const Transform2D match = reference_match_transform(doc, layer);
+      if (std::fabs(match.a * match.d - match.b * match.c) > 1e-12f) {
+        transform_drawing(drawing, match.inverted());
+        group_deforms_run(doc, *original, {g}, drawing, render);
+        transform_drawing(drawing, match);
+      }
+      continue;
+    }
     Modifier run = *g.modifier;
     run.name = g.modifier->name + "@" + std::to_string(g.group->id);
     run.deform_from_group = g.group->id;
@@ -723,6 +767,11 @@ static VectorDrawing stack_evaluated(const Document &doc, const Layer &layer, bo
       for (MeshPoint &p : drawing.points) {
         p.pos = p.pos + *probe;
       }
+      for (const StackPlace &place : places ? *places : std::vector<StackPlace>()) {
+        MeshPoint q = drawing.points[size_t(place.point)];
+        q.pos = place.at + *probe;
+        drawing.points.push_back(q);
+      }
     }
     /* As the stack below keeps it: what a deform measures from. */
     VectorDrawing before_bones;
@@ -763,8 +812,16 @@ static VectorDrawing stack_evaluated(const Document &doc, const Layer &layer, bo
         vector_deform_apply(doc, *original, m, drawing, bones_moved ? before_bones : drawing, render);
       }
     }
-    transform_drawing(drawing, reference_match_transform(doc, layer));
-    group_deforms_run(doc, layer, around, drawing, render);
+    const Transform2D match = reference_match_transform(doc, layer);
+    if (r_rigid && !probe && match_drawn_with(doc, layer, around, render)) {
+      /* (The groups around its original alone bend it where that is.) */
+      group_deforms_run(doc, *original, around, drawing, render);
+      *r_rigid = match;
+    }
+    else {
+      drawing_matched(drawing, match);
+      group_deforms_run(doc, layer, around, drawing, render);
+    }
     if (probe) {
       return drawing;
     }
@@ -869,7 +926,7 @@ static VectorDrawing stack_evaluated(const Document &doc, const Layer &layer, bo
   return drawing;
 }
 
-VectorDrawing layer_setup_drawing(const Document &doc, const Layer &layer, bool render)
+static VectorDrawing setup_drawing(const Document &doc, const Layer &layer, bool render, bool placed)
 {
   if (layer.is_reference()) {
     /* As built on the setup frame; matched, with the original's Bevel and Resample and where it is: what the
@@ -884,7 +941,9 @@ VectorDrawing layer_setup_drawing(const Document &doc, const Layer &layer, bool 
           drawing = drawing_subdivide_kept(layer.id, m.name + "\tsetup", std::move(drawing), m, render);
         }
       }
-      transform_drawing(drawing, reference_match_transform(doc, layer));
+      if (placed || !match_drawn_with(doc, layer, group_deforms(doc, layer, render), render)) {
+        drawing_matched(drawing, reference_match_transform(doc, layer));
+      }
       return drawing;
     }
     for (const Modifier &m : layer.modifiers) {
@@ -910,6 +969,16 @@ VectorDrawing layer_setup_drawing(const Document &doc, const Layer &layer, bool 
   return drawing;
 }
 
+VectorDrawing layer_setup_drawing(const Document &doc, const Layer &layer, bool render)
+{
+  return setup_drawing(doc, layer, render, false);
+}
+
+VectorDrawing layer_setup_drawing_placed(const Document &doc, const Layer &layer, bool render)
+{
+  return setup_drawing(doc, layer, render, true);
+}
+
 /* Bent along a bone's or a chain's curve (Parent Bone Deform: Curve, its own or a group's above): a point's skin there
  * is a guess round where it was, as under a deform modifier. */
 static bool layer_bone_curve_bent(const Document &doc, const Layer &layer)
@@ -930,6 +999,15 @@ bool layer_is_deformed(const Document &doc, const Layer &layer)
          });
 }
 
+/* Whether what is edited on it is bent on: a Match Original reference's points (its Edit Points on) by its original's
+ * deforms. */
+static bool edited_deformed(const Document &doc, const Layer &layer)
+{
+  const Layer *original = matched_original(doc, layer);
+  return original ? layer.reference.edit_points && (layer_is_deformed(doc, *original) || layer_is_deformed(doc, layer)) :
+                    layer_is_deformed(doc, layer);
+}
+
 /* The layer's own points where the stack puts them. */
 static VectorDrawing stack_points(const Document &doc, const Layer &layer)
 {
@@ -941,7 +1019,7 @@ static VectorDrawing stack_points(const Document &doc, const Layer &layer)
 void layer_points_settle(const Document &doc, Layer &layer, const std::vector<PointTarget> &targets)
 {
   /* Nothing bends on the setup frame. */
-  if (doc.frame_current == 0 || targets.empty() || matched_original(doc, layer) || !layer_is_deformed(doc, layer)) {
+  if (doc.frame_current == 0 || targets.empty() || !edited_deformed(doc, layer)) {
     return;
   }
   /* The same steps at every update of a drag, none chosen over another, so a point changes smoothly with the mouse, each
@@ -1277,6 +1355,25 @@ static void handles_settle_bent(const Document &doc, Layer &layer, const std::ve
     }
     const std::vector<std::optional<float2>> turned = handles_shown_bent(doc, layer, targets);
     drawing.curves = kept;
+    const auto angle_of = [](float2 v) { return std::atan2(v.y, v.x); };
+    const auto wrapped = [](float a) { return std::atan2(std::sin(a), std::cos(a)); };
+    const auto rate_of = [&](const std::vector<std::optional<float2>> &nudged, size_t i, float by) {
+      return wrapped(angle_of(*nudged[i]) - angle_of(*now[i])) / by;
+    };
+    /* One that turned the other way, turned a little back too: over all the way round, or only at a corner of a deform. */
+    std::vector<std::optional<float2>> back;
+    for (size_t i = 0; i < targets.size() && back.empty(); i++) {
+      if (now[i] && turned[i] && rate_of(turned, i, NUDGE) < -0.1f) {
+        for (const HandleTarget &t : targets) {
+          const auto [at, h] = stored_of(t);
+          if (length(h) > 1e-9f) {
+            curve_point_move_handle(drawing, drawing.curves[size_t(t.curve)], t.index, t.in, at + rotate(h, -NUDGE), t.keep_other);
+          }
+        }
+        back = handles_shown_bent(doc, layer, targets);
+        drawing.curves = kept;
+      }
+    }
     for (size_t i = 0; i < targets.size(); i++) {
       const HandleTarget &t = targets[i];
       const auto [at, h] = stored_of(t);
@@ -1291,10 +1388,12 @@ static void handles_settle_bent(const Document &doc, Layer &layer, const std::ve
                                 t.keep_other);
         continue;
       }
-      const auto angle_of = [](float2 v) { return std::atan2(v.y, v.x); };
-      const auto wrapped = [](float a) { return std::atan2(std::sin(a), std::cos(a)); };
-      /* A deform keeps the way round, so the shown handle turns the way the stored one does: by how much, measured. */
-      const float rate = std::clamp(wrapped(angle_of(*turned[i]) - angle_of(*now[i])) / NUDGE, 0.1f, 10.0f);
+      /* A deform keeps the way round, so the shown handle turns the way the stored one does (the other way along a bone
+       * turned over): by how much, measured. */
+      const float measured = rate_of(turned, i, NUDGE);
+      const bool over = measured < -0.1f && i < back.size() && back[i] &&
+                        std::fabs(rate_of(back, i, -NUDGE) - measured) < 0.25f * std::fabs(measured);
+      const float rate = over ? std::max(measured, -10.0f) : std::clamp(measured, 0.1f, 10.0f);
       const float turn = std::clamp(wrapped(angle_of(to[i]) - angle_of(*now[i])) / rate, -1.0f, 1.0f);
       const float grow = std::clamp(want_len / shown_len, 0.25f, 4.0f);
       curve_point_move_handle(drawing, curve, t.index, t.in, at + rotate(h, turn) * grow, t.keep_other);
@@ -1304,7 +1403,7 @@ static void handles_settle_bent(const Document &doc, Layer &layer, const std::ve
 
 void layer_handles_settle(const Document &doc, Layer &layer, const std::vector<HandleTarget> &targets)
 {
-  if (doc.frame_current == 0 || targets.empty() || matched_original(doc, layer) || !layer_is_deformed(doc, layer)) {
+  if (doc.frame_current == 0 || targets.empty() || !edited_deformed(doc, layer)) {
     return;
   }
   if (!layer_handles_fitted(doc, layer)) {

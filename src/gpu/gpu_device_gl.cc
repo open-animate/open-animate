@@ -954,6 +954,7 @@ uniform sampler2D u_source;
 uniform sampler2D u_base;
 uniform float u_opacity;
 uniform float u_line_blend;
+uniform vec4 u_page;
 out vec4 frag_color;
 )" OANIM_BLEND_GLSL R"(
 void main()
@@ -961,6 +962,8 @@ void main()
   /* Each pixel's own: both images are the target's size. */
   ivec2 at = ivec2(gl_FragCoord.xy);
   vec4 base = texelFetch(u_base, at + u_from_base, 0);
+  /* (The page the image is shown over, where it has one: under what is there, as a final render has it.) */
+  base += u_page * (1.0 - base.a);
   vec4 layer = texelFetch(u_source, at + u_from_source, 0) * u_opacity;
   if (layer.a <= 0.0) {
     discard;
@@ -1723,7 +1726,7 @@ class GLDevice final : public Device {
     GLint matrix = -1, opacity = -1, slots = -1, own_colors = -1, alpha_test = -1, grey = -1, tint = -1, depth = -1,
           half_px = -1, grain_on = -1, grain_contrast = -1, grain_invert = -1, flow = -1, build = -1, glaze = -1,
           multiply = -1, glaze_exact = -1, grain_mode = -1, grain_brightness = -1, grain_levels = -1, grain_emphasize = -1,
-          grain_mean = -1, grain_line = -1, line_blend = -1, line_cap = -1, traced_tip = -1, tip_round = -1,
+          grain_mean = -1, grain_line = -1, line_blend = -1, page = -1, line_cap = -1, traced_tip = -1, tip_round = -1,
           tip_aa = -1, tip_emphasised = -1, tip_pixel = -1, tip_finer = -1, tip_smooth = -1, tip_halvings = -1, pixel_exact = -1, whole_levels = -1, shrink = -1, grain_snap = -1,
           grain_cell = -1, grain_marks = -1, grain_rank = -1, grain_place = -1, paint = -1, size = -1;
     /* What a pixel of the bound target is in each image read by the pixel, and on the canvas (target_place). */
@@ -1942,6 +1945,7 @@ bool GLDevice::init()
     u.grain_mean = gl::GetUniformLocation(program, "u_grain_mean");
     u.grain_line = gl::GetUniformLocation(program, "u_grain_line");
     u.line_blend = gl::GetUniformLocation(program, "u_line_blend");
+    u.page = gl::GetUniformLocation(program, "u_page");
     u.line_cap = gl::GetUniformLocation(program, "u_line_cap");
     u.grain_marks = gl::GetUniformLocation(program, "u_grain_marks");
     u.grain_rank = gl::GetUniformLocation(program, "u_grain_rank");
@@ -2536,6 +2540,9 @@ void GLDevice::draw(const Draw &d)
       gl::ActiveTexture(GL_TEXTURE0);
     }
     gl::Uniform1f(u.grain_line, d.grain && d.line && !d.glaze_exact ? 1.0f : 0.0f);
+  }
+  if (u.page >= 0) {
+    gl::Uniform4f(u.page, d.page[0], d.page[1], d.page[2], d.page[3]);
   }
   if (u.line_blend >= 0) {
     gl::Uniform1f(u.line_blend, float(d.line_blend));

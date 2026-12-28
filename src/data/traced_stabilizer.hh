@@ -63,8 +63,6 @@ class TracedStabilizer {
   double window() const;
   int samples() const;
   bool lifted() const;
-  /* A pen or a mouse. */
-  void set_pen(bool pen);
 
  private:
   /* The points lift() adds: the run-on and the line's end. */
