@@ -182,6 +182,7 @@ static bool side_changes(const VectorDrawing &drawing, const ShapeEdge &edge, co
       frames.insert(k.frame);
     }
   }
+  const CycleKeysOwnValues own_values;
   const auto on = [](const Channel<float2> &ch, int f) { return ch.animated() ? ch.evaluate(f) : float2(); };
   const auto handle_on = [&](const CurvePoint &cp, bool in, float2 here, int f) {
     return cp.handles_set ? handle_from_change(handle_setup(cp, in), on(in ? cp.handle_in_keys : cp.handle_out_keys, f), in) :
@@ -1328,6 +1329,7 @@ static bool shape_erase(VectorDrawing &drawing, uint64_t id, const std::vector<F
         sub.parent = id;
       }
     }
+    drawing.joined.made.push_back({stands.id, id, false, !stands.use_parent_line});
     drawing.shapes.erase(drawing.shapes.begin() + next);
     /* (Before the others go: that moves the curves' places.) */
     remove_curves_left(drawing, {was});

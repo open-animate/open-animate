@@ -541,6 +541,9 @@ static void layer_context_menu(Context &C, Area &area, Layer &layer)
     }
     const std::string other = sources > 1 ? "Other Side" : bone_mirror_name(source->name);
     menu_op(C, ("Symmetrize to " + other + "###symmetrize").c_str(), "layer.symmetrize");
+    if (sources == 1 && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+      ImGui::SetTooltip("%s", layer_symmetrize_tells(doc, source->id).c_str());
+    }
   }
   else if (ui_submenu_begin("Symmetrize")) {
     /* The sides as seen, as point Symmetrize names them: + is the right. */
@@ -845,7 +848,7 @@ static void layer_row(Context &C, Area &area, Layer &layer, int depth, DropReque
   }
   else if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && ui_layer_eyedropper_active()) {
     /* The layer eyedropper takes the click: this layer becomes the bone's custom shape. */
-    ui_layer_eyedropper_pick(C, layer.id);
+    ui_layer_eyedropper_pick(C, layer.id, ImGui::GetIO().KeyShift);
   }
   else if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && ImGui::GetIO().KeyShift && !ImGui::GetIO().KeyCtrl &&
            layer_find(doc, doc.active_layer))
@@ -1726,7 +1729,7 @@ static void draw_order_view(Context &C)
     }
     if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
       if (ui_layer_eyedropper_active()) {
-        ui_layer_eyedropper_pick(C, layer.id);
+        ui_layer_eyedropper_pick(C, layer.id, ImGui::GetIO().KeyShift);
       }
       else {
         layer_pick_apply(doc, layer.id, LayerPickMode::Set);

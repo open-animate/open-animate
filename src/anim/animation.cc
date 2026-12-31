@@ -1,5 +1,7 @@
 #include "anim/animation.hh"
+#include "anim/joint_patch.hh"
 #include "anim/edit_pose.hh"
+#include "anim/fix_between.hh"
 #include "anim/frame_by_frame.hh"
 
 #include "anim/draw_order.hh"
@@ -17,6 +19,7 @@
 #include <cmath>
 #include <climits>
 #include <memory>
+#include <optional>
 #include <charconv>
 #include <set>
 #include <tuple>
@@ -58,10 +61,22 @@ static bool bone_curve_listed(const Bone &bone)
   return listed;
 }
 
+/* The bone whose size bone_other_channels is at: that is its size, not a change from its setup's, which is beside it. */
+static thread_local const Bone *g_size_of = nullptr;
+
+struct ChannelIsSizeOf {
+  const Bone *was;
+  explicit ChannelIsSizeOf(const Bone &bone) : was(std::exchange(g_size_of, &bone)) {}
+  ~ChannelIsSizeOf() { g_size_of = was; }
+};
+
 /* A bone's channels besides its Transform and Angle (which are changes from its setup pose, worked out around them). */
 template<typename F> static void bone_other_channels(Bone &bone, F &&f)
 {
-  f(bone.scale_keys, bone.scale);
+  {
+    const ChannelIsSizeOf size(bone);
+    f(bone.scale_keys, bone.scale);
+  }
   f(bone.depth_keys, bone.depth);
   if (bone_curve_listed(bone)) {
     bone_curve_channels(bone, [&](std::string_view, float &value, Channel<float> &keys) { f(keys, value); });
@@ -74,6 +89,8 @@ template<typename F> static void bone_other_channels(Bone &bone, F &&f)
     f(c.follow_shift3_keys, c.follow_shift3);
     f(c.weight_keys, c.weight);
     f(c.wind_catch_keys, c.wind_catch);
+    f(c.push_position_keys, c.push_position);
+    f(c.push_rotation_keys, c.push_rotation);
     f(c.gravity_keys, c.gravity);
     f(c.wind_keys, c.wind);
     f(c.wind_direction_keys, c.wind_direction);
@@ -117,12 +134,23 @@ static bool channel_path_is_change(const std::string &path)
                                          path.rfind("curves[", 0) == 0 && (ends("].handle_in") || ends("].handle_out"));
 }
 
+/* The setup's size where `ch` is the size of the bone bone_other_channels is at, else null. */
+template<typename T> static const float2 *size_rest(const Channel<T> &ch)
+{
+  return g_size_of && static_cast<const void *>(&ch) == &g_size_of->scale_keys ? &g_size_of->setup_scale : nullptr;
+}
+
 /* What frame 0's key holds as `ch` is keyed for the first time, on another frame. A change from the setup rests at none, so
  * frame 0 stays as it is, whatever was put there with no key before (Auto Keying off): held there, it would go into the
- * setup once frame 0 is gone to, and be there twice on the frame keyed. Any other value: the one from before an edit not yet
- * keyed, or `base`. */
+ * setup once frame 0 is gone to, and be there twice on the frame keyed. A bone's size: its setup's, likewise. Any other
+ * value: the one from before an edit not yet keyed, or `base`. */
 template<typename T> static T first_setup_key(const Channel<T> &ch, const T &base, bool change)
 {
+  if (const float2 *rest = size_rest(ch)) {
+    if constexpr (std::is_same_v<T, float2>) {
+      return *rest;
+    }
+  }
   return change ? T{} : ch.has_last ? ch.last - ch.from_action_bones : base;
 }
 
@@ -139,6 +167,17 @@ template<typename F> static void layer_each_keyed_color(Layer &layer, F &&f)
       }
     });
   }
+}
+
+/* Puts it in. */
+template<typename T> static void first_setup_key_put(Channel<T> &ch, const T &base, bool change)
+{
+  const T setup = first_setup_key(ch, base, change);
+  if (size_rest(ch) && !(setup == base)) {
+    /* The actions add to a size by what it is in the setup: from now on that one, not the size put there with no key. */
+    ch.from_action_bones = ch.action_played.at_rest;
+  }
+  ch.set_key(0, setup);
 }
 
 template<bool sync = true, typename F> static void layer_for_each_channel(Layer &layer, F &&f)
@@ -217,6 +256,10 @@ template<bool sync = true, typename F> static void layer_for_each_channel(Layer 
   }
   for (LayerMask &m : layer.masks) {
     f(m.line_reach_keys, m.line_reach);
+  }
+  for (JointSettings &s : layer.joint_settings) {
+    f(s.length_keys, s.length);
+    f(s.side_keys, s.side);
   }
   for (Modifier &m : layer.modifiers) {
     if (m.type == ModifierType::Boolean) {
@@ -664,14 +707,7 @@ template<typename T> static void hold_key_put(Channel<T> &ch, int frame, const T
     }
   }
   const Key<T> &a = *(b - 1);
-  KeySettings arriving = key_settings(*b);
-  /* A Cycle key loops after it: the stretch arriving at it is a Smooth one. */
-  if (arriving.interp == Interp::Cycle) {
-    arriving.interp = Interp::Smooth;
-    arriving.cycle_back = 0;
-    arriving.cycle_absolute = false;
-    arriving.cycle_frame = 0;
-  }
+  const KeySettings arriving = key_settings_arriving(*b);
   const int interval = a.interval;
   const int start = std::min(a.frame + std::max(a.hold, 0), b->frame);
   const bool span = a.type == KeyType::Breakdown || b->type == KeyType::Breakdown;
@@ -849,6 +885,18 @@ bool animation_unkeyed_edit_take()
   return std::exchange(g_unkeyed_edit, false);
 }
 
+/* An edit going into the setup of an unkeyed value, which the actions blend from: by as much more as keeps it where it was
+ * put (none more where the actions take it whole). */
+template<typename T> static void unkeyed_edit_lands(Channel<T> &ch, const T &value)
+{
+  if (!ch.animated() && ch.action_slope.known && ch.action_played.on) {
+    const float keep = 1.0f + ch.action_slope.slope;
+    if (keep > 0.05f && keep < 0.999f) {
+      ch.from_action_bones += (value - ch.last) * (1.0f - 1.0f / keep);
+    }
+  }
+}
+
 /* Turns a change to `ch` since it was last evaluated into a key at `frame` (auto-key on). Replace
  * (an auto-keying mode) only changes a key already on the frame. `poses()` gives the layer's poses for
  * Auto-Freeze Keys to hold either side (hold_plan), or null; `added_at(f)` what the actions add to a bone's position on
@@ -867,7 +915,10 @@ static bool record_with(Channel<T> &ch, const T &value, int frame, bool auto_key
   if (value == ch.last) {
     return false;
   }
-  if (ch.keyed_by_hand && !ch.animated()) {
+  /* An action playing into it on this frame gives it keys already: a change there is a key too, as an opacity's is. Left to
+   * the setup, what the action does would take its place. */
+  const bool under_action = auto_key && !replace && frame != 0 && !ch.constant && ch.action_played.on;
+  if (ch.keyed_by_hand && !ch.animated() && !under_action) {
     /* Not keyed yet: the change is just there; `last` keeps the value from before it, for the
      * setup key if it gets keyed by hand now. */
     return false;
@@ -880,7 +931,7 @@ static bool record_with(Channel<T> &ch, const T &value, int frame, bool auto_key
       ch.set_key(0, base);
     }
   }
-  else if (auto_key && (ch.animated() || !ch.keyed_by_hand) && (!replace || ch.key_at(frame))) {
+  else if (auto_key && (ch.animated() || !ch.keyed_by_hand || under_action) && (!replace || ch.key_at(frame))) {
     const bool first = !ch.animated();
     if (first) {
       ch.set_key(0, ch.last - ch.from_action_bones);
@@ -888,7 +939,7 @@ static bool record_with(Channel<T> &ch, const T &value, int frame, bool auto_key
     /* What the poses either side show, before anything goes in. */
     HoldPlan<T> plan = hold_plan(ch, poses(), frame, mains);
     if (first) {
-      ch.set_key(0, first_setup_key(ch, base, g_channel_is_change));
+      first_setup_key_put(ch, base, g_channel_is_change);
     }
     const ShownKey<T> put(ch, value, frame);
     if constexpr (std::is_same_v<T, float2>) {
@@ -912,11 +963,8 @@ static bool record_with(Channel<T> &ch, const T &value, int frame, bool auto_key
   /* Unkeyed, the edit goes into the setup, which the actions blend from: by as much more as keeps it where it was put
    * (none more where the actions take it whole). */
   /* Held still by one counts as much as moved: it blends from the setup either way. */
-  if (frame != 0 && !ch.animated() && ch.action_slope.known && ch.action_played.on) {
-    const float keep = 1.0f + ch.action_slope.slope;
-    if (keep > 0.05f && keep < 0.999f) {
-      ch.from_action_bones += (value - ch.last) * (1.0f - 1.0f / keep);
-    }
+  if (frame != 0) {
+    unkeyed_edit_lands(ch, value);
   }
   ch.action_slope = {};
   ch.last = value;
@@ -1062,11 +1110,20 @@ static std::set<int> poses_around(const Document &doc, const Layer &layer)
  * there; once an edit's holds key the chain on it, its bones' own angles stand, and the hand came off its pin. So those
  * poses are put back to what they showed before the edit: on each that shows differently the chain is keyed as it showed. One
  * in a bone layer inside hangs from a body with poses of its own, which the edit's key may move on the chain's: there the
- * chain is keyed bent for its hand to stay, or, on one it was keyed on that can't reach from there, the body as it was. Made before the edit is recorded, `after` once it is. */
+ * chain is keyed bent for its hand to stay, or, on one it was keyed on that can't reach from there, the body as it was. Then
+ * what Keep Angle has its end carry in bone layers of their own, a hand or its glove: that turns back as the chain does, and
+ * stands by its own keys where the chain is keyed. Made before the edit is recorded, `after` once it is.
+ *
+ * Insert Keyframe and the key buttons do the same to the poses, Auto-Freeze Keys or not: a key put where the chain has none
+ * changes nothing that shows. */
+static bool has_action_bone_actions(const Document &doc);
 class IKPosesKeep {
  public:
-  /* `flat`: the layers recorded, `keyed` whether a layer's edits are keyed. */
-  template<typename Keyed> IKPosesKeep(const Document &doc, const std::vector<Layer *> &flat, Keyed &&keyed)
+  /* `flat`: the layers recorded, `keyed` whether a layer's edits are keyed (with `inserted`, whether keys are about to be put on
+   * it on the frame shown). */
+  template<typename Flat, typename Keyed>
+  IKPosesKeep(const Document &doc, const Flat &flat, Keyed &&keyed, bool inserted = false)
+      : inserted_(inserted), freezing_(doc.auto_freeze_keys)
   {
     for (size_t i = 0; i < flat.size(); i++) {
       const Layer &layer = *flat[i];
@@ -1104,9 +1161,20 @@ class IKPosesKeep {
                 held.bones.push_back(k);
               }
             }
+            for (const auto &[hung_in, k] : armature_ik_kept_bones(doc, layer, j)) {
+              /* (Outside the bone layer whose action is open it isn't keyed.) */
+              if (hung_in != layer.id && (doc.action.empty() || layer_inside(doc, hung_in, doc.action_layer))) {
+                held.hands.emplace_back(hung_in, k);
+              }
+            }
           }
           held.edited = std::any_of(held.chain.begin(), held.chain.end(), [&](size_t k) { return bone_edited(layer.bones[k]); });
           held.keyed = chain_frames(layer, held.chain);
+          if (inserted_) {
+            /* (With a key of it there already, its own angles are what shows.) */
+            held.edited = !held.chain.empty() && !held.keyed.contains(doc.frame_current);
+            hung = false;
+          }
           /* (Its own edit is to leave it on the body's poses too, where it has none itself.) */
           if (hung || held.edited) {
             held.around = around;
@@ -1125,6 +1193,19 @@ class IKPosesKeep {
     std::stable_sort(held_.begin(), held_.end(), [](const Held &a, const Held &b) {
       return std::pair(a.order, a.type != BoneConstraintType::IKBase) < std::pair(b.order, b.type != BoneConstraintType::IKBase);
     });
+    if (inserted_ && has_action_bone_actions(doc)) {
+      for (const Held &held : held_) {
+        const Layer &layer = *layer_find(doc, held.layer);
+        const std::vector<float> turns = armature_ik_solved(layer).turns;
+        for (const size_t j : held.bones) {
+          const Bone &b = layer.bones[j];
+          if (std::any_of(here_.begin(), here_.end(), [&](const Here &h) { return h.layer == held.layer && h.bone == j; })) {
+            continue;
+          }
+          here_.push_back({held.layer, j, b.turn + turns[j], b.transform, b.scale});
+        }
+      }
+    }
     before_ = std::make_unique<Document>(doc);
     for (const Layer *recorded : flat) {
       if (Layer *layer = recorded->is_bone_layer() ? layer_find(*before_, recorded->id) : nullptr) {
@@ -1151,11 +1232,39 @@ class IKPosesKeep {
     }
   }
 
+  /* The chains keyed as they show on the frame shown: a fix that follows a bone IK turned plays by that bone's key from then on,
+   * and adds something else to the others, which their keys there make up for. */
+  void frame_put_back(Document &doc)
+  {
+    for (int round = 0; round < 8 && !here_.empty(); round++) {
+      Document now = doc;
+      animation_evaluate_kept(now);
+      bool any = false;
+      for (const Here &was : here_) {
+        Bone &b = layer_find(doc, was.layer)->bones[was.bone];
+        const Bone &shown = layer_find(now, was.layer)->bones[was.bone];
+        const auto put = [&](auto &ch, const auto &then, const auto &value) {
+          if (auto *k = ch.key_at(frame_number(doc.frame_current)); k && !hold_same(value, then)) {
+            k->value += then - value;
+            any = true;
+          }
+        };
+        put(b.angle_keys, was.turn, shown.turn);
+        put(b.position_keys, was.moved, shown.transform);
+        put(b.scale_keys, was.scale, shown.scale);
+      }
+      if (!any) {
+        break;
+      }
+    }
+  }
+
   void after(Document &doc, int frame)
   {
+    mains_ = held_.empty() ? nullptr : fix_mains_edited(doc);
     for (const Held &held : held_) {
       Layer *layer = layer_find(doc, held.layer);
-      if (!layer) {
+      if (!layer || (inserted_ && !chain_frames(*layer, held.chain).contains(frame))) {
         continue;
       }
       /* From the edit out, on both sides. */
@@ -1181,7 +1290,8 @@ class IKPosesKeep {
           Bone &b = layer->bones[j];
           const auto play = [&](auto &ch, auto &value) {
             if (ch.animated()) {
-              value = ch.evaluate(frame_played(frame)) + ch.from_action_bones;
+              ch.fix_between = fix_between_edited(mains_.get(), ch, frame);
+              value = ch.evaluate(frame_played(frame)) + ch.from_action_bones + ch.fix_between;
               ch.last = value;
               ch.has_last = true;
             }
@@ -1193,6 +1303,23 @@ class IKPosesKeep {
         }
       }
     }
+    for (const Held &held : held_) {
+      for (const auto &[layer, bone] : held.hands) {
+        hand_put_back(doc, held, layer, bone, frame);
+      }
+    }
+    if (mains_ && frame > 1) {
+      for (const Held &held : held_) {
+        between_settle(doc, held.layer, frame);
+        for (const uint64_t id : held.around) {
+          between_settle(doc, id, frame);
+        }
+        for (const auto &[id, bone] : held.hands) {
+          between_settle(doc, id, frame);
+        }
+      }
+    }
+    mains_.reset();
   }
 
  private:
@@ -1206,6 +1333,8 @@ class IKPosesKeep {
     std::vector<size_t> chain;
     /* The chain, and what Keep Angle has its end carry: that turns back as the chain turns, so it is keyed with it. */
     std::vector<size_t> bones;
+    /* What its end carries so in other bone layers: the layer, and the bone in it. */
+    std::vector<std::pair<uint64_t, size_t>> hands;
     bool edited = false;
     /* The bone layers it hangs from, where it or one of them was edited. */
     std::vector<uint64_t> around;
@@ -1222,13 +1351,51 @@ class IKPosesKeep {
     /* A bone around that it hangs from is elsewhere there now. */
     bool carried = false;
   };
+  /* For keys put as things show, not an edit; and whether Auto-Freeze Keys is on. */
+  bool inserted_ = false, freezing_ = false;
+  /* The chains' bones as they show on the frame shown, turned by IK, where actions or fixes play. */
+  struct Here {
+    uint64_t layer = 0;
+    size_t bone = 0;
+    float turn = 0.0f;
+    float2 moved, scale;
+  };
+  std::vector<Here> here_;
   std::unique_ptr<Document> before_, after_;
   /* A chain, or the body, was given or lost a key since `after_` was made. */
   bool rekeyed_ = false;
   std::vector<Held> held_;
+  /* The Replace fix being edited, if one is, while the poses are put back. */
+  std::shared_ptr<FixMains> mains_;
   /* By frame and layer: how it showed, its bones alone; and the bones as those around carry them now. */
   std::map<std::pair<int, uint64_t>, Layer> shown_;
   std::map<std::pair<int, uint64_t>, std::vector<Bone>> carried_;
+
+  /* What `ch`'s keys show on `frame`, less what the actions add there: a Replace fix has its own way between them. */
+  template<typename T> T keys_show(const Channel<T> &ch, int frame) const
+  {
+    return ch.evaluate(frame_played(frame)) + fix_between_edited(mains_.get(), ch, frame);
+  }
+
+  /* In a Replace fix, what the bones of layer `id` show on `frame` beyond their keys, as those are now: one put here to hold what
+   * shows has all of it in, and would have it taken off again the next time the actions play. */
+  static void between_settle(Document &doc, uint64_t id, int frame)
+  {
+    Layer *layer = layer_find(doc, id);
+    if (!layer) {
+      return;
+    }
+    for (Bone &b : layer->bones) {
+      const auto settle = [&](auto &ch, const auto &value) {
+        if (ch.animated() && ch.has_last && !ch.unkeyed_edit.on) {
+          ch.fix_between = value - ch.from_action_bones - ch.evaluate(frame_played(frame));
+        }
+      };
+      settle(b.angle_keys, b.turn);
+      settle(b.position_keys, b.transform);
+      settle(b.scale_keys, b.scale);
+    }
+  }
 
   static std::set<int> chain_frames(const Layer &layer, const std::vector<size_t> &chain)
   {
@@ -1267,6 +1434,9 @@ class IKPosesKeep {
     for (const Held &held : held_) {
       keep(held.layer);
       std::for_each(held.around.begin(), held.around.end(), keep);
+      for (const auto &[layer, bone] : held.hands) {
+        keep(layer);
+      }
     }
     return shown_[{pose, id}];
   }
@@ -1282,6 +1452,9 @@ class IKPosesKeep {
       for (const Held &other : held_) {
         take(other.layer);
         std::for_each(other.around.begin(), other.around.end(), take);
+        for (const auto &[layer, bone] : other.hands) {
+          take(layer);
+        }
       }
       carried_.clear();
     }
@@ -1292,10 +1465,16 @@ class IKPosesKeep {
     }
     after_->frame_current = pose;
     animation_evaluate(*after_, pose);
-    for (const Held &other : held_) {
-      std::vector<Bone> &carried = carried_[{pose, other.layer}];
-      carried = layer_find(*after_, other.layer)->bones;
+    const auto keep = [&](uint64_t id) {
+      std::vector<Bone> &carried = carried_[{pose, id}];
+      carried = layer_find(*after_, id)->bones;
       bones_hang_still(carried);
+    };
+    for (const Held &other : held_) {
+      keep(other.layer);
+      for (const auto &[layer, bone] : other.hands) {
+        keep(layer);
+      }
     }
     return carried_[{pose, held.layer}];
   }
@@ -1305,6 +1484,7 @@ class IKPosesKeep {
   {
     b.outer_pose = from.outer_pose;
     b.outer_carry = from.outer_carry;
+    b.outer_kept = from.outer_kept;
     b.outer_flip = from.outer_flip;
     b.outer_stretch = from.outer_stretch;
     b.outer_keyed = from.outer_keyed;
@@ -1392,7 +1572,7 @@ class IKPosesKeep {
       const auto play = [&](auto &ch, const auto &keys, auto &value) {
         if (keys.animated()) {
           ch.keys = keys.keys;
-          value = ch.evaluate(pose) + ch.from_action_bones;
+          value = keys_show(ch, pose) + ch.from_action_bones;
           ch.last = value;
           ch.has_last = true;
         }
@@ -1429,7 +1609,7 @@ class IKPosesKeep {
       for (size_t j = 0; j < bones.size() && j < was.size(); j++) {
         const auto hold = [&](auto &ch, const auto &before, const auto &value) {
           const std::decay_t<decltype(value)> then = value - before.from_action_bones;
-          if (ch.animated() && !hold_same(ch.evaluate(pose), then)) {
+          if (ch.animated() && !hold_same(keys_show(ch, pose), then)) {
             hold_key_put(ch, pose, then);
             put = true;
           }
@@ -1440,6 +1620,98 @@ class IKPosesKeep {
       }
     }
     return put;
+  }
+
+  /* A bone Keep Angle has the end of `held` carry in a bone layer of its own, `bone` of `id`: keyed to point as it did on the
+   * poses it points elsewhere on now, its own way on the frame edited held. */
+  void hand_put_back(Document &doc, const Held &held, uint64_t id, size_t bone, int frame)
+  {
+    Layer *layer = layer_find(doc, id);
+    const Layer *arm = layer_find(doc, held.layer);
+    if (!layer || !arm || bone >= layer->bones.size() ||
+        (inserted_ && !chain_frames(*arm, held.chain).contains(frame)))
+    {
+      return;
+    }
+    Channel<float> &ch = layer->bones[bone].angle_keys;
+    std::set<int> poses = held.poses;
+    BonePoses own;
+    bone_poses_make(*layer_find(*before_, id), own);
+    const std::vector<int> &of = bone_poses_of(own, layer_find(*before_, id)->bones[bone]);
+    poses.insert(of.begin(), of.end());
+    const std::set<int> keyed = chain_frames(*arm, held.chain);
+    const float still = layer->bones[bone].turn - ch.from_action_bones;
+    const auto value_on = [&](int pose) { return ch.animated() ? keys_show(ch, pose) : still; };
+    /* The bones there as those around have them now, and which way it is to point. */
+    struct Way {
+      int pose = 0;
+      Layer now;
+      float way = 0.0f, most = 0.0f;
+    };
+    std::vector<Way> ways;
+    const auto turn_on = [&](Way &w) {
+      Bone &b = w.now.bones[bone];
+      b.turn = value_on(w.pose) + b.angle_keys.from_action_bones;
+      bone_values_from_changes(b);
+      return bone_own_turn_to(w.now, bone, w.way);
+    };
+    for (const bool later : {false, true}) {
+      std::vector<int> side;
+      for (const int pose : poses) {
+        if (pose > 0 && pose != frame && (pose > frame) == later) {
+          side.push_back(pose);
+        }
+      }
+      if (!later) {
+        std::reverse(side.begin(), side.end());
+      }
+      /* As far out as the chain was given keys, and until a few in a row point as they did. */
+      size_t reach = 0;
+      for (size_t n = 0; n < side.size(); n++) {
+        if (keyed.contains(side[n]) != held.keyed.contains(side[n])) {
+          reach = n + 1;
+        }
+      }
+      int stayed = 0;
+      for (size_t n = 0; n < side.size() && (n < reach || stayed < 3); n++) {
+        const Layer &was = shown_on(side[n], id);
+        Way w{side[n], {}, bone_own_way(was, bone), keyed.contains(side[n]) ? 1e-5f : 0.003f};
+        w.now.type = was.type;
+        w.now.pose_frame = was.pose_frame;
+        carried_on(doc, side[n], held);
+        w.now.bones = carried_.at({side[n], id});
+        stayed = std::abs(turn_on(w)) > w.most ? 0 : stayed + 1;
+        ways.push_back(std::move(w));
+      }
+    }
+    const auto put = [&](int pose, float value) {
+      if (!ch.animated()) {
+        first_setup_key_put(ch, still, true);
+      }
+      if (Key<float> *k = ch.key_at(pose)) {
+        k->value = value;
+      }
+      else {
+        hold_key_put(ch, pose, value);
+      }
+      rekeyed_ = true;
+    };
+    /* A key put on one bends the stretches beside it: over them again until all stay. */
+    const float here = value_on(frame);
+    bool any = true;
+    for (size_t round = 0; any && round <= ways.size() + 1; round++) {
+      any = false;
+      for (Way &w : ways) {
+        if (const float turn = turn_on(w); std::abs(turn) > w.most) {
+          put(w.pose, value_on(w.pose) + turn);
+          any = true;
+        }
+      }
+      if (frame > 0 && !ch.key_at(frame) && std::abs(value_on(frame) - here) > 1e-6f) {
+        put(frame, here);
+        any = true;
+      }
+    }
   }
 
   /* Those of `poses` (from the edit out) that show differently now keyed as they showed. False with none left. */
@@ -1459,7 +1731,7 @@ class IKPosesKeep {
     int own = 0, bare = 0;
     for (const int pose : poses) {
       const bool put = taken_off.contains(pose) || (keyed.contains(pose) && !held.keyed.contains(pose));
-      const bool exact = put || keyed.contains(pose);
+      const bool exact = put || keyed.contains(pose) || (inserted_ && pose == poses.front());
       int &stayed = exact ? own : bare;
       if (!put && (own >= ENOUGH || stayed >= ENOUGH || (!held.edited && !keyed.contains(pose)))) {
         continue;
@@ -1472,6 +1744,10 @@ class IKPosesKeep {
         keyed.erase(pose);
         any = rekeyed_ = true;
         own = bare = 0;
+        continue;
+      }
+      /* (Without Auto-Freeze Keys the body's own key goes on past its frame, and an arm keyed there with it.) */
+      if (shown.carried && inserted_ && !freezing_ && held.keyed.contains(pose)) {
         continue;
       }
       if (shown.carried && !shown.reaches) {
@@ -1518,7 +1794,7 @@ class IKPosesKeep {
     return true;
   }
 
-  static bool chain_put(Layer &layer, const Held &held, const Shown &shown, int pose, int frame)
+  bool chain_put(Layer &layer, const Held &held, const Shown &shown, int pose, int frame) const
   {
     const Layer &was = *shown.was;
     const IKSolvedPose &solved = shown.solved;
@@ -1529,17 +1805,17 @@ class IKPosesKeep {
     /* (Its bones' places and sizes as there too: keyed by the edit, they go through one of the body's poses on their way.) */
     const auto stays = [&](auto &ch, const auto &before, const auto &value) {
       const std::decay_t<decltype(value)> then = value - before.from_action_bones;
-      if (!ch.animated() || hold_same(ch.evaluate(pose), then)) {
+      if (!ch.animated() || hold_same(keys_show(ch, pose), then)) {
         return;
       }
-      const std::decay_t<decltype(value)> here = ch.evaluate(frame_played(frame));
+      const std::decay_t<decltype(value)> here = keys_show(ch, frame);
       if (auto *k = ch.key_at(pose)) {
         k->value = then;
       }
       else {
         hold_key_put(ch, pose, then);
       }
-      if (stands && !ch.key_at(frame) && !hold_same(ch.evaluate(frame), here)) {
+      if (stands && !ch.key_at(frame) && !hold_same(keys_show(ch, frame), here)) {
         hold_key_put(ch, frame, here);
       }
       put = true;
@@ -1553,7 +1829,7 @@ class IKPosesKeep {
       Channel<float> &ch = bone.angle_keys;
       const Bone &b = was.bones[j];
       const float value = b.turn + solved.turns[j] - b.angle_keys.from_action_bones;
-      if (std::abs((ch.animated() ? ch.evaluate(pose) : 0.0f) - value) <= 1e-6f && ch.key_at(pose)) {
+      if (std::abs((ch.animated() ? keys_show(ch, pose) : 0.0f) - value) <= 1e-6f && ch.key_at(pose)) {
         continue;
       }
       if (!ch.animated()) {
@@ -1562,14 +1838,14 @@ class IKPosesKeep {
         }
         ch.set_key(0, 0.0f);
       }
-      const float here = ch.evaluate(frame_played(frame));
+      const float here = keys_show(ch, frame);
       if (Key<float> *k = ch.key_at(pose)) {
         k->value = value;
       }
       else {
         hold_key_put(ch, pose, value);
       }
-      if (stands && !ch.key_at(frame) && std::abs(ch.evaluate(frame) - here) > 1e-6f) {
+      if (stands && !ch.key_at(frame) && std::abs(keys_show(ch, frame) - here) > 1e-6f) {
         hold_key_put(ch, frame, here);
       }
       put = true;
@@ -1592,6 +1868,30 @@ class IKPosesKeep {
   }
 };
 
+std::shared_ptr<IKPosesKeep> ik_poses_before_keys(const Document &doc, const std::vector<Layer *> &layers)
+{
+  if (doc.frame_current <= 0 || std::none_of(layers.begin(), layers.end(), [](const Layer *l) { return l->is_bone_layer(); })) {
+    return nullptr;
+  }
+  const std::vector<const Layer *> flat = document_layers_flat(doc);
+  return std::make_shared<IKPosesKeep>(
+      doc, flat, [&](size_t i) { return std::find(layers.begin(), layers.end(), flat[i]) != layers.end(); }, true);
+}
+
+void ik_frame_hold(Document &doc, IKPosesKeep *was)
+{
+  if (was) {
+    was->frame_put_back(doc);
+  }
+}
+
+void ik_poses_hold(Document &doc, IKPosesKeep *was)
+{
+  if (was) {
+    was->after(doc, doc.frame_current);
+  }
+}
+
 /* The bone a channel of `layer` belongs to (its keys are a member of it), or null. */
 static const Bone *channel_bone(const Layer &layer, const void *ch)
 {
@@ -1602,6 +1902,18 @@ static const Bone *channel_bone(const Layer &layer, const void *ch)
     }
   }
   return nullptr;
+}
+
+/* first_setup_key_put for a channel found by its path on `layer`. */
+template<typename T>
+static void first_setup_key_put_on(const Layer &layer, const std::string &path, Channel<T> &ch, const T &base)
+{
+  const Bone *bone = std::is_same_v<T, float2> ? channel_bone(layer, &ch) : nullptr;
+  std::optional<ChannelIsSizeOf> size;
+  if (bone) {
+    size.emplace(*bone);
+  }
+  first_setup_key_put(ch, base, channel_path_is_change(path));
 }
 
 
@@ -1616,7 +1928,11 @@ template<typename T> static void evaluate(Channel<T> &ch, T &value, int frame)
     value = ch.evaluate(frame);
   }
   else {
-    /* Unkeyed (or an edit not keyed yet), the plain value is the data: take off what action bone actions added last time. */
+    /* Unkeyed (or an edit not keyed yet), the plain value is the data: take off what action bone actions added last time.
+     * (One keyed by hand, changed and not keyed, waited till now to go into its setup: record_with.) */
+    if (ch.keyed_by_hand && ch.has_last && !(value == ch.last)) {
+      unkeyed_edit_lands(ch, value);
+    }
     value -= ch.from_action_bones + ch.fix_between;
   }
   ch.from_action_bones = T{};
@@ -1628,19 +1944,42 @@ template<typename T> static void evaluate(Channel<T> &ch, T &value, int frame)
   ch.has_last = true;
 }
 
+/* The layer's settings from 0 to 1 that are in its setup, not keyed (a colour's numbers, a Joint Patch's Length and Side),
+ * are kept in it: an edit made where the actions take nearly all of one may ask for more. */
+static void setups_in_range(Layer &layer)
+{
+  const auto keep = [](Channel<float> &ch, float &value) {
+    if (!ch.animated() && (value < 0.0f || value > 1.0f)) {
+      value = ch.last = std::clamp(value, 0.0f, 1.0f);
+    }
+  };
+  layer_each_keyed_color(layer, [&](ColorKeys &keys, Color &color) {
+    for (size_t i = 0; i < COLOR_PARTS; i++) {
+      keep(keys[i], color_part(color, i));
+    }
+  });
+  for (JointSettings &s : layer.joint_settings) {
+    keep(s.length_keys, s.length);
+    keep(s.side_keys, s.side);
+  }
+}
+
 /* After the layer's channels are evaluated: a colour's numbers past 0 to 1 (a Back or Elastic curve overshooting) stop
  * there, taken as evaluated so that reads as no edit, and each shape's colours are noted for one keyed later
- * (Shape::ColorsSeen). */
+ * (Shape::ColorsSeen). Not what an action may still add to: what shows stops there, not what its keys give before that
+ * (colors_added_stop). */
 static void layer_colors_evaluated(Layer &layer)
 {
+  setups_in_range(layer);
   if (layer.is_reference()) {
     return;
   }
   layer_each_keyed_color(layer, [](ColorKeys &keys, Color &color) {
     for (size_t i = 0; i < COLOR_PARTS; i++) {
-      if (float &value = color_part(color, i); keys[i].animated() && value == keys[i].last) {
+      if (float &value = color_part(color, i); keys[i].animated() && keys[i].actions.empty() && value == keys[i].last) {
         value = keys[i].last = std::clamp(value, 0.0f, 1.0f);
       }
+      keys.parts().stopped[i] = 0.0f;
     }
   });
   for (Shape &shape : layer.drawing.shapes) {
@@ -1648,20 +1987,52 @@ static void layer_colors_evaluated(Layer &layer)
   }
 }
 
-/* The same for what action bone actions added: what goes past the end is taken off what they add. */
+/* The same once action bone actions have played: what goes past the end is taken off what they add, and kept beside it
+ * (ColorKeys::Parts::stopped). */
 static void colors_added_stop(Layer &layer)
 {
   layer_each_keyed_color(layer, [](ColorKeys &keys, Color &color) {
     for (size_t i = 0; i < COLOR_PARTS; i++) {
-      if (Channel<float> &ch = keys[i]; ch.from_action_bones != 0.0f) {
-        float &value = color_part(color, i);
-        const float past = value - std::clamp(value, 0.0f, 1.0f);
-        value -= past;
-        ch.last -= past;
+      Channel<float> &ch = keys[i];
+      float &value = color_part(color, i);
+      const float stays = std::clamp(value, 0.0f, 1.0f), past = value - stays;
+      if (past == 0.0f) {
+        continue;
+      }
+      ch.last = value == ch.last ? stays : ch.last - past;
+      value = stays;
+      if (!ch.actions.empty() || action_bones_added(ch)) {
         ch.from_action_bones -= past;
+        keys.parts().stopped[i] = past;
       }
     }
   });
+}
+
+/* A colour changed since it was evaluated was changed from what shows, and is to show where it was put: what the actions add
+ * is the whole of it again (colors_added_stop). `taken_off`: what they add is about to be taken off. */
+static void colors_edited_whole(Layer &layer, bool taken_off = false)
+{
+  layer_each_keyed_color(layer, [&](ColorKeys &keys, Color &color) {
+    for (size_t i = 0; i < COLOR_PARTS; i++) {
+      Channel<float> &ch = keys[i];
+      float &stopped = keys.parts().stopped[i];
+      if (stopped != 0.0f && ch.has_last && color_part(color, i) != ch.last) {
+        ch.last += stopped;
+        ch.from_action_bones += stopped;
+        stopped = 0.0f;
+      }
+      stopped = taken_off ? 0.0f : stopped;
+    }
+  });
+}
+
+static void colors_edited_whole(std::vector<Layer> &layers) /* (Taken off.) */
+{
+  for (Layer &layer : layers) {
+    colors_edited_whole(layer, true);
+    colors_edited_whole(layer.children);
+  }
 }
 
 /* A colour's four numbers are keyed together: each gets a key where another has one, with its timing, holding what it
@@ -2340,9 +2711,17 @@ static void edited_action_way_report(const Document &doc, int was)
                                   " " + goes[size_t(drive)][way]);
 }
 
+std::string squashed_flat_text(const Document &doc, const std::string &name)
+{
+  const int frame = frame_number(doc.evaluated_frame != FRAME_NONE ? doc.evaluated_frame : doc.frame_current);
+  return name + " is squashed flat there: change it " +
+         (doc.edit_frame_zero && frame != 0 ? "on frame 0, or where it lies flatter" : "on another frame");
+}
+
 /* Points moved where their layer or bones are squashed flat go back: moved there, they would rest all in one place. True
- * if there were any. */
-static bool flat_edits_put_back(const Document &doc, Layer &layer)
+ * if there were any. `lost`: only those taken there by the way back from what shows, which a flat place has none of (all
+ * land on the layer's middle, or out of sight), not those told what they are (a pose pasted). */
+static bool flat_edits_put_back(const Document &doc, Layer &layer, bool lost)
 {
   if (layer.is_reference() || layer.type != LayerType::Vector) {
     return false;
@@ -2359,17 +2738,64 @@ static bool flat_edits_put_back(const Document &doc, Layer &layer)
   const auto moved = [&](const MeshPoint &p) {
     return (layer.frame_by_frame || p.pos_keys.has_last) && !(p.pos == was(p));
   };
-  if (std::none_of(drawing.points.begin(), drawing.points.end(), moved)) {
+  /* A handle: what it was, where that is known and it isn't that now. */
+  const auto handle_was = [&](size_t c, size_t k, bool in) -> std::optional<float2> {
+    const CurvePoint &cp = drawing.curves[c].points[k];
+    const Channel<float2> &ch = in ? cp.handle_in_keys : cp.handle_out_keys;
+    float2 before;
+    if (layer.frame_by_frame) {
+      if (!kept || c >= kept->curves.size() || k >= kept->curves[c].points.size() || kept->curves[c].points[k].point != cp.point) {
+        return std::nullopt;
+      }
+      before = in ? kept->curves[c].points[k].handle_in : kept->curves[c].points[k].handle_out;
+    }
+    else if (!ch.has_last || !cp.handles_set) {
+      return std::nullopt;
+    }
+    else {
+      before = handle_from_change(in ? cp.setup_in : cp.setup_out, ch.last, in);
+    }
+    return (in ? cp.handle_in : cp.handle_out) == before ? std::nullopt : std::optional<float2>(before);
+  };
+  bool any = std::any_of(drawing.points.begin(), drawing.points.end(), moved);
+  for (size_t c = 0; lost && !any && c < drawing.curves.size(); c++) {
+    for (size_t k = 0; !any && k < drawing.curves[c].points.size(); k++) {
+      const CurvePoint &cp = drawing.curves[c].points[k];
+      any = (cp.handle_in == float2() && handle_was(c, k, true)) || (cp.handle_out == float2() && handle_was(c, k, false));
+    }
+  }
+  if (!any) {
     return false;
   }
-  const bool flat = layer_world_transform(doc, layer.id).scale() < SQUASHED_FLAT;
+  const bool flat = squashed_flat(layer_world_transform(doc, layer.id));
   const std::vector<Transform2D> skins = flat ? std::vector<Transform2D>() : layer_point_skins(doc, layer);
+  const auto lies_flat = [&](size_t i) { return flat || (i < skins.size() && squashed_flat(skins[i])); };
   bool back = false;
+  std::vector<bool> put(drawing.points.size(), false);
   for (size_t i = 0; i < drawing.points.size(); i++) {
     MeshPoint &p = drawing.points[i];
-    if (moved(p) && (flat || (i < skins.size() && skins[i].scale() < SQUASHED_FLAT))) {
+    if (moved(p) && (!lost || p.pos == float2() || length(p.pos - was(p)) > 1e3f) && lies_flat(i)) {
       p.pos = was(p);
-      back = true;
+      back = put[i] = true;
+    }
+  }
+  /* Their handles with them, and those that alone came to nothing. */
+  for (size_t c = 0; c < drawing.curves.size(); c++) {
+    for (size_t k = 0; k < drawing.curves[c].points.size(); k++) {
+      CurvePoint &cp = drawing.curves[c].points[k];
+      for (const bool in : {true, false}) {
+        float2 &handle = in ? cp.handle_in : cp.handle_out;
+        if (!put[size_t(cp.point)] && !(lost && handle == float2() && lies_flat(size_t(cp.point)))) {
+          continue;
+        }
+        if (const std::optional<float2> before = handle_was(c, k, in)) {
+          handle = *before;
+          if (!layer.frame_by_frame) {
+            (in ? cp.change_in : cp.change_out) = (in ? cp.handle_in_keys : cp.handle_out_keys).last;
+          }
+          back = true;
+        }
+      }
     }
   }
   if (back) {
@@ -2383,6 +2809,7 @@ static bool flat_edits_put_back(const Document &doc, Layer &layer)
  * keys, a size or an opacity by as many times, so none goes through 0. True if bones or the like, which aren't artwork, were put back. */
 static bool edits_into_frame_zero(Layer &layer)
 {
+  colors_edited_whole(layer);
   if (!layer.is_reference() && !layer.frame_by_frame) {
     drawing_changes_from_values(layer.drawing);
     for (MeshPoint &p : layer.drawing.points) {
@@ -2479,6 +2906,7 @@ void animation_record(Document &doc)
   OANIM_PROFILE("animation_record");
   const SetupKeysPlain setup_plain(!doc.action.empty());
   const int way_was = edited_action_way(doc);
+  joint_patches_tidy(doc);
   /* Switches linked by name: new same-named switches join, renames reach partners. */
   for (const std::string &text : switch_links_update(doc)) {
     report(ReportType::Info, text);
@@ -2559,12 +2987,13 @@ void animation_record(Document &doc)
   if (frame != 0 && !doc.frames_held) {
     std::string flat_name;
     for (Layer *layer : flat) {
-      if ((into_setup || (doc.edit_frame_zero && layer->frame_by_frame)) && flat_edits_put_back(doc, *layer)) {
+      const bool any_moved = into_setup || (doc.edit_frame_zero && layer->frame_by_frame);
+      if (flat_edits_put_back(doc, *layer, !any_moved)) {
         flat_name = layer->name;
       }
     }
     if (!flat_name.empty()) {
-      report_banner(ReportType::Warning, flat_name + " is squashed flat there: change it on frame 0, or where it lies flatter");
+      report_banner(ReportType::Warning, squashed_flat_text(doc, flat_name));
     }
   }
   /* Points added to an animated curve take their neighbours' motion. Frame 0 is the setup pose:
@@ -2659,8 +3088,17 @@ void animation_record(Document &doc)
       }
     }
   }
-  parallel_for(flat.size(), 16, [&](size_t begin, size_t end) {
+  /* On Path in a bone layer inside another: what is held at its poses reads the bones around it, so after those. */
+  std::vector<char> later(flat.size(), 0);
+  for (size_t i = 0; freezing && i < flat.size(); i++) {
+    later[i] = std::any_of(flat[i]->bones.begin(), flat[i]->bones.end(),
+                           [](const Bone &b) { return channel_on_path(b.position_keys); });
+  }
+  const auto record_layers = [&](size_t begin, size_t end, bool after) {
     for (size_t i = begin; i < end; i++) {
+      if ((later[i] != 0) != after) {
+        continue;
+      }
       Layer &layer = *flat[i];
       const bool keys = auto_key && !(layer.is_media() && layer.media.no_auto_key) &&
                         !(layer.is_text() && layer.text.no_auto_key) && keyable[i];
@@ -2669,6 +3107,9 @@ void animation_record(Document &doc)
       BonePoses poses;
       std::vector<int> poses_with_around;
       bool poses_known = false;
+      if (keyable[i] || frame == 0) {
+        colors_edited_whole(layer);
+      }
       layer_for_each_channel(layer, [&](auto &ch, auto &value) {
         if (!keyable[i] && frame != 0 && ch.has_last && !(value == ch.last)) {
           value = ch.last;
@@ -2693,7 +3134,7 @@ void animation_record(Document &doc)
           return bone ? &bone_poses_of(poses, *bone) : &poses.all;
         }, [&](int f) {
           const Bone *bone = channel_bone(layer, &ch);
-          return bone ? bone_actions_move_at(layer, size_t(bone - layer.bones.data()), frame_played(f)) : float2{0.0f, 0.0f};
+          return bone ? bone_actions_move_at(doc, layer, size_t(bone - layer.bones.data()), frame_played(f)) : float2{0.0f, 0.0f};
         }, &unkeyed[i], mains.get());
         keyed_here[i] = keyed_here[i] || keyed;
       });
@@ -2704,7 +3145,9 @@ void animation_record(Document &doc)
         }
       }
     }
-  });
+  };
+  parallel_for(flat.size(), 16, [&](size_t begin, size_t end) { record_layers(begin, end, false); });
+  record_layers(0, flat.size(), true);
   if (ik_poses) {
     ik_poses->after(doc, frame);
   }
@@ -2802,6 +3245,7 @@ void animation_record(Document &doc)
   layer_for_each_channel(doc.simulation, [&](auto &ch, auto &value) { record(ch, value, frame, scene_keys, replace); });
   layer_for_each_channel(document_camera(doc),
                          [&](auto &ch, auto &value) { record(ch, value, frame, scene_keys, replace); });
+  references_first_keys(doc);
   const bool keys_put = std::any_of(keyed_here.begin(), keyed_here.end(), [](char w) { return w != 0; });
   const bool keys_gone = std::any_of(keys_went.begin(), keys_went.end(), [](char w) { return w != 0; });
   /* In a fix that follows bones, which starts on frame 1: a channel first keyed later starts from its setup there, a
@@ -2892,6 +3336,48 @@ void animation_evaluate_kept(Document &doc)
   t_unkeyed_kept = false;
 }
 
+void animation_unkeyed_take(Document &doc, const Document &before)
+{
+  if (doc.frame_current != before.frame_current || doc.action != before.action) {
+    return;
+  }
+  bool any = false;
+  for (const Layer *was : document_layers_flat(before)) {
+    Layer *layer = layer_find(doc, was->id);
+    if (!layer) {
+      continue;
+    }
+    /* (Both walk their channels in the same order while they have the same ones.) */
+    std::vector<std::pair<const void *, const void *>> had;
+    size_t edits = 0, count = 0;
+    layer_for_each_channel<false>(const_cast<Layer &>(*was), [&](auto &ch, auto &value) {
+      had.push_back({&ch, &value});
+      edits += ch.unkeyed_edit.on;
+    });
+    if (edits == 0) {
+      continue;
+    }
+    layer_for_each_channel<false>(*layer, [&](auto & /*ch*/, auto & /*value*/) { count++; });
+    if (count != had.size()) {
+      continue;
+    }
+    size_t i = 0;
+    layer_for_each_channel<false>(*layer, [&](auto &ch, auto &value) {
+      const auto &[was_ch, was_value] = had[i++];
+      const auto &old = *static_cast<const std::decay_t<decltype(ch)> *>(was_ch);
+      if (old.unkeyed_edit.on && old.keys == ch.keys) {
+        value = *static_cast<const std::decay_t<decltype(value)> *>(was_value);
+        any = true;
+      }
+    });
+    std::for_each(layer->bones.begin(), layer->bones.end(), bone_values_from_changes);
+  }
+  if (any) {
+    animation_record(doc);
+    animation_evaluate_kept(doc);
+  }
+}
+
 /* A bone posed after action bone actions are played (Follow Point, Limit to Shape, Look At, an outer parent): what
  * those actions read may change once it is. */
 static bool posed_after_action_bones(const Document &doc)
@@ -2979,6 +3465,7 @@ static void drivers_of_references_play(Document &doc)
   std::vector<float> was = copies.size() > 1 ? shown() : std::vector<float>();
   for (size_t round = 0; round < copies.size(); round++) {
     drivers_play(doc);
+    references_driven_looks(doc);
     references_build(doc);
     if (round + 1 == copies.size()) {
       break;
@@ -3048,9 +3535,10 @@ static void evaluate_frame(Document &doc, int frame, bool recorded)
   doc.frame_current = frame;
   /* Before references copy their originals. */
   drivers_play(doc);
-  /* References show their originals as they now are. */
+  /* References show their originals as they now are, in the looks drivers give them now. */
   {
     OANIM_PROFILE("eval_references");
+    references_driven_looks(doc);
     references_build(doc);
     drivers_of_references_play(doc);
   }
@@ -3206,6 +3694,14 @@ void layer_strip_keys(Layer &layer, bool from_now, bool keep_actions)
     ch.last = value;
     ch.has_last = true;
   });
+  for (Shape &shape : layer.drawing.shapes) {
+    shape_each_color(shape, [](ColorKeys &keys, Color &color, bool /*fill*/) {
+      color = keys.made() ? color_in_range(color) : color;
+      for (size_t i = 0; i < COLOR_PARTS && keys.made(); i++) {
+        keys[i].last = color_part(color, i);
+      }
+    });
+  }
   if (from_now) {
     /* The pose now becomes the setup: the points' changes from it are 0, and recording must see
      * that as how they were, not as an edit. */
@@ -3246,11 +3742,23 @@ void bone_strip_keys(Bone &bone)
   bone_other_channels(bone, strip);
 }
 
+static void layers_walk_in_range(std::vector<Layer> &layers)
+{
+  for (Layer &layer : layers) {
+    setups_in_range(layer);
+    layers_walk_in_range(layer.children);
+  }
+}
+
 void animation_strip_action_bones(Document &doc)
 {
   frame_drawings_store(doc);
   frame_drawings_clear_action(doc.layers);
+  colors_edited_whole(doc.layers);
   layers_for_each_channel_if(doc.layers, action_bones_added, [&](auto &ch, auto &value) {
+    if (ch.keyed_by_hand && ch.has_last && !(value == ch.last)) {
+      unkeyed_edit_lands(ch, value);
+    }
     value -= ch.from_action_bones + ch.fix_between;
     ch.last -= ch.from_action_bones + ch.fix_between;
     ch.from_action_bones = {};
@@ -3259,6 +3767,7 @@ void animation_strip_action_bones(Document &doc)
     ch.action_played = {};
     ch.action_slope = {};
   });
+  layers_walk_in_range(doc.layers);
   doc.action_bones_applied = false;
 }
 
@@ -4079,6 +4588,17 @@ template<typename C, typename V> static auto action_setup_of(const C &ch, const 
   return g_channel_is_change && !ch.animated() ? std::decay_t<V>{} : channel_setup(ch, value);
 }
 
+/* Counts what one action or fix adds to a bone's size at its setup's (Channel::ActionPlayed): `delta` where that is what it
+ * plays from, `setup`, else delta_at(the setup's). */
+template<typename T, typename F> static void action_at_rest_add(Channel<T> &ch, const T &setup, const T &delta, F &&delta_at)
+{
+  if constexpr (std::is_same_v<T, float2>) {
+    if (const float2 *rest = size_rest(ch)) {
+      ch.action_played.at_rest += ch.animated() || setup == *rest ? delta : delta_at(*rest);
+    }
+  }
+}
+
 /* A channel's timeline in action `name` with its setup value at frame 0, sampled at a fractional
  * frame (between the whole frames either side). */
 template<typename T>
@@ -4458,9 +4978,12 @@ static bool action_bone_action_turns(const Layer &owner, const std::string &by, 
     if (bone->controller_knob_independent && (moves_from(bone->parent) || moves_from(bone->controller_knob_parent))) {
       return true;
     }
-    /* Its constraints move it too: an action moving one's target (or what it hangs from) plays first. */
+    /* Its constraints move it too: an action moving one's target (or what it hangs from) plays first. (Not a spring's
+     * Push Bone, which moves only how the knob is shown.) */
     for (const BoneConstraint &c : bone->constraints) {
-      if (c.enabled && c.influence > 0.0f && controller_constraint_works(c.type) && c.target != 0 && moves_from(c.target)) {
+      if (c.enabled && c.influence > 0.0f && controller_constraint_works(c.type) &&
+          c.type != BoneConstraintType::Dynamics && c.target != 0 && moves_from(c.target))
+      {
         return true;
       }
     }
@@ -5892,6 +6415,18 @@ template<typename T> static T fix_between_edited(FixMains *mains, const Channel<
   return mains->between(ch, ch.keys, ch.evaluate(0), float(frame));
 }
 
+FixBetween::FixBetween(const Document &doc) : mains_(fix_mains_edited(doc)) {}
+
+float FixBetween::at(const Channel<float> &ch, int frame) const
+{
+  return fix_between_edited(mains_.get(), ch, frame);
+}
+
+float2 FixBetween::at(const Channel<float2> &ch, int frame) const
+{
+  return fix_between_edited(mains_.get(), ch, frame);
+}
+
 std::string bone_fix_name(const Layer &owner, const BoneFix &fix, bool edited, int frame)
 {
   std::vector<std::string> names;
@@ -6134,6 +6669,69 @@ std::string document_bone_fix_new(Document &doc, uint64_t owner_id, const std::v
   return name;
 }
 
+/* The fix that is `fix`'s own mirror image on the other side's bones (`follows`, in its order), empty when none is: with several on the
+ * same bones, one named as it is for the other side, else one that ends the mirrored way, else the first none of the others has. */
+static std::string bone_fix_partner(const Document &doc, const Layer &owner, const BoneFix &fix, const std::vector<uint64_t> &follows)
+{
+  const auto as_set = [](std::vector<uint64_t> ids) {
+    std::sort(ids.begin(), ids.end());
+    return ids;
+  };
+  const std::vector<uint64_t> own = as_set(fix.follows), other = as_set(follows);
+  std::vector<const BoneFix *> mine, theirs;
+  for (const BoneFix &f : owner.bone_fixes) {
+    if (as_set(f.follows) == own) {
+      mine.push_back(&f);
+    }
+    if (as_set(f.follows) == other) {
+      theirs.push_back(&f);
+    }
+  }
+  /* Which way each bone of `fix` goes, on the other side. */
+  const auto ways = [&](const BoneFix &f, bool mirrored) {
+    const bool edited = doc.action == f.name && doc.action_layer == owner.id;
+    const float end = bone_fix_play(owner, f, edited).end;
+    std::vector<std::array<int, 2>> out;
+    for (const uint64_t id : fix.follows) {
+      const Bone *b = bone_find(owner, mirrored ? id : bone_mirror_id(owner, id));
+      const float2 at = b ? bone_fix_at(*b, f, edited, end) : float2();
+      const float least = b && bone_is_controller(*b) ? 1e-2f : 1e-3f;
+      const auto sign = [&](float v) { return v > least ? 1 : v < -least ? -1 : 0; };
+      out.push_back({mirrored ? -sign(at.x) : sign(at.x), sign(at.y)});
+    }
+    return out;
+  };
+  const auto named_for_it = [&](const BoneFix &m, const BoneFix &t) {
+    const Bone *first = bone_find(owner, m.follows.front());
+    const std::string to = action_mirror_name(m.name, first ? first->name : std::string());
+    return !m.auto_name && to != m.name && t.name == to;
+  };
+  std::vector<bool> taken(theirs.size());
+  std::vector<const BoneFix *> partner(mine.size());
+  const auto pair = [&](auto &&fits) {
+    for (size_t m = 0; m < mine.size(); m++) {
+      for (size_t t = 0; t < theirs.size() && !partner[m]; t++) {
+        if (!taken[t] && theirs[t] != mine[m] && fits(*mine[m], *theirs[t])) {
+          partner[m] = theirs[t];
+          taken[t] = true;
+        }
+      }
+    }
+  };
+  pair(named_for_it);
+  pair([&](const BoneFix &m, const BoneFix &t) { return ways(m, true) == ways(t, false); });
+  /* (Following bones of both sides, the others are none of its.) */
+  if (own != other) {
+    pair([](const BoneFix &, const BoneFix &) { return true; });
+  }
+  for (size_t m = 0; m < mine.size(); m++) {
+    if (mine[m]->name == fix.name) {
+      return partner[m] ? partner[m]->name : std::string();
+    }
+  }
+  return {};
+}
+
 std::string document_bone_fix_mirror(Document &doc, uint64_t owner_id, const std::string &name, bool *r_replaced)
 {
   if (r_replaced) {
@@ -6155,16 +6753,10 @@ std::string document_bone_fix_mirror(Document &doc, uint64_t owner_id, const std
   if (!sided) {
     return {};
   }
-  const auto as_set = [](std::vector<uint64_t> ids) {
-    std::sort(ids.begin(), ids.end());
-    return ids;
-  };
-  std::string was;
-  for (const BoneFix &f : owner->bone_fixes) {
-    if (f.name != fix.name && as_set(f.follows) == as_set(mirrored.follows)) {
-      was = f.name;
-    }
-  }
+  /* (In its place among the fixes, which says whose it is where several go the same way.) */
+  const std::string was = bone_fix_partner(doc, *owner, fix, mirrored.follows);
+  const size_t place = size_t(std::find_if(owner->bone_fixes.begin(), owner->bone_fixes.end(), [&](const BoneFix &f) { return f.name == was; }) -
+                              owner->bone_fixes.begin());
   if (!was.empty()) {
     document_action_delete(doc, owner_id, was);
     if (r_replaced) {
@@ -6175,8 +6767,8 @@ std::string document_bone_fix_mirror(Document &doc, uint64_t owner_id, const std
   document_action_mirror(doc, owner_id, fix.name, made);
   owner = layer_find(doc, owner_id);
   mirrored.name = made;
-  owner->bone_fixes.push_back(mirrored);
-  std::string named = bone_fix_name(*owner, owner->bone_fixes.back());
+  const auto put = owner->bone_fixes.insert(owner->bone_fixes.begin() + ptrdiff_t(std::min(place, owner->bone_fixes.size())), mirrored);
+  std::string named = bone_fix_name(*owner, *put);
   if (!fix.auto_name) {
     const Bone *first = bone_find(*owner, fix.follows.front());
     named = action_mirror_name(fix.name, first ? first->name : std::string());
@@ -6234,19 +6826,6 @@ bool document_bone_fix_follow(Document &doc, uint64_t owner_id, const std::strin
   }
   animation_evaluate(doc, doc.frame_current);
   return true;
-}
-
-float2 bone_actions_move_at(const Layer &owner, size_t i, int frame)
-{
-  std::vector<Bone> bones = owner.bones;
-  for (Bone &b : bones) {
-    b.position = bone_position_at(b, frame, true);
-    b.angle = bone_angle_at(b, frame, true);
-    b.scale = b.scale_keys.animated() ? b.scale_keys.evaluate(frame) : b.scale - b.scale_keys.from_action_bones;
-  }
-  const float2 keyed = bone_transform_from_position(owner.bones[i], bones[i].position);
-  action_bone_actions_add_at(owner, frame, bones, false);
-  return bone_transform_from_position(owner.bones[i], bones[i].position) - keyed;
 }
 
 /* The frame each action bone action is at with `owner`'s bones as `bones` has them (own values, posed on `frame`), but the
@@ -6322,10 +6901,6 @@ void action_bone_actions_add_at(const Layer &owner, int frame, std::vector<Bone>
   if (frame == 0 || owner.actions.empty() || bones.size() != owner.bones.size()) {
     return;
   }
-  std::vector<float2> keyed;
-  for (const Bone &b : bones) {
-    keyed.push_back(b.position);
-  }
   /* Every driving bone's angle on that frame picks its action's frame first, as on the frame shown. */
   ActionOwnLengths lengths;
   const auto playing_now = [&] {
@@ -6333,6 +6908,20 @@ void action_bone_actions_add_at(const Layer &owner, int frame, std::vector<Bone>
     action_own_frames(owner, frame, lengths, now);
     return now;
   };
+  /* Each bone the actions can move, its own layer's with its keys, and where it is worked out. */
+  std::vector<std::pair<const Bone *, Bone *>> moved;
+  for (size_t j = 0; j < bones.size(); j++) {
+    moved.emplace_back(&owner.bones[j], &bones[j]);
+  }
+  for (const ActionBonesInside &in : inside) {
+    for (size_t j = 0; in.bones && j < std::min(in.bones->size(), in.layer->bones.size()); j++) {
+      moved.emplace_back(&in.layer->bones[j], &(*in.bones)[j]);
+    }
+  }
+  std::vector<float2> keyed;
+  for (const auto &[from, to] : moved) {
+    keyed.push_back(to->position);
+  }
   /* The action bones' own angles: they pick the frames, so nothing else moves them. */
   std::set<const void *> driving, action_bones;
   for (const std::string &name : owner.actions) {
@@ -6432,9 +7021,9 @@ void action_bone_actions_add_at(const Layer &owner, int frame, std::vector<Bone>
     });
   }
   /* On Path: its keys hold where it is, as on the frame shown. */
-  for (size_t j = 0; on_path && j < bones.size(); j++) {
-    if (channel_on_path_at(owner.bones[j].position_keys, frame)) {
-      bones[j].position = keyed[j];
+  for (size_t j = 0; on_path && j < moved.size(); j++) {
+    if (channel_on_path_at(moved[j].first->position_keys, frame)) {
+      moved[j].second->position = keyed[j];
     }
   }
 }
@@ -6474,6 +7063,9 @@ void animation_refresh_action_bones(Document &doc)
   else {
     find_action_bone_layers(doc, involved);
     g_action_bone_layers = &involved;
+  }
+  for (const Layer *layer : *g_action_bone_layers) {
+    colors_edited_whole(const_cast<Layer &>(*layer), true);
   }
   layers_for_each_channel_if(doc.layers, action_bones_added, [&](auto &ch, auto &value) {
     value -= ch.from_action_bones + ch.fix_between;
@@ -6554,10 +7146,8 @@ static void apply_action_bone_actions(Document &doc, int frame)
   switches_clear_rig(doc.layers);
   frame_drawings_clear_action(doc.layers);
   apply_action_bone_actions_playing(doc, frame);
-  if (doc.action_bones_applied) {
-    for (const Layer *layer : *g_action_bone_layers) {
-      colors_added_stop(const_cast<Layer &>(*layer));
-    }
+  for (const Layer *layer : *g_action_bone_layers) {
+    colors_added_stop(const_cast<Layer &>(*layer));
   }
   if (own) {
     g_action_bone_layers = nullptr;
@@ -6709,8 +7299,9 @@ static void apply_action_bone_actions_playing(Document &doc, int frame)
           }
         }
         const auto delta = action_bone_sample(it->second, setup, t, ch.constant) - setup;
-        action_slope_add(ch, value, setup, delta,
-                         [&](const auto &s) { return action_bone_sample(it->second, s, t, ch.constant) - s; });
+        const auto delta_at = [&](const auto &s) { return action_bone_sample(it->second, s, t, ch.constant) - s; };
+        action_slope_add(ch, value, setup, delta, delta_at);
+        action_at_rest_add(ch, setup, delta, delta_at);
         /* The value and what it was last recorded as both move, so an edit stays an edit. */
         value += delta;
         ch.last += delta;
@@ -6780,11 +7371,13 @@ static void apply_action_bone_actions_playing(Document &doc, int frame)
         if (!adds(setup, delta)) {
           return;
         }
-        action_slope_add(ch, value, setup, delta, [&](const auto &s) {
+        const auto delta_at = [&](const auto &s) {
           auto d = s - s;
           adds(s, d);
           return d;
-        });
+        };
+        action_slope_add(ch, value, setup, delta, delta_at);
+        action_at_rest_add(ch, setup, delta, delta_at);
         value += delta;
         ch.last += delta;
         ch.from_action_bones += delta;
@@ -6839,10 +7432,11 @@ static void apply_action_bone_actions_playing(Document &doc, int frame)
       layers_for_each_channel_if(owner.children, keyed, show);
     }
     /* A bone's position On Path (Channel::on_path) is where its keys hold from its first to its last: what the
-     * actions added is left out there (its value and what it was recorded as alike, so an edit stays an edit). Not
-     * while the layer's action is edited: its keys are the action's then. */
-    if (!(owner.id == doc.action_layer && !doc.action.empty())) {
-      for (Bone &b : owner.bones) {
+     * actions added is left out there (its value and what it was recorded as alike, so an edit stays an edit), in the
+     * bone layers inside, whose bones they move too, as well (not one whose keys are those of an action being edited:
+     * channel_on_path). */
+    layer_and_inside(owner, [&](Layer &layer) {
+      for (Bone &b : layer.bones) {
         Channel<float2> &ch = b.position_keys;
         if (channel_on_path_at(ch, frame) && !(ch.from_action_bones == float2{0.0f, 0.0f})) {
           /* Its position with it, where that was taken from its Transform: else that reads as an edit. */
@@ -6855,7 +7449,7 @@ static void apply_action_bone_actions_playing(Document &doc, int frame)
           ch.from_action_bones = float2{0.0f, 0.0f};
         }
       }
-    }
+    });
   }
 }
 
@@ -7872,6 +8466,8 @@ std::vector<ChannelRef> layer_channels(Layer &layer, bool drawing, const std::st
       }
       add(cb + "weight", c.weight_keys, c.weight);
       add(cb + "wind_catch", c.wind_catch_keys, c.wind_catch);
+      add(cb + "push_position", c.push_position_keys, c.push_position);
+      add(cb + "push_rotation", c.push_rotation_keys, c.push_rotation);
       add(cb + "gravity", c.gravity_keys, c.gravity);
       add(cb + "wind", c.wind_keys, c.wind);
       add(cb + "wind_direction", c.wind_direction_keys, c.wind_direction);
@@ -7902,6 +8498,11 @@ std::vector<ChannelRef> layer_channels(Layer &layer, bool drawing, const std::st
   /* A mask row's End Lines at Edge Reach. */
   for (size_t i = 0; i < layer.masks.size(); i++) {
     add("masks[" + std::to_string(i) + "].reach", layer.masks[i].line_reach_keys, layer.masks[i].line_reach);
+  }
+  /* A Joint Patch's, by its id. */
+  for (JointSettings &s : layer.joint_settings) {
+    add(joint_patch_path(s.patch, "length"), s.length_keys, s.length);
+    add(joint_patch_path(s.patch, "side"), s.side_keys, s.side);
   }
   /* A Boolean modifier's targets' Smoothing. */
   for (size_t i = 0; i < layer.modifiers.size(); i++) {
@@ -8218,6 +8819,8 @@ static bool layer_channel_direct(Layer &layer, const std::string &path, ChannelR
     if (field == "follow_shift3") return take(c.follow_shift3_keys, c.follow_shift3);
     if (field == "weight") return take(c.weight_keys, c.weight);
     if (field == "wind_catch") return take(c.wind_catch_keys, c.wind_catch);
+    if (field == "push_position") return take(c.push_position_keys, c.push_position);
+    if (field == "push_rotation") return take(c.push_rotation_keys, c.push_rotation);
     if (field == "gravity") return take(c.gravity_keys, c.gravity);
     if (field == "wind") return take(c.wind_keys, c.wind);
     if (field == "wind_direction") return take(c.wind_direction_keys, c.wind_direction);
@@ -8362,7 +8965,7 @@ int layer_ik_shown_keys(Layer &layer, const Layer &shown, int frame, const std::
       }
     }
     if (!ch.animated()) {
-      ch.set_key(0, first_setup_key(ch, unturned, true));
+      first_setup_key_put(ch, unturned, true);
     }
     /* On the chain's other keys its own angles are what shows: it is held there where this key would take it along. */
     const Channel<float> before = ch;
@@ -8416,7 +9019,7 @@ int layer_insert_keys(Layer &layer, int frame)
     /* Keys hold the value without what action bone actions add. */
     const auto base = value - ch.from_action_bones;
     if (!ch.animated() && frame != 0) {
-      ch.set_key(0, first_setup_key(ch, base, g_channel_is_change));
+      first_setup_key_put(ch, base, g_channel_is_change);
     }
     ShownKey(ch, value, frame).put(ch, frame);
     ch.last = value;
@@ -8429,14 +9032,14 @@ int layer_insert_keys(Layer &layer, int frame)
 int layer_insert_filtered_keys(Layer &layer, const KeyFilter &filter, int frame, bool own_angles)
 {
   int count = 0;
-  const auto key = [&](auto &ch, auto &value, bool change) {
+  const auto key = [&](auto &ch, auto &value, const std::string &path) {
     /* As layer_insert_keys: a setting keyed only by hand (a mask's Reach) waits to be keyed so. */
     if ((ch.keyed_by_hand && !ch.animated()) || on_key_only_none(ch, value, frame)) {
       return;
     }
     const auto base = value - ch.from_action_bones;
     if (!ch.animated() && frame != 0) {
-      ch.set_key(0, first_setup_key(ch, base, change));
+      first_setup_key_put_on(layer, path, ch, base);
     }
     ShownKey(ch, value, frame).put(ch, frame);
     ch.last = value;
@@ -8449,10 +9052,10 @@ int layer_insert_filtered_keys(Layer &layer, const KeyFilter &filter, int frame,
   }
   for (const ChannelRef &ref : refs) {
     if (ref.scalar) {
-      key(*ref.scalar, *ref.scalar_value, channel_path_is_change(ref.path));
+      key(*ref.scalar, *ref.scalar_value, ref.path);
     }
     else if (ref.vector) {
-      key(*ref.vector, *ref.vector_value, channel_path_is_change(ref.path));
+      key(*ref.vector, *ref.vector_value, ref.path);
     }
   }
   return count;
@@ -8520,7 +9123,7 @@ int layer_toggle_keys(Layer &layer, const std::vector<std::string> &paths, int f
   if (!keyed) {
     layer_ik_shown_keys(layer, layer, frame, [&](const void *ch) { return refs_have(refs, ch); });
   }
-  const auto toggle = [&](auto &ch, auto &value, bool change) {
+  const auto toggle = [&](auto &ch, auto &value, const std::string &path) {
     if (keyed) {
       count += delete_key(ch, value, frame) ? 1 : 0;
       return;
@@ -8528,7 +9131,7 @@ int layer_toggle_keys(Layer &layer, const std::vector<std::string> &paths, int f
     const auto base = value - ch.from_action_bones;
     if (!ch.animated() && frame != 0) {
       /* The setup key takes the value from before an edit not yet keyed. */
-      ch.set_key(0, first_setup_key(ch, base, change));
+      first_setup_key_put_on(layer, path, ch, base);
     }
     ShownKey(ch, value, frame).put(ch, frame);
     ch.last = value;
@@ -8537,10 +9140,10 @@ int layer_toggle_keys(Layer &layer, const std::vector<std::string> &paths, int f
   };
   for (const ChannelRef &ref : refs) {
     if (ref.scalar) {
-      toggle(*ref.scalar, *ref.scalar_value, channel_path_is_change(ref.path));
+      toggle(*ref.scalar, *ref.scalar_value, ref.path);
     }
     else {
-      toggle(*ref.vector, *ref.vector_value, channel_path_is_change(ref.path));
+      toggle(*ref.vector, *ref.vector_value, ref.path);
     }
   }
   for (Bone &bone : layer.bones) {
@@ -8715,6 +9318,121 @@ bool layer_keys_loop(const Layer &layer)
   return loops;
 }
 
+/* `f(channel, key)` for every Cycle key of the timeline being edited, always in the same order. */
+template<typename F> static void cycle_keys_each(std::vector<Layer> &layers, F &&f)
+{
+  for (Layer &layer : layers) {
+    layer_for_each_channel<false>(layer, [&](auto &ch, auto & /*value*/) {
+      for (auto &k : ch.keys) {
+        if (k.interp == Interp::Cycle) {
+          f(ch, k);
+        }
+      }
+    });
+    cycle_keys_each(layer.children, f);
+  }
+}
+
+std::vector<PlayedOver> document_played_over(const Document &doc)
+{
+  std::vector<PlayedOver> out;
+  cycle_keys_each(const_cast<Document &>(doc).layers, [&](const auto &ch, const auto &k) {
+    const PlayedOver over{cycle_start(ch, k), k.frame, &k == &ch.keys.back()};
+    if (over.start < over.end && std::find(out.begin(), out.end(), over) == out.end()) {
+      out.push_back(over);
+    }
+  });
+  return out;
+}
+
+CyclesLanding::CyclesLanding(Document &doc, int frame) : doc_(doc), frame_(frame)
+{
+  animation_record(doc);
+  /* (One that starts over from its own frame plays nothing over: it holds.) */
+  cycle_keys_each(doc.layers, [&](const auto & /*ch*/, auto &k) {
+    if (k.frame == frame) {
+      were_.push_back({k.cycle_absolute, k.cycle_frame});
+      k.cycle_absolute = true;
+      k.cycle_frame = frame;
+    }
+  });
+  doc.frame_current = frame;
+  animation_evaluate(doc, frame);
+}
+
+CyclesLanding::~CyclesLanding()
+{
+  animation_record(doc_);
+  size_t i = 0;
+  cycle_keys_each(doc_.layers, [&](const auto & /*ch*/, auto &k) {
+    if (k.frame == frame_ && i < were_.size()) {
+      std::tie(k.cycle_absolute, k.cycle_frame) = were_[i++];
+    }
+  });
+  animation_evaluate(doc_, frame_);
+}
+
+/* The last frame at or before `frame` on which what `ch` plays isn't what it played on the frame before, if after `since`; else
+ * `since`. */
+template<typename T> static int channel_last_moving(const Channel<T> &ch, int frame, int since)
+{
+  if (ch.keys.empty() || since >= frame) {
+    return since;
+  }
+  const auto at = [&](int f) { return ch.evaluate(frame_played(f)); };
+  /* (Between equal keys what is worked out can differ by a rounding: that is no move.) */
+  const auto alike = [&](const T &a, const T &b) {
+    if constexpr (std::is_same_v<T, float>) {
+      return a == b || (!ch.constant && std::fabs(a - b) <= 1e-6f * std::max(1.0f, std::fabs(a)));
+    }
+    else if constexpr (std::is_same_v<T, float2>) {
+      return a == b || (!ch.constant && distance(a, b) <= 1e-6f * std::max(1.0f, length(a)));
+    }
+    else {
+      return a == b;
+    }
+  };
+  /* Whether a path goes out and comes back between two keys. */
+  const auto leaves = [](const Key<T> &a, const Key<T> &b) {
+    if constexpr (std::is_same_v<T, float2>) {
+      return stretch_handles_own(a, b) || !b.path_controls.empty();
+    }
+    return false;
+  };
+  /* What each stretch between two keys, or loop past a Cycle key, shows, the last one first. */
+  for (size_t i = ch.keys.size(); i-- > 0;) {
+    const Key<T> &from = ch.keys[i];
+    const Key<T> *next = i + 1 < ch.keys.size() ? &ch.keys[i + 1] : nullptr;
+    if (from.frame >= frame) {
+      continue;
+    }
+    if (from.frame <= since && next && next->frame <= since) {
+      break;
+    }
+    const int end = next ? std::min(frame, next->frame) : frame;
+    int start = from.frame;
+    int f = end;
+    if (from.interp == Interp::Cycle) {
+      /* (Played over and over up to the next key: the last round tells, and that key's own frame.) */
+      const int round = from.frame - cycle_start(ch, from);
+      start = std::max(start, end - std::max(round, 0) - 1);
+    }
+    else if (!next) {
+      continue;
+    }
+    else if (next->interp != Interp::Cycle && !leaves(from, *next) && alike(at(from.frame), at(next->frame))) {
+      /* (Both ends alike: nothing between them, or as good as.) */
+      continue;
+    }
+    for (start = std::max(start, since); f > start; f--) {
+      if (!alike(at(f), at(f - 1))) {
+        return f;
+      }
+    }
+  }
+  return since;
+}
+
 int brush_boil_step(Document &doc, const Layer &layer, const BrushSettings &brush, int frame)
 {
   const BrushBoil mode = BrushBoil(std::clamp(brush.boil_mode, 0, int(BrushBoil::WhileMoving)));
@@ -8765,22 +9483,12 @@ int brush_boil_step(Document &doc, const Layer &layer, const BrushSettings &brus
       step = int(std::distance(keys.begin(), keys.upper_bound(frame)));
     }
     else {
-      /* The last frame at or before this one that moves (inside a stretch between keys that hold different things):
-       * on a hold the step stays what it was when the hold began. */
-      const std::vector<int> ks(keys.begin(), keys.end());
+      /* The last frame at or before this one that moves: on a hold the step stays what it was when the hold began. */
       int last_moving = -1;
-      for (size_t i = 0; i + 1 < ks.size() && ks[i] < frame; i++) {
-        bool moves = false;
-        for (Layer *l : chain) {
-          layer_for_each_channel(*l, [&](auto &ch, auto & /*value*/) {
-            if (!moves && ch.keys.size() > 1 && !(ch.evaluate(ks[i]) == ch.evaluate(ks[i + 1]))) {
-              moves = true;
-            }
-          });
-        }
-        if (moves) {
-          last_moving = std::min(frame, ks[i + 1]);
-        }
+      for (Layer *l : chain) {
+        layer_for_each_channel(*l, [&](auto &ch, auto & /*value*/) {
+          last_moving = std::max(last_moving, channel_last_moving(ch, frame, last_moving));
+        });
       }
       step = last_moving < 0 ? 0 : steps_to(last_moving);
     }
@@ -8868,6 +9576,8 @@ std::string channel_label(Layer &layer, const std::string &path, bool owner)
       {"gravity", "Gravity"},
       {"wind", "Wind"},
       {"wind_catch", "Wind Catch"},
+      {"push_position", "Push Position"},
+      {"push_rotation", "Push Rotation"},
       {"wind_direction", "Wind Direction"},
       {"wind_gusts", "Gusts"},
       {"wind_gust_speed", "Gust Speed"},
@@ -8890,6 +9600,16 @@ std::string channel_label(Layer &layer, const std::string &path, bool owner)
   if (path.rfind("masks[", 0) == 0) {
     /* "Mask 1: Reach". */
     const std::string name = "Mask " + std::to_string(std::atoi(path.c_str() + 6) + 1) + ": Reach";
+    return owner ? layer.name + ": " + name : name;
+  }
+  if (path.rfind("joint_patches[", 0) == 0) {
+    /* "Joint Patch: Length", numbered where the layer has several. */
+    const uint64_t id = std::strtoull(path.c_str() + 14, nullptr, 10);
+    std::string name = "Joint Patch";
+    for (size_t i = 0; layer.joint_settings.size() > 1 && i < layer.joint_settings.size(); i++) {
+      name += layer.joint_settings[i].patch == id ? " " + std::to_string(i + 1) : "";
+    }
+    name += path.ends_with("].side") ? ": Side" : ": Length";
     return owner ? layer.name + ": " + name : name;
   }
   bool fill = false;
@@ -9046,8 +9766,9 @@ std::vector<ChannelRef> layer_filtered_channels(Layer &layer, const KeyFilter &f
 static std::vector<ChannelRef> layer_filtered_channels_all(Layer &layer, const KeyFilter &filter)
 {
   std::vector<ChannelRef> refs;
+  const bool pinned_only = filter.pinned_only || (filter.pins_of && filter.pins_of->contains(layer.id));
   /* Pinned ones are asked of every layer every frame (the timeline's Pinned row): most have none. */
-  if (filter.pinned_only) {
+  if (pinned_only) {
     bool any = false;
     layer_for_each_channel<false>(layer, [&](auto &ch, auto & /*value*/) { any |= ch.pinned; });
     if (!any) {
@@ -9069,21 +9790,18 @@ static std::vector<ChannelRef> layer_filtered_channels_all(Layer &layer, const K
     if (!(filter.kinds & kind) || !key_filter_path_matches(filter, ref.path)) {
       continue;
     }
-    if (filter.pinned_only && !(ref.scalar ? ref.scalar->pinned : ref.vector->pinned)) {
+    if (pinned_only && !(ref.scalar ? ref.scalar->pinned : ref.vector->pinned)) {
       continue;
     }
     if (filter.selected_only && !channel_thing_selected(layer, ref.path, filter)) {
       continue;
     }
     if (picked_bones && ref.path.rfind("bones[\"", 0) == 0 && !channel_thing_selected(layer, ref.path, filter) &&
-        !(filter.picked_bones_or_all && (ref.scalar ? ref.scalar->pinned : ref.vector->pinned)))
+        !((filter.picked_bones_or_all || filter.pins_of) && (ref.scalar ? ref.scalar->pinned : ref.vector->pinned)))
     {
       continue;
     }
     refs.push_back(ref);
-  }
-  if (filter.pinned_only) {
-    return refs;
   }
   return refs;
 }
@@ -9130,7 +9848,8 @@ static void filtered_for_each_all(const std::vector<Layer *> &layers, const KeyF
     /* A drawing's channels are all points' (KEY_POINTS), so without a path they are gone through as they
      * are, not named one by one: the timeline asks this of every row each frame, and a big rig has
      * hundreds of thousands. The layer's own channels (a few) go by name. */
-    if (filter.path.empty() && !filter.pinned_only && !layer->is_reference() && layer->id != CAMERA_LAYER_ID) {
+    if (filter.path.empty() && !filter.pinned_only && !(filter.pins_of && filter.pins_of->contains(layer->id)) &&
+        !layer->is_reference() && layer->id != CAMERA_LAYER_ID) {
       KeyFilter own = filter;
       own.kinds &= ~uint32_t(KEY_POINTS);
       if (own.kinds != 0) {
@@ -9418,7 +10137,7 @@ static void ik_paths_change_selected(Layer &layer, const std::function<void(KeyS
         continue;
       }
       const int before = path[k - 1].frame;
-      if ((end->pin_keys.animated() ? end->pin_keys.evaluate(before) : end->pin) == IK_PIN_NONE) {
+      if ((end->pin_keys.animated() ? end->pin_keys.evaluate(frame_played(before)) : end->pin) == IK_PIN_NONE) {
         const Key<float2> changed = std::exchange(path[k], was);
         if (ik_fk_stretch_shaped(end->path_keys, before, was.frame)) {
           path[k] = changed;
@@ -11366,7 +12085,7 @@ static int clipboard_paste(const KeyClipboard &clipboard, const Document &doc, c
         /* Not keyed yet, its setup is keyed first, as keying it by hand does: a lone key holds on every frame,
          * frame 0's setup pose too. */
         if (!channel.animated() && (at != 0 || pose) && value) {
-          channel.set_key(0, first_setup_key(channel, *value - channel.from_action_bones, channel_path_is_change(ref.path)));
+          first_setup_key_put_on(*found, ref.path, channel, *value - channel.from_action_bones);
         }
         auto &placed = channel.set_key(pose ? FRAME_POSE : at, key.value);
         /* Frame 0's key keeps its rest and pose apart (Key::posed). */

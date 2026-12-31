@@ -329,10 +329,11 @@ template<typename T> struct Channel {
     bool operator==(const ActionSlope &) const { return true; }
   } action_slope;
   /* An action bone action or fix plays into it now, moving it or holding it where its keys are (an action keys every
-   * bone, most held still): with Auto Keying off an edit to it lands only by the slope above. Never saved, never
-   * compared. */
+   * bone, most held still): with Auto Keying off an edit to it lands only by the slope above. `at_rest`, a bone's size
+   * only: what they add to it at its setup's, as they do once it is keyed. Never saved, never compared. */
   struct ActionPlayed {
     bool on = false;
+    T at_rest{};
     bool operator==(const ActionPlayed &) const { return true; }
   } action_played;
   /* Animated, and changed on the frame shown with no key made of it (Auto Keying off): there till another frame is gone
@@ -453,8 +454,21 @@ template<typename T> void key_speeds_set(std::vector<Key<T>> &keys, size_t i, co
 template<typename T> void key_timing_set(std::vector<Key<T>> &keys, size_t i, TimingCurve curve);
 /* On Path (Channel::on_path): whether `frame` is from its first key to its last, where its keys hold where it is and
  * actions add nothing. */
-/* On Path, with keys enough to hold a path (two or more): with fewer it is keyed as any channel is, onto the actions. */
+/* On Path, with keys enough to hold a path (two or more): with fewer it is keyed as any channel is, onto the actions, as it is
+ * while an action is edited: its keys are that one's then. */
 bool channel_on_path(const Channel<float2> &ch);
+/* The frame Cycle key `k` of `ch` starts over from. */
+template<typename T> int cycle_start(const Channel<T> &ch, const Key<T> &k)
+{
+  return k.cycle_absolute ? k.cycle_frame : k.cycle_back > 0 ? k.frame - k.cycle_back : ch.keys.front().frame;
+}
+/* Where keys are played over: a Cycle key's frame and the one it starts over from, `last` where no key comes after it in
+ * its channel. */
+struct PlayedOver {
+  int start = 0, end = 0;
+  bool last = false;
+  bool operator==(const PlayedOver &) const = default;
+};
 /* Whether its last key plays its keys over from then on (a Cycle with something before it to play). */
 bool channel_loops_on(const Channel<float2> &ch);
 bool channel_on_path_at(const Channel<float2> &ch, int frame);
@@ -583,6 +597,18 @@ struct ChannelKeysQuiet {
   ~ChannelKeysQuiet();
   ChannelKeysQuiet(const ChannelKeysQuiet &) = delete;
   ChannelKeysQuiet &operator=(const ChannelKeysQuiet &) = delete;
+};
+
+/* While one lives, evaluate() on this thread gives a Cycle key's own value on the key's frame, where the loop's first pose
+ * shows: what a key made there from it holds, for the stretch that arrives at it. */
+struct CycleKeysOwnValues {
+  CycleKeysOwnValues();
+  ~CycleKeysOwnValues();
+  CycleKeysOwnValues(const CycleKeysOwnValues &) = delete;
+  CycleKeysOwnValues &operator=(const CycleKeysOwnValues &) = delete;
+
+ private:
+  bool was_;
 };
 
 /* A key's interpolation and its settings: everything but its frame, value, colour and selection. */

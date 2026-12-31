@@ -23,6 +23,8 @@ namespace oanim {
 
 struct Document;
 struct Layer;
+/* (data/document.hh, which anything using a DrawStep includes.) */
+struct MaskPiece;
 
 enum class DrawOrderMode { Normal, Front, Behind };
 
@@ -38,11 +40,24 @@ bool draw_order_mode_from_identifier(const std::string &identifier, DrawOrderMod
 
 /* One thing drawn, bottom first: a drawing layer, or a faded or blended group drawn as one image. `masked`:
  * it and the groups holding it (within what was resolved) that have masks, outermost first: all of
- * their masks apply to it. */
+ * their masks apply to it.
+ *
+ * A layer whose mask follows Draw Order (LayerMask::follow_order) isn't one step but several, each straight after a
+ * layer that masks it: `pieces` says which piece of which layer a step is (drawn within a MaskPiecesScope of them), its
+ * `masked` holds the masks of the layer it lies on too, and `opacity` is that of the faded groups it was taken out of. */
 struct DrawStep {
   const Layer *layer = nullptr;
   std::vector<const Layer *> masked;
+  std::vector<MaskPiece> pieces;
+  float opacity = 1.0f;
 };
+
+/* What a step is, for telling one render's steps from the last's: its layer's id, and for a piece what it lies on too. */
+uint64_t draw_step_id(const DrawStep &step);
+
+/* Whether layers with a mask that follows Draw Order are drawn in their pieces (by the masks on in the viewport, or in
+ * renders), or each once in its own place. */
+enum class DrawPieces { None, Viewport, Render };
 
 using LayerShown = std::function<bool(const Layer &)>;
 
@@ -51,10 +66,14 @@ bool draw_order_any_rule(const std::vector<Layer> &layers);
 
 /* `scope` (a list of layers, top first) as drawn now, bottom first, with every rule applied.
  * Layers `shown` rejects and fully faded ones are left out. */
-std::vector<DrawStep> draw_order_steps(const Document &doc, const std::vector<Layer> &scope, const LayerShown &shown);
+std::vector<DrawStep> draw_order_steps(const Document &doc, const std::vector<Layer> &scope, const LayerShown &shown,
+                                       DrawPieces pieces = DrawPieces::Viewport);
+
+/* The same for the whole document with every faded group opened: its drawing layers alone, pieces and all. */
+std::vector<DrawStep> draw_order_drawings(const Document &doc, const LayerShown &shown);
 
 /* Every drawing layer of the document as drawn now, bottom first (a faded group's layers in its
- * place). */
+ * place), each once: one drawn in pieces in its own place. */
 std::vector<const Layer *> draw_order_layers(const Document &doc, const LayerShown &shown);
 
 /* For the UI: "Normal", "In Front Of Torso", "Behind Head", with " (missing)" for a layer that is

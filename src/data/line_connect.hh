@@ -28,6 +28,9 @@ struct LineConnect {
   uint64_t look_image = 0;
   /* The layer's turn and scale: gaps are measured as the layer shows them. */
   Transform2D shown;
+  /* X mirror editing: a gap is as wide as the side of the layer that shows it narrower has it (`shown` sheared, or turned
+   * and sized unevenly, shows a line and its image differently), so what joins on one side joins on the other. */
+  bool either_side = false;
 };
 
 struct LineConnected {

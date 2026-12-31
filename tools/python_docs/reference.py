@@ -186,7 +186,9 @@ LAYER = [
     ]),
     ("Following bones", "On layers inside a bone layer.", [
         ("parent_bone", "str", "The bone the whole layer follows, or \"\". Set it with `oanim.ops.layer.parent_bone_set`. Read only."),
-        ("parent_bone_deform", "str", "What its Parent Bone moves: `LAYER`, `POINTS` or `CURVE`, or `RIGID` at a head or tail. Read only."),
+        ("parent_bone_deform", "str", "What its Parent Bone moves: `LAYER` (the layer as a whole) or `CURVE` (its points). Read only."),
+        ("parent_bone_head", "float", "How much of the bone, from its head, keeps the drawing's size as the bone stretches, 0 to 1. Read only."),
+        ("parent_bone_tail", "float", "As `parent_bone_head`, from the bone's tail. Read only."),
         ("parent_bone_attached_to", "str", "What it follows of the bone: `BODY`, `HEAD` or `TAIL`. Read only."),
         ("parent_bone_turn", "str", "How it turns at a head or tail: `BONE`, `HALF` or `NONE`. Read only."),
         ("parent_bone_group", "str", "The group whose Parent Bone wins over this layer's own, or \"\". Read only."),
@@ -317,6 +319,9 @@ DATA = [
                               "`brush`. Change them with the `oanim.ops.material` operators. Read only."),
         ("collections", "list", "The names of its collections. Read only."),
         ("draw_order", "list", "The names of the layers as drawn now, the bottom one first. Read only."),
+        ("joint_patches", "list", "Pairs of overlapping layers drawn as one shape: dicts with `id`, `layers` (two names), "
+         "`front`, `length` and `side` (0 to 1), `ends` (`BRUSH`, `FLAT`), `crease` (`WHEN_BENT`, `ALWAYS`, `SHAPE`), `shape`, "
+         "`enabled`, `render`, `creases` and `widths`. Change them with `oanim.ops.mask.joint_add`, `joint_set` and `joint_remove`."),
         ("drivers", "list", "The drivers, which work values out from other values: dicts with `target`, `type`, "
                             "`expression`, `vars`, `value` and more. Change them with the `oanim.ops.anim.driver_` "
                             "operators. Read only."),

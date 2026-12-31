@@ -159,6 +159,18 @@ std::string bone_rename_refusal(const Layer &owner, const Bone &bone, const std:
   return controller_side_named(owner, to);
 }
 
+bool controller_is_slider(const Bone &bone)
+{
+  if (!bone_is_controller(bone) || !bone.controller_contain_knob) {
+    return false;
+  }
+  bool axis[2] = {false, false};
+  for (int side = 0; side < CONTROLLER_SIDES; side++) {
+    axis[controller_side_axis(side)] |= !bone.controller_actions[size_t(side)].empty();
+  }
+  return axis[0] != axis[1];
+}
+
 float controller_side_frames(const Bone &knob, int side)
 {
   if (knob.controller_actions[side].empty()) {

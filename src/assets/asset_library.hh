@@ -48,10 +48,9 @@ struct Preferences {
   /* A pen's pressure curve for Traced brushes: the pressure the pen gives (x) to the pressure they draw with (y),
    * after their stabilizer's average; none, as it comes. Imported with brushes that bring one. */
   TimingCurve pen_pressure_curve;
-  /* What the status bar shows at its right (its right-click menu): the statistics, the frame, the version. */
+  /* What the status bar shows at its right (its right-click menu): the statistics, the frame. (The version always.) */
   bool status_statistics = true;
   bool status_frame = false;
-  bool status_version = false;
   /* Layers editor settings: Auto Focus keeps the list folded down to the selected layers. */
   bool layers_auto_focus = false;
   /* Open Groups While Dragging: a closed group held under a dragged layer opens. */

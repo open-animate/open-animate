@@ -42,7 +42,7 @@ static Layer *tree_layer(Context &C)
     report(ReportType::Warning, "A gradient's one path is its colour stops");
     return nullptr;
   }
-  return layer;
+  return layer_locked_refused(*layer) ? nullptr : layer;
 }
 
 /* A shape named by name, id, or (from the active one) nothing: its index, or -1. */

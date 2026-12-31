@@ -1,9 +1,10 @@
 """Things let go of or finished half way (in a window, a private copy): Esc or a right click puts back a bone's curve
-handle, an IK End and a controller's box being dragged, a click on the box's corner changes nothing; a number typed before
+handle, an IK End and a controller's box being dragged, a click on the box's corner changes nothing, and the corner of one turned stays under the mouse; a number typed before
 doesn't come back; a name being typed is finished before a save or a file dropped; Esc closes a menu.
 Run: OpenAnimate --background --python tests/test_let_go_of.py
 """
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -167,6 +168,25 @@ def in_a_window():
         for off in (4, -4):
             drag((corner[0] + off, corner[1] - off), (0, 0), "")
         assert "Resize Controller" not in steps()[n:] and bones() == was, steps()[n:]
+
+        # --- The box turned with its bone: the corner stays under the mouse
+        for turn in (45, 110):
+            go("ops.armature.select_none()\nR = L.active\nR.select_bone('dial')\n"
+               "assert ops.armature.rotate(angle='%d') == {'FINISHED'}\nops.wm.tool_select()" % turn, 0.4)
+
+            def corner_now():
+                b = get(dial)
+                (u, v), s, a = b["controller_box"][1], b["controller_frame_size"], b["controller_box_angle"]
+                return screen(b["head"][0] + (u * math.cos(a) - v * math.sin(a)) * s,
+                              b["head"][1] + (u * math.sin(a) + v * math.cos(a)) * s)
+
+            at, (cx, cy) = corner_now(), screen(*get(dial)["head"])
+            far = math.hypot(at[0] - cx, at[1] - cy)
+            by = [20 * (at[0] - cx) / far, 20 * (at[1] - cy) / far]
+            drag(at, by, "")
+            assert steps()[-1] == "Resize Controller", steps()
+            now = corner_now()
+            assert math.hypot(now[0] - at[0] - by[0], now[1] - at[1] - by[1]) < 3, (turn, at, by, now)
 
         # --- A number typed, the field dragged, then clicked again: what was typed doesn't come back
         go("ops.wm.read_homefile(confirmed='1')\nops.layer.new()\ndoc.frame_current = 5\nwm.properties_tab('LAYER')", 0.8)

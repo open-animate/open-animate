@@ -301,6 +301,39 @@ for tool_name, seed in ((t, s) for t in ("Fill Eraser", "Stroke Eraser") for s i
         way = 0.1 if i in right else -0.1
         assert math.dist((x, y), (was[i][0] + way, was[i][1] + 0.15)) < 1e-4, (tool_name, seed, i, was[i], (x, y))
 
+# --- A gap cut in the middle of one long segment, no point taken away: each side is cut once, nothing laid over it ---------
+ops.wm.read_homefile(confirmed="1")
+layer = layers.active
+layer.add_curve([(0.2, 0.3), (0.9, 0.3)])
+layer.add_curve([(-0.2, 0.3), (-0.9, 0.3)])
+assert ops.layer.mirror_x_set(on="1") == {"FINISHED"}
+ops.mesh.select_none()
+ops.draw.preset_load(name="Stroke Eraser")
+wm.set_draw(line_width=0.06, erase="LINES", stabilize_window=0)
+assert ops.draw.stroke(samples="0.5,0.2,1,0;0.5,0.3,1,.1;0.5,0.4,1,.2", pixel=1 / 540) == {"FINISHED"}
+ends = sorted(round(p[0], 2) for p in layer.points)
+assert layer.curve_count == 4 and len(ends) == 8 and ends[4:] == [-x for x in reversed(ends[:4])], (layer.curve_count, ends)
+
+# A hole erased in the middle of a filled shape only one side has (drawn before Mirror X was on): its edge isn't new artwork for
+# the other side.
+for pair in (False, True):
+    ops.wm.read_homefile(confirmed="1")
+    layer = layers.active
+    if pair:
+        layer.name = "Arm_L"
+        ops.layer.new()
+        layers.active.name = "Arm_R"
+        layers.active = layer = next(l for l in layers.all() if l.name == "Arm_L")
+    layer.add_curve([(0.2, -0.3), (0.8, -0.3), (0.8, 0.3), (0.2, 0.3)], closed=True, fill=True)
+    assert ops.mesh.select_all() == {"FINISHED"} and ops.mesh.translate(move_x="0.001") == {"FINISHED"}
+    assert ops.layer.mirror_x_set(on="1") == {"FINISHED"}
+    ops.mesh.select_none()
+    ops.draw.preset_load(name="Stroke Eraser")
+    wm.set_draw(line_width=0.06, erase="BOTH", stabilize_window=0)
+    assert ops.draw.stroke(samples="0.4,0,1,0;0.5,0,1,.1;0.6,0,1,.2", pixel=1 / 540) == {"FINISHED"}
+    assert layer.curve_count == 2 and all(p[0] > 0 for p in layer.points), [tuple(p[:2]) for p in layer.points]
+    assert not pair or not next(l for l in layers.all() if l.name == "Arm_R").points, "nothing drawn on the other side"
+
 # --- Two points almost on top of each other: each moves its own image
 ops.wm.read_homefile(confirmed="1")
 layer = layers.active

@@ -766,7 +766,7 @@ void draw_fill_shown_update(Context &C, const InkStroke &ink, FillShown &shown)
     return;
   }
   shown.painted.push_back(layer->id);
-  if (const Layer *partner = layer_mirror_partner(doc, layer->id)) {
+  if (const Layer *partner = layer_mirror_partner(doc, layer->id); partner && !partner->locked) {
     shown.painted.push_back(partner->id);
   }
   if (!zero.finish()) {
@@ -891,9 +891,10 @@ static OpStatus stroke_exec(Context &C)
     draw_brush_sync(ts);
     ink.begin(stroke_ink(C, ts), {pixel, draw_half_width(ts, DrawMode::Freehand, pixel), 2.0f / std::max(float(doc.height), 1.0f)});
     RasterStroke stroke;
+    /* (What it goes by as it shows on the frame it is drawn for, in Edit Frame 0.) */
     raster_stroke_start(stroke, doc, *layer, ts.style.brush,
                         op_has_arg(C, "erase") ? op_arg_bool(C, "erase") : ts.raster_erase,
-                        ts.draw_stay_inside_line_art, !C.wm->background);
+                        ts.draw_stay_inside_line_art, !C.wm->background, doc.placed_from ? &*doc.placed_from : nullptr);
     const bool live = op_arg_bool(C, "live");
     stroke_samples_take(C, *layer, op_arg(C, "samples"), pixel, ink, [&]() {
       if (live) {

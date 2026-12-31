@@ -7,6 +7,7 @@
 #include <sstream>
 
 #include "core/log.hh"
+#include "anim/deform.hh"
 #include "anim/edit_pose.hh"
 #include "data/document.hh"
 #include "data/layer.hh"
@@ -317,7 +318,25 @@ static void select_operators_register()
            * their ink, and the fill shape made of the curves themselves (data/vector_fill.hh). */
           std::vector<VectorFillSource> sources;
           int target = -1;
-          if (bucket_vector_sources(doc, layer, bucket.sample, sources, &target)) {
+          /* (Read as it all shows on the frame it is filled for, in Edit Frame 0: live copies and what fades too.) */
+          const Document &there = doc.placed_from && layer_find(*doc.placed_from, layer.id) ? *doc.placed_from : doc;
+          const Layer &seen = *layer_find(there, layer.id);
+          if (bucket_vector_sources(there, seen, bucket.sample, sources, &target)) {
+            /* Lines a deform bends, for a layer none does: as they are drawn there, their handles fitted to the bend. */
+            std::vector<VectorDrawing> fitted;
+            fitted.reserve(sources.size());
+            const auto lines_as_drawn = [&]() {
+              fitted.clear();
+              for (VectorFillSource &src : sources) {
+                src.drawing = &layer_find(doc, src.layer)->drawing;
+                const Layer &bent = *layer_find(there, src.layer);
+                if (&there != &doc && src.layer != layer.id && !layer_is_deformed(there, seen) && layer_is_deformed(there, bent)) {
+                  drawing_fits_add(fitted.emplace_back(*src.drawing), drawing_drawn(there, bent));
+                  src.drawing = &fitted.back();
+                }
+              }
+            };
+            lines_as_drawn();
             VectorFillPlan plan;
             if (!vector_fill_plan(sources, p * ps, bucket.close_gaps * ps, ps, plan)) {
               report_banner(ReportType::Warning, "Nothing closes the area there: raise Close Gaps");
@@ -329,6 +348,7 @@ static void select_operators_register()
               lines.push_back(layer_find(doc, src.layer));
             }
             const RestKnown rest(doc, lines, &layer);
+            lines_as_drawn();
             const VectorFillMade made = vector_fill_apply(doc, layer, target, sources, plan, style);
             if (made.copied == 0) {
               return OpStatus::Cancelled;
@@ -336,7 +356,7 @@ static void select_operators_register()
             layer_touch(layer);
             return OpStatus::Finished;
           }
-          RasterMaskPtr mask = raster_bucket(doc, layer, ps, int64_t(std::floor(p.x)), int64_t(std::floor(p.y)),
+          RasterMaskPtr mask = raster_bucket(there, seen, ps, int64_t(std::floor(p.x)), int64_t(std::floor(p.y)),
                                              bucket, !C.wm->background);
           if (mask && doc.raster_selection && layer.is_raster()) {
             /* Only inside the selection, as every edit to pixels. */

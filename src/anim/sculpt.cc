@@ -2367,7 +2367,7 @@ int sculpt_stroke_dab(Document &doc, SculptStroke &stroke, const SculptDab &dab)
     for (const auto &[id, points] : widened) {
       Layer *layer = layer_find(doc, id);
       Layer *partner = layer && dab.mirrors(*layer) ? layer_mirror_partner(doc, id) : nullptr;
-      if (!partner || !partner->has_drawing() || partner->is_reference()) {
+      if (!partner || partner->locked || !partner->has_drawing() || partner->is_reference()) {
         continue;
       }
       const std::vector<int> images = layer_mirror_images(doc, *layer, *partner, points);

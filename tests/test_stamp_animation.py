@@ -14,6 +14,8 @@ import array
 import json
 import math
 import os
+import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -125,6 +127,37 @@ assert all(abs(a - s) < 1e-5 for a, s in zip(xs(along)[:20], xs(setup)[:20])), "
 assert max(gaps(along)) < 1.3 * max(gaps(setup)), ("no gap opens", max(gaps(setup)) / ps, max(gaps(along)) / ps)
 # Back on the setup frame, the same stamps as before.
 assert dabs(layer, 0) == setup
+
+# --- The new stamps in a line's gaps go by the brush alone, not by what happens to be in memory by then: the same in a
+# run where memory let go of is written over at once (Linux; elsewhere both runs are alike) ------------------------------
+CURVE = [[0, 0, 0, 0, 0.3, 0.6, True], [0.5, 0.2, -0.1, 0, 0.1, 0, True], [1, 1, -0.3, 0, 0, 0, True]]
+CURVED = json.dumps({name: {part: {"min": least, "curve": CURVE} for part, least in (("distance", 0.1), ("pressure", 0.2), ("random", 0.3))}
+                     for name in ("size", "opacity", "particleSize", "scatter", "count")})
+
+
+def filled():
+    """The stamps of a spray with new ones in its gaps, faded in and drawn into them, as text."""
+    out = []
+    for method in (1, 4):
+        doc, layer, ps = grown(animMiddle=method, scattering=1, scatterMode=1, scatter=1.0, count=6, particleSize=0.4,
+                               dynamics=CURVED)
+        assert len(dabs(layer, 10)) > len(dabs(layer, 0)), ("new stamps in the gap", method)
+        out.append([[round(v, 5) for v in d] for d in dabs(layer, 10)])
+    return json.dumps(out)
+
+
+if os.environ.get("STAMPS_SAID"):
+    with open(os.environ["STAMPS_SAID"], "w") as f:
+        f.write(filled())
+    raise SystemExit(0)
+with tempfile.TemporaryDirectory() as folder:
+    said = os.path.join(folder, "stamps.json")
+    ran = subprocess.run([sys.executable, "--background", "--python", os.path.abspath(__file__)], capture_output=True, text=True,
+                         env={**os.environ, "STAMPS_SAID": said, "MALLOC_PERTURB_": "165"})
+    assert os.path.exists(said), (ran.stdout + ran.stderr)[-600:]
+    with open(said) as f:
+        assert f.read() == filled(), "the new stamps follow what is in memory"
+ops.draw.preset_reset(name="Ink")
 
 # --- Carried: the same stamps carried with the points, a gap where it stretches ----------------------------------------
 doc, layer, ps = grown(animMiddle=0)

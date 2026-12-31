@@ -457,6 +457,23 @@ void ui_number_keeps(const char *id, float *kept, int n)
   }
 }
 
+bool ui_number_kept(float value, std::string *r_text)
+{
+  if (!ImGui::IsItemDeactivatedAfterEdit() || ImGui::GetFrameCount() <= g_let_go_frame + 1) {
+    return false;
+  }
+  /* As few digits as say it exactly: rounded, a number put back where it was would be another one, and be keyed. */
+  char text[32];
+  for (int digits = 6; digits <= 9; digits++) {
+    std::snprintf(text, sizeof(text), "%.*g", digits, double(value));
+    if (std::strtof(text, nullptr) == value) {
+      break;
+    }
+  }
+  *r_text = text;
+  return true;
+}
+
 /* --- The field ------------------------------------------------------------------------------------------- */
 
 bool ui_number(const char *id_text, double *value, const NumberField &f)

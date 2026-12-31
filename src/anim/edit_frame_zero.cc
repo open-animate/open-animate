@@ -88,6 +88,34 @@ FrameZeroEdit::~FrameZeroEdit()
   cancel();
 }
 
+/* Calls f(shape, colour, one of its numbers, that number's keys, which) for each of a drawing's colours that have keys. */
+template<typename F> static void each_color_part(VectorDrawing &drawing, F &&f)
+{
+  for (Shape &shape : drawing.shapes) {
+    shape_each_color(shape, [&](ColorKeys &keys, Color &color, bool fill) {
+      for (size_t i = 0; i < COLOR_PARTS && !keys.blank(); i++) {
+        f(shape, color_part(color, i), keys[i], i, fill);
+      }
+    });
+  }
+}
+
+/* The colours with keys as they show on the frame edited, for the operator to look at and change those: what that is more
+ * than on frame 0 stands as an action's part, so nothing takes it for an edit and frame 0 stays what it is. */
+static void colors_as_shown(const VectorDrawing &shown, VectorDrawing &r_drawing)
+{
+  each_color_part(r_drawing, [&](Shape &shape, float &value, Channel<float> &ch, size_t part, bool fill) {
+    if (const int s = drawing_shape_index(shown, shape.id); s >= 0) {
+      Style style = shown.shapes[size_t(s)].style;
+      const float by = color_part(fill ? style.fill : style.line, part) - value;
+      value += by;
+      ch.last = value;
+      ch.has_last = true;
+      ch.from_action_bones += by;
+    }
+  });
+}
+
 void FrameZeroEdit::begin(Document &doc)
 {
   if (doc_ || !(doc.edit_frame_zero || frames_empty_here(doc)) || frame_number(doc.frame_current) == 0) {
@@ -119,6 +147,9 @@ void FrameZeroEdit::begin(Document &doc)
   doc.placed_from = before_.get();
   each_layer(doc.layers, [&](Layer &layer) {
     if (layer.type == LayerType::Vector && !layer.is_reference()) {
+      if (const Layer *was = layer.frame_by_frame ? nullptr : layer_find(before, layer.id)) {
+        colors_as_shown(was->drawing, layer.drawing);
+      }
       given_[layer.id] = layer.drawing;
       layer_touch(layer);
     }
@@ -131,7 +162,8 @@ void FrameZeroEdit::cancel()
   if (!doc_) {
     return;
   }
-  *doc_ = std::move(*before_);
+  /* (Copied, not moved: every layer stays where it is in memory, and a menu or panel going through them goes on.) */
+  *doc_ = *before_;
   doc_ = nullptr;
   before_.reset();
   given_.clear();
@@ -833,6 +865,27 @@ VectorDrawing drawing_drawn(const Document &doc, const Layer &layer)
   return drawing;
 }
 
+void drawing_fits_add(VectorDrawing &drawing, const VectorDrawing &drawn)
+{
+  for (size_t c = 0; c < drawing.curves.size() && c < drawn.curves.size(); c++) {
+    std::vector<CurvePoint> &points = drawing.curves[c].points;
+    for (size_t i = 0; i < points.size() && i < drawn.curves[c].points.size(); i++) {
+      for (const bool in : {true, false}) {
+        CurvePoint &cp = points[i];
+        const float2 fit = in ? drawn.curves[c].points[i].wire_fit_in : drawn.curves[c].points[i].wire_fit_out;
+        /* (Past a line's open end there is nothing to fit.) */
+        if (fit == float2() || (!drawing.curves[c].closed && i == (in ? 0 : points.size() - 1))) {
+          continue;
+        }
+        float2 &handle = in ? cp.handle_in : cp.handle_out;
+        handle += fit;
+        /* Its rest such that its keys turn it here as they did. */
+        (in ? cp.setup_in : cp.setup_out) = handle_from_change(handle, (in ? cp.change_in : cp.change_out) * -1.0f, in);
+      }
+    }
+  }
+}
+
 /* Whether the drawings differ in more than what is picked. */
 static bool artwork_differs(const VectorDrawing &a, const VectorDrawing &b)
 {
@@ -865,6 +918,30 @@ bool FrameZeroEdit::finish()
   Document &doc = *doc_;
   const Document &before = *before_;
   doc.placed_from = nullptr;
+  /* Colours with keys given another: that is for the frame edited, where it is put again below. */
+  struct ColorGiven {
+    uint64_t layer = 0;
+    int shape = 0;
+    bool fill = false;
+    Color color;
+  };
+  std::vector<ColorGiven> colors;
+  each_layer(doc.layers, [&](Layer &layer) {
+    if (layer.type != LayerType::Vector || layer.is_reference() || layer.frame_by_frame) {
+      return;
+    }
+    each_color_part(layer.drawing, [&](Shape &shape, float &value, Channel<float> &ch, size_t /*part*/, bool fill) {
+      const int s = int(&shape - layer.drawing.shapes.data());
+      if (ch.has_last && value != ch.last &&
+          (colors.empty() || colors.back().layer != layer.id || colors.back().shape != s || colors.back().fill != fill))
+      {
+        colors.push_back({layer.id, s, fill, fill ? shape.style.fill : shape.style.line});
+      }
+    });
+    each_color_part(layer.drawing, [](Shape &, float &value, Channel<float> &ch, size_t, bool) {
+      value = ch.has_last ? ch.last : value;
+    });
+  });
   /* New points get their ids, weights and neighbours' keys. */
   animation_record(doc);
   std::vector<Placed> placed;
@@ -936,14 +1013,22 @@ bool FrameZeroEdit::finish()
     if (!layer) {
       continue;
     }
-    const float size = layer_world_transform(doc, of.layer).scale();
+    const Transform2D world = layer_world_transform(doc, of.layer);
+    const float size = world.scale();
     const float off = placed_settle(doc, *layer, of) * size;
-    if (!(off <= close_enough) || size < SQUASHED_FLAT) {
+    if (!(off <= close_enough) || squashed_flat(world)) {
       const std::string name = layer->name;
       cancel();
       report_banner(ReportType::Warning,
                     name + " is folded, torn or squashed flat there by what bends it: draw it on frame 0, or where it lies flatter");
       return false;
+    }
+  }
+  for (const ColorGiven &given : colors) {
+    Layer *layer = layer_find(doc, given.layer);
+    if (layer && given.shape < int(layer->drawing.shapes.size())) {
+      Style &style = layer->drawing.shapes[size_t(given.shape)].style;
+      (given.fill ? style.fill : style.line) = given.color;
     }
   }
   /* In Edit Frame 0 what was just moved is taken into the setup. */

@@ -24,6 +24,7 @@
 
 #include "core/log.hh"
 #include "data/document.hh"
+#include "ops/builtin_ops.hh"
 #include "ops/edit_ops.hh"
 #include "ops/op_options.hh"
 #include "ops/stretch_sync.hh"
@@ -586,6 +587,9 @@ OpStatus operator_call(Context &C, std::string_view idname, const OpArgs &args)
   C.op_args_used = outer_used;
   /* An operator that changed the frame (a frame jump, undo) shows the new frame's values. */
   if (C.document) {
+    if (!outer_args && !(ot.flag & OPTYPE_UNDO)) {
+      picked_color_frame_left(C);
+    }
     animation_sync(*C.document);
     /* Layers moved into or out of a bone layer gain or lose their Armature modifier. */
     document_sync_armature_modifiers(*C.document);

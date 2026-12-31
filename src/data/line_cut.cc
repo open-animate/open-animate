@@ -754,7 +754,7 @@ static std::vector<Stretch> outside_stretches(const VectorDrawing &drawing, cons
 }
 
 bool drawing_lines_keep(VectorDrawing &drawing, const std::vector<int> &curves, const LineKeepFind &find, float pixel,
-                        bool thin, bool open_fills, int frame)
+                        bool thin, bool open_fills, int frame, bool bent)
 {
   std::vector<ShapeEdge> edges;
   bool shaped = false;
@@ -837,7 +837,7 @@ bool drawing_lines_keep(VectorDrawing &drawing, const std::vector<int> &curves, 
   const std::map<uint64_t, int> parts = drawing_point_parts(drawing);
   edges_take(drawing, edges);
   drawing_open_end_handles_clear(drawing);
-  drawing_shapes_split(drawing, parts);
+  drawing_shapes_split(drawing, parts, bent);
   return true;
 }
 

@@ -18,6 +18,7 @@
  * to end. Points nudged on a line later don't carry the fill; bones do. */
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "core/math.hh"
@@ -35,6 +36,8 @@ struct VectorFillSource {
   const VectorDrawing *drawing = nullptr;
   Transform2D to_doc;
   uint64_t layer = 0;
+  /* Whether its line shows at a place in the document (none: all of it): what doesn't closes nothing. */
+  std::function<bool(float2)> shows;
 };
 
 /* A place on one of the sources' lines: segment `segment` of curve `curve` of source `source`, `t` along it. */

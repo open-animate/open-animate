@@ -10,6 +10,7 @@
 #include <memory>
 
 #include "anim/animation.hh"
+#include "anim/bone_curve.hh"
 #include "anim/drivers.hh"
 #include "anim/reference.hh"
 #include "core/log.hh"
@@ -340,7 +341,7 @@ static std::vector<std::string> let_go(const Document &doc, const Layer &layer, 
     if (layer_armature(doc, layer.id) && (layer.parent_bone == 0 || layer.points_follow_bone())) {
       const bool weighted = std::any_of(d.points.begin(), d.points.end(),
                                         [](const MeshPoint &p) { return !p.weights.empty(); });
-      if (weighted || layer.parent_bone_curve) {
+      if (weighted || layer_bends_along_curve(doc, layer)) {
         gone.push_back("its bending with bones");
       }
     }

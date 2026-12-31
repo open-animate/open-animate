@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 
 #pragma warning(push, 0)
 #include <clipper2/clipper.h>
@@ -19,6 +20,7 @@
 #include "anim/line_align.hh"
 #include "anim/deform.hh"
 #include "anim/draw_order.hh"
+#include "anim/joint_patch.hh"
 #include "anim/layer_pick.hh"
 #include "assets/brushes.hh"
 #include "core/profile.hh"
@@ -93,7 +95,7 @@ bool clip_left_out(const Document &doc, const Layer &layer, bool guides)
   }
   bool in_file = false, left_out = false;
   const auto look = [&](auto &&self, const Layer &l) -> void {
-    if (!l.shown_in_render() || !(l.render_visible || guides) || l.opacity <= 0.0f) {
+    if (!l.shown_in_render() || !(l.render_visible || guides) || l.patch_shape || l.opacity <= 0.0f) {
       return;
     }
     if (l.is_group()) {
@@ -203,7 +205,7 @@ class SceneWalker {
   uint64_t owner_ = 0;  // the call now making lines (line_path): a layer id times 2, plus 1 for coverage
   Transform2D to_px_;
   int quality_ = 32;
-  std::map<std::pair<uint64_t, int>, int> card_ids_;
+  std::map<std::tuple<uint64_t, int, std::vector<uint64_t>>, int> card_ids_;
   std::map<std::vector<int>, int> combined_ids_;
 
   /* --- Layers drawn as last time ------------------------------------------------------------------ */
@@ -356,12 +358,15 @@ class SceneWalker {
 
   bool shown(const Layer &layer) const
   {
-    return layer.shown_in_render() && (layer.render_visible || options_.guides);
+    return layer.shown_in_render() && (layer.render_visible || options_.guides) && !layer.patch_shape;
   }
 
   /* What is drawn: what shows, or with hidden layers everything. */
   /* A child a switch isn't showing on this frame isn't part of its picture, hidden layers or not. */
-  bool drawn(const Layer &layer) const { return !layer.switched_out && (options_.hidden_layers || shown(layer)); }
+  bool drawn(const Layer &layer) const
+  {
+    return !layer.switched_out && !layer.patch_shape && (options_.hidden_layers || shown(layer));
+  }
 
   bool drawn_through_parents(const Layer &layer) const
   {
@@ -946,10 +951,45 @@ class SceneWalker {
 
   /* --- Drawing layers in colour ----------------------------------------------------------------- */
 
+  /* The steps of `scope`, hidden layers' too where they are written: those shown go as with the hidden ones left out, as a
+   * render has them (one placed behind a hidden layer stays in its own place), each hidden one after what it follows. */
+  std::vector<DrawStep> steps_of(const std::vector<Layer> &scope) const
+  {
+    std::vector<DrawStep> all = draw_order_steps(doc_, scope, [this](const Layer &l) { return drawn(l); }, DrawPieces::Render);
+    const auto shows = [&](const DrawStep &step) {
+      for (const Layer *l = step.layer; l; l = layer_parent(const_cast<Document &>(doc_), l->id)) {
+        if (!shown(*l)) {
+          return false;
+        }
+        if (std::any_of(scope.begin(), scope.end(), [&](const Layer &top) { return top.id == l->id; })) {
+          break;
+        }
+      }
+      return true;
+    };
+    if (!options_.hidden_layers || std::all_of(all.begin(), all.end(), shows)) {
+      return all;
+    }
+    std::vector<DrawStep> out =
+        draw_order_steps(doc_, scope, [this](const Layer &l) { return drawn(l) && shown(l); }, DrawPieces::Render);
+    size_t at = 0;
+    for (DrawStep &step : all) {
+      if (shows(step)) {
+        const auto same = std::find_if(out.begin(), out.end(),
+                                       [&](const DrawStep &s) { return draw_step_id(s) == draw_step_id(step); });
+        at = same != out.end() ? size_t(same - out.begin()) + 1 : at;
+        continue;
+      }
+      out.insert(out.begin() + std::ptrdiff_t(at++), std::move(step));
+    }
+    return out;
+  }
+
   void draw_layers(const std::vector<Layer> &scope, float opacity, const Masks &outer, std::vector<VectorNode> &to)
   {
     /* Bottom first, in Draw Order, each with the masks of it and the groups holding it. */
-    for (const DrawStep &step : draw_order_steps(doc_, scope, [this](const Layer &l) { return drawn(l); })) {
+    for (const DrawStep &step : steps_of(scope)) {
+      const MaskPiecesScope pieces(step.pieces);
       Masks masks = outer;
       for (const Layer *l : step.masked) {
         int index = -1;
@@ -967,9 +1007,14 @@ class SceneWalker {
           (fills && lines ? masks.both : fills ? masks.fills : masks.lines).push_back(id);
         }
       }
-      draw_layer(*step.layer, opacity, masks, to);
+      draw_layer(*step.layer, opacity * step.opacity, masks, to);
     }
   }
+
+  /* Only lines are written: a patched piece's again (draw_layer). */
+  bool lines_again_ = false;
+  /* The layer they are written over, only inside their patch's shape (0: all of them). */
+  uint64_t lines_over_ = 0;
 
   void draw_layer(const Layer &layer, float opacity, const Masks &masks, std::vector<VectorNode> &to)
   {
@@ -993,6 +1038,25 @@ class SceneWalker {
       }
       drawing_colour(layer, whole ? 1.0f : layer_opacity, combined(masks.fills), combined(masks.lines), masks,
                      group.children);
+      /* The lines of the pieces it is patched over again, over its fill (not one with masks of its own). */
+      for (const JointPair &p : joint_pairs(doc_, layer)) {
+        const Layer *other = p.other;
+        if (!p.patch->render || !drawn(*other) || joint_patch_refused(layer, *other) ||
+            joint_front(doc_, layer.id, other->id) != layer.id || joint_masked_apart(doc_, layer, *other))
+        {
+          continue;
+        }
+        lines_again_ = true;
+        lines_over_ = joint_patch_shaped(doc_, layer, *other) ? layer.id : 0;
+        std::vector<int> fills = masks.fills;
+        if (const int over = line_over_mask(layer, *other); over >= 0) {
+          fills.push_back(over);
+        }
+        drawing_colour(*other, whole ? 1.0f : layer_opacity, -1, combined(fills), masks, group.children);
+        lines_again_ = false;
+        lines_over_ = 0;
+        owner_ = layer.id * 2;
+      }
     }
     else {
       /* A faded group as a whole, so its overlapping layers don't show through each other. */
@@ -1025,7 +1089,7 @@ class SceneWalker {
     OANIM_PROFILE("vector_colour");
     const Transform2D to_px = to_px_ * transform;
     const float pixel = 1.0f / std::max(to_px.scale(), 1e-6f);
-    const LineCutter cutter = line_cutter(doc_, layer, true);
+    const LineCutter cutter = line_cutter(doc_, layer, true, lines_over_);
     /* Brushed lines' stamps and lines cut by other layers depend on more than the drawing: always worked out. */
     const bool keep = cache_ && cutter.empty() && !brushed(drawing);
     const VectorDrawing drawn = keep ? drawn_part(drawing) : VectorDrawing();
@@ -1056,7 +1120,7 @@ class SceneWalker {
         if (run.hidden || (run.merged_fill && run.merged_line)) {
           continue;
         }
-        const bool has_fill = run.has_fill && !run.merged_fill;
+        const bool has_fill = run.has_fill && !run.merged_fill && !lines_again_;
         const bool has_outline = run.has_outline && !run.merged_line;
         bool closed = false;
         shape_outline(drawing, run, quality_, outline, &radii, &closed, &visible, &joins,
@@ -1098,6 +1162,7 @@ class SceneWalker {
         BrushCut cut;
         cut.shows = [&](float2 p) { return line_cutter_shows(cutter, transform.apply(p)); };
         cut.reach = cutter.reach;
+        joint_cut_set(cut, cutter, transform);
         if (!cutter.empty()) {
           line_samples_at_edges(outline, radii, visible, joins, closed, 2.0f * pixel, cut.shows);
         }
@@ -1123,6 +1188,9 @@ class SceneWalker {
         }
         /* (Its ends go where they would at the line's whole width, as its stamps' do, then taper: `tapers` cut into runs
          * with it.) */
+        if (tapers.empty()) {
+          line_joint_widths(cutter, transform, outline, radii, visible, joins, closed);
+        }
         const size_t line_first = to.size();
         line_runs(outline, radii, visible, joins, closed, cutter.empty() ? nullptr : &cutter, transform,
                   [&](const std::vector<float2> &pts, const std::vector<float> &half, bool is_closed,
@@ -1227,6 +1295,7 @@ class SceneWalker {
     cut.shows = [&](float2 p) { return line_cutter_shows(cutter, transform.apply(p)); };
     cut.taper = !cutter.flat;
     cut.reach = cutter.reach;
+    joint_cut_set(cut, cutter, transform);
     const float doc_pixel = 2.0f / std::max(float(doc_.height), 1.0f);
     float ps = doc_pixel;
     if (!traced_line_paints(brush) && brush_paint_cells(brush, run.style.line_width, doc_pixel) == 1) {
@@ -1470,11 +1539,29 @@ class SceneWalker {
     return node;
   }
 
+  /* Where `other`'s line, drawn again over `layer` it is patched to, shows: -1 for anywhere, as most do (what is beside
+   * `layer` is on itself). Not on what lies between the two but where `layer` does, and a see-through one, darker twice,
+   * only on `layer`'s fills. */
+  int line_over_mask(const Layer &layer, const Layer &other)
+  {
+    MaskStep on, off;
+    on.layers = {layer.id};
+    off.layers = joint_layers_between(doc_, layer, other, true);
+    if (!off.layers.empty()) {
+      off.mode = MaskMode::Subtract;
+      return steps_mask({off, on}, true);
+    }
+    on.fills_only = true;
+    return layer_lines_see_through(doc_, other) ? steps_mask({on}, false) : -1;
+  }
+
   /* A card painted as its steps paint it: from its Start With, each step's shape (or, inverted, everything but
    * it) painted white (Add) or black (Subtract). */
   int card_mask(const Layer &owner, const Card &card, int index)
   {
-    const auto key = std::make_pair(owner.id, index);
+    /* (One piece of it, with Follow Draw Order, has a mask of its own.) */
+    const MaskPiece *piece = mask_piece_now(owner.id);
+    const auto key = std::make_tuple(owner.id, index, piece ? piece->onto : std::vector<uint64_t>());
     auto it = card_ids_.find(key);
     if (it != card_ids_.end()) {
       return it->second;
@@ -1950,7 +2037,7 @@ void vector_left_out_add(const Document &doc, VectorLeftOut &out)
 {
   const auto walk = [&](auto &&self, const std::vector<Layer> &layers) -> void {
     for (const Layer &layer : layers) {
-      if (!layer.shown_in_render()) {
+      if (!layer.shown_in_render() || layer.patch_shape) {
         continue;
       }
       if (layer.is_raster()) {

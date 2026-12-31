@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "anim/bone_curve.hh"
 #include "anim/deform.hh"
 #include "anim/follow_point.hh"
 #include "data/bones.hh"
@@ -95,7 +96,7 @@ static bool shape_limits_linked(const Document &doc)
     if (at.limit->type == BoneConstraintType::LimitShape && at.limit->shape_fit == ShapeFit::Whole) {
       for (const Layer *l : document_layers_flat(doc)) {
         if (carried_by(doc, *at.limit, *at.rig, *at.bone, *l)) {
-          if (at.limit->fit_layer != 0 || l->parent_bone_curve || l->modifiers.size() > 1) {
+          if (at.limit->fit_layer != 0 || layer_bends_along_curve(doc, *l) || l->modifiers.size() > 1) {
             return true;
           }
           measured.push_back(l);

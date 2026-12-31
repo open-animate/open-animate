@@ -220,6 +220,22 @@ for scale, turned in (("1.15", 7), ("1.1", -6), (".9", 5)):
             assert apart(was[f][-2:], arm_shown(arm, f)[-2:]) < 1e-3, (what, f)
         assert ops.ed.undo() == DONE
 
+# The arm moved or sized itself, which gives it a key of its place or its size alone: on the body's poses it stands where it did
+for edit in (lambda: ops.armature.translate(move_x=".06", move_y="-.04"), lambda: ops.armature.resize(scale="1.08")):
+    for frame, poses in ((8, (10, 16, 20)), (13, (5, 10, 16, 20))):
+        arm = scene(inner=True)
+        for by, at in ((-.05, 10), (-.03, 16)):
+            turn("Body", "Hips", by, at)
+        doc.frame_current = 0
+        was = {f: arm_shown(arm, f) for f in range(21)}
+        pick(arm, "Up")
+        doc.frame_current = frame
+        assert edit() == DONE
+        assert apart(was[frame], arm_shown(arm, frame)) > .02
+        for f in poses:
+            assert apart(was[f], arm_shown(arm, f)) < 1e-3, (frame, f, was[f], arm_shown(arm, f), arm_keys(arm))
+        assert ops.ed.undo() == DONE
+
 # The body turned till the hand can't reach its pin, by the drag: let go of, nothing jumps, and the arm's own pose on 10, which can't
 # be bent for that, stays with the body as it was there
 for frame in (8, 13):

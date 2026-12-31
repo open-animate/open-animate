@@ -13,6 +13,7 @@
 #include "anim/drivers.hh"
 #include "anim/shape_tree.hh"
 #include "core/parallel.hh"
+#include "gpu/brush_dabs.hh"
 #include "assets/brush_presets.hh"
 #include "text/text_layer.hh"
 #include "core/profile.hh"
@@ -469,6 +470,7 @@ void UndoStack::push(const std::string &name, Document &doc)
   if (before_push && !steps_.empty()) {
     before_push(doc, was, before_push_data);
   }
+  document_line_seeds_keep(doc);
   animation_record(doc);
   /* A main action changed under a fix: the fix's poses stay as made. */
   if (!steps_.empty()) {

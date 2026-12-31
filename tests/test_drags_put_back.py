@@ -2,7 +2,7 @@
 locked to it in the middle of a move is a step of its own; a bone's Angle dragged in the panel and let go of with Esc is
 the very same number; a right click that lets go of a drag, or closes the tool pie, opens no menu; a key's curve handle is
 put back; extruded points of a drawing that bones bend show under the mouse; and bones refuse a move in Edit Frame 0 at
-once.
+once, as points do where their drawing is edge-on.
 Run: OpenAnimate --background --python tests/test_drags_put_back.py
 """
 import json
@@ -244,7 +244,7 @@ def in_a_window():
                   "ops.anim.keyframe_insert()", 0.5)
         knob = "[b['knob'] for b in L['Rig'].bones][0]"
         # (Where the box is in the panel: a click in it moves the knob. The panels above it folded.)
-        for y in range(440, 670, 14):
+        for y in range(456, 670, 14):
             at = (1500.0, float(y))
             n = len(steps())
             click(*at)
@@ -275,6 +275,48 @@ def in_a_window():
         assert "Pose" in str(get("wm.banner_report()")), get("wm.banner_report()")
         key("Escape")
         assert bones() == was and len(steps()) == n, steps()[n:]
+
+        # --- G on points where their drawing is edge-on: refused at the press; with others picked those alone move, and Esc
+        FLAT = (NEW + "ops.layer.new()\nL.active.name = 'Art'\nL['Art'].add_curve([(-.3, .1), (0, .2), (.3, .1)])\n"
+                "wm.set_edit_mode('EDIT')\ndoc.frame_current = 10\nwm.set_edit_mode('POSE')\nL['Art'].scale_x = -1.0\n"
+                "doc.frame_current = 0\nops.layer.new()\nL.active.name = 'Beside'\n"
+                "L['Beside'].add_curve([(-.3, -.2), (.3, -.3)])\ndoc.frame_current = 5\nwm.set_edit_mode('POSE')\n"
+                "ops.wm.tool_select()\nops.layer.select_none()\nL.active = L['Art']\nL['Art'].selected = True\n")
+        PLACES = "[[p[:2] for p in L[name].points] for name in ('Art', 'Beside')]"
+        for both in (False, True):
+            go(FLAT + ("L['Beside'].selected = True\n" if both else "") + "ops.mesh.select_all()", 0.3)
+            n, was = len(steps()), get(PLACES)
+            for end in ("Escape", "click"):
+                moved_to([(560, 300), (561, 300)])
+                key("G")
+                # (With nothing to move no move begins, which would take the next click and keys.)
+                assert oa_remote.call(session, "get_state")["result"]["transforming"] == both, both
+                moved_to([(600, 270), (610, 260)])
+                now = get(PLACES)
+                assert now[0] == was[0], (both, "flat points move while they are dragged", now[0])
+                assert (now[1] != was[1]) == both, (both, now[1])
+                assert "Art is squashed flat there: change it on another frame" in str(get("wm.banner_report()")), both
+                key("Escape") if end == "Escape" else click(610, 260)
+                now = get(PLACES)
+                assert now[0] == was[0], (both, end, now[0])
+                if end == "Escape":
+                    assert now == was and len(steps()) == n, (both, steps()[n:])
+                elif both:
+                    assert now[1] != was[1] and len(steps()) == n + 1, (both, steps()[n:])
+            assert not get("[k['frame'] for i in range(3) for k in L['Art'].keyframes('points[%d].pos' % i)]")
+        # On frame 0 too, sized to nothing there: it was put in one place with the first move
+        go(NEW + "ops.layer.new()\nL.active.name = 'Art'\nL['Art'].add_curve([(-.3, .1), (0, .2), (.3, .1)])\n"
+                 "L['Art'].scale_x = 0.0\nops.layer.new()\nL.active.name = 'Beside'\n"
+                 "L['Beside'].add_curve([(-.3, -.2), (.3, -.3)])\nops.wm.tool_select()\nops.layer.select_none()\n"
+                 "L.active = L['Art']\nL['Art'].selected = L['Beside'].selected = True\nops.mesh.select_all()", 0.3)
+        was = get(PLACES)
+        moved_to([(560, 300), (561, 300)])
+        key("G")
+        moved_to([(600, 270), (610, 260)])
+        for end in ("held", "let go"):
+            now = get(PLACES)
+            assert now[0] == was[0] and now[1] != was[1], (end, now, was)
+            click(610, 260)
 
         print("in a window", flush=True)
     finally:

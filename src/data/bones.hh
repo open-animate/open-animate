@@ -61,14 +61,20 @@ struct BonePose {
    * a flipped parent. */
   Transform2D flip;
   /* Its IK End's Keep Angle, for what hangs from it in a bone layer of its own: back, in the bone's own frame, to how
-   * `carry` was turned before the chain bent (its children in this bone layer are turned back as they are posed). */
+   * `carry` was before the chain bent (its children in this bone layer are turned back as they are posed). */
   Transform2D kept;
 };
+
+/* Whether bone `b` keeps its distance from a stretched parent's nearer end: Keep End Distance, but not where it takes the
+ * parent's stretch whole (InheritScale::Stretch), which spreads its place with it. */
+bool bone_keeps_end(const Bone &b);
 
 /* What `child` hangs from where a bone `pb` poses so: its knob, for one that follows a 2 Axis Controller's, else the bone; and
  * what its axes hang from. */
 const Transform2D &bone_hung_from(const BonePose &parent, const Bone *pb, const Bone &child);
 Transform2D bone_axes_hung_from(const BonePose &parent, const Bone *pb, const Bone &child);
+/* What Keep Angle has turned those back by (Bone::outer_kept). */
+Transform2D bone_kept_hung_from(const BonePose &parent, const Bone *pb, const Bone &child);
 
 /* A flip (BonePose::flip) as it is through `to`, from one bone layer's space into another's. */
 Transform2D flip_seen(const Transform2D &to, const Transform2D &flip);
@@ -169,8 +175,11 @@ void bone_outer_parent_clear(const Layer &inner, Bone &b);
  * those inside hang from them. One whose parent has gone, or whose bone layer has left that one, lets go and stays
  * where it rests. */
 void bone_outer_parents_update(Document &doc);
-/* `bones` as their keys alone put them on `frame`, with what is played on them as they are now (IK's keyed poses). */
-std::vector<BonePose> bones_posed_by_keys(const std::vector<Bone> &bones, int frame);
+/* `bones` as their keys alone put them on `frame`, with what is played on them as they are now (IK's keyed poses):
+ * on 0 at rest, on FRAME_POSE as posed there. A Cycle key's frame as that key has it, or `shown_there`, where the loop begins again. */
+std::vector<BonePose> bones_posed_by_keys(const std::vector<Bone> &bones, int frame, bool shown_there = false);
+/* Whether a key on `frame` has any of them (or of those they hang from around) play again from there. */
+bool bones_play_again_on(const std::vector<Bone> &bones, int frame);
 /* What Bone::outer_keyed holds for `b`, hung from bone `pb` posed as `outer`, `to_here` from its bone layer's space to b's. */
 BoneOuterAt bone_outer_at(const Transform2D &to_here, const BonePose &outer, const Bone *pb, const Bone &b);
 /* For a move of the bones picked in `moving`: marks those a bone moving in another of them carries (Bone::outer_carried).
@@ -292,6 +301,12 @@ std::vector<std::pair<uint64_t, size_t>> armature_ik_kept_bones(const Document &
  * point another `way`. */
 float bone_own_way(const Layer &armature, size_t j);
 float bone_own_turn(const Layer &armature, size_t j, float way);
+/* The way it shows pointing where Keep Angle has the end of a pinned chain carry it: its own, or what its constraints make of being
+ * turned back. */
+float bone_kept_way(const Layer &armature, size_t j);
+/* The turn of its own that has it point that way where its constraints let only a part of one show (or none, 0). The angle is left as
+ * it was. */
+float bone_own_turn_to(Layer &armature, size_t j, float way);
 const BonePose *bone_pose_find(const std::vector<BonePose> &poses, uint64_t id);
 /* What a layer following bone `bone` (its Parent Bone) is moved by, from the setup pose to `poses` (bone layer space):
  * the bone's skin, or with Attached To at the head or tail of a regular bone, a move that only carries that end and turns
@@ -385,10 +400,9 @@ bool armature_active_joint(const Layer &armature, float2 &r_at);
 bool armature_snap_joints(Layer &armature, const std::function<float2(float2)> &target);
 /* `stretch` (Alt, posing): a grabbed tip goes exactly to the mouse, the bone stretching; a connected bone grabbed by
  * its body moves whole, its parent turning and stretching to stay connected; pinned points out of reach stretch their
- * chains to hold. `children_stay` (Move Without Children, posing; here and below): armature_keep_children.
- * `r_before_hold` (frame 0): the bones before what isn't picked was put back where it was. */
+ * chains to hold. `children_stay` (Move Without Children, posing; here and below): armature_keep_children. */
 void armature_grab_selected(Layer &armature, const std::vector<Bone> &original, float2 delta, bool setup_frame,
-                            bool stretch = false, bool children_stay = false, std::vector<Bone> *r_before_hold = nullptr);
+                            bool stretch = false, bool children_stay = false);
 /* Posing, one bone dragged with the Select tool, by its body, its tip or (one not connected) its head: `press` and
  * `mouse` in the bone layer's space; `stretch` is Alt. Children follow unless said.
  * - Tip: the bone turns to point at where the tip was dragged, its length kept. Stretch: the tip goes exactly there,
@@ -404,6 +418,7 @@ void armature_bone_drag(Layer &armature, const std::vector<Bone> &original, size
                         float2 press, float2 mouse, bool stretch, bool children_stay = false);
 /* The bone (its id, 0 for none) whose children a stretch of bone `index` by `part` leaves where they are. */
 uint64_t armature_bone_drag_stays(const Layer &armature, size_t index, BoneDragPart part);
+/* R. `r_before_hold` (frame 0): the bones before what isn't picked was put back where it was. */
 void armature_rotate_selected(Layer &armature, const std::vector<Bone> &original, float angle,
                               bool setup_frame = false, bool children_stay = false, std::vector<Bone> *r_before_hold = nullptr);
 /* S. On the setup frame it resizes the picked bones (their joints spread about the middle of
@@ -486,6 +501,24 @@ class HungChildrenKeep {
   std::vector<uint64_t> moving_;
   std::vector<Kept> kept_;
   std::map<uint64_t, std::vector<Bone>> before_hold_;
+};
+/* What hangs from bone `bone` of bone layer `armature`, there and in the bone layers inside it, as it shows on this frame: put_back() has it
+ * show so again there after the bone has moved, as Move Without Children does. (A controller's box stays on its parent.) */
+class BoneChildrenStay {
+ public:
+  BoneChildrenStay() = default;
+  BoneChildrenStay(const Document &doc, uint64_t armature, uint64_t bone);
+  void put_back(Document &doc) const;
+  /* Each of them: its bone layer and itself. */
+  std::vector<std::pair<uint64_t, uint64_t>> children() const;
+
+ private:
+  struct In {
+    uint64_t layer = 0;
+    std::vector<Bone> bones;
+    std::vector<size_t> children;
+  };
+  std::vector<In> in_;
 };
 /* Box selection. `inside` tests a point in bone layer space. Joints: on the setup frame the ends
  * inside are picked (a bone with both ends inside is
@@ -638,6 +671,9 @@ const char *layer_armature_add_refused(const Document &doc, const Layer &layer);
 /* The bone its points are weighted to most, else its bone layer's active bone, else the one nearest its points (null
  * where there are no bones). */
 const Bone *layer_bone_followed_most(const Document &doc, const Layer &layer);
+/* An Armature modifier just added by hand, as it starts: Deform Curve and, for a drawing with no weights, Follow Bone with the
+ * bone above (one with weights kept from before goes by them again). */
+void layer_armature_start(const Document &doc, Layer &layer);
 /* Whether any of its points has a bone to follow (not the empty entry of a point with no weights). */
 bool layer_weighted(const Layer &layer);
 /* Whether bones bend the layer's points: by its own Armature modifier (weights, or a Parent Bone moving the points), or

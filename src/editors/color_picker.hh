@@ -52,6 +52,8 @@ bool color_picker_changed();
 bool color_picker_step_take();
 /* That edit has its step now. */
 void color_picker_stepped();
+/* The picker open goes on from the colour its owner gives next, the one Esc then puts back. */
+void color_picker_begin_again();
 std::string color_picker_page();
 std::vector<std::string> color_picker_recent();
 

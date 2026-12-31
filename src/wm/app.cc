@@ -883,6 +883,10 @@ void App::main_loop()
     }
     const int frame_before = doc_.frame_current;
     playback_update();
+    /* (A colour dragged while it plays goes on over the frames, one step once it is let go of.) */
+    if (!ImGui::IsAnyMouseDown()) {
+      picked_color_frame_left(ctx_);
+    }
     /* Mid-drag, bone dynamics keep their simulated frames until the mouse comes up. */
     dynamics_hold_cache(wm_.modal_running || ImGui::IsAnyMouseDown());
     switch_thumbnails_hold(wm_.modal_running || ImGui::IsAnyMouseDown() || wm_.playing);

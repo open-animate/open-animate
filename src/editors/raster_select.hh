@@ -40,6 +40,8 @@ void raster_select_input(Context &C, const RasterToolView &view, bool hovered, b
  * shown as it would be, filling at the release; Esc cancels. */
 void fill_bucket_input(Context &C, const RasterToolView &view, bool hovered, bool pressable, ImDrawList *dl);
 bool fill_bucket_busy(int area = 0);
+/* What the Fill Bucket's drag shows of the fill it would make: how many of the canvas's pixels (for tests). */
+int64_t fill_bucket_shown();
 /* Lets go of what is under way when its tool, layer or document is gone; every frame. */
 void raster_select_check(Context &C);
 

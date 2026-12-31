@@ -9,52 +9,342 @@
 #include <map>
 #include <optional>
 
+#include "anim/animation.hh"
 #include "assets/brushes.hh"
 #include "data/bones.hh"
 
 namespace oanim {
 
-Layer *layer_mirror_partner(Document &doc, uint64_t id)
+/* A patch shape is named after a layer ("Lower_L Patch Shape"): the side is that name's. */
+static size_t patch_shape_suffix(const Layer &layer)
 {
-  const Layer *layer = layer_find(doc, id);
-  if (!layer || !layer->has_drawing()) {
-    return nullptr;
+  return layer.patch_shape ? layer.name.rfind(" Patch Shape") : std::string::npos;
+}
+
+std::string layer_other_side_name(const Layer &layer)
+{
+  const size_t at = patch_shape_suffix(layer);
+  return at != std::string::npos ? bone_mirror_name(layer.name.substr(0, at)) + layer.name.substr(at) :
+                                   bone_mirror_name(layer.name);
+}
+
+static int layer_name_side(const Layer &layer)
+{
+  return bone_name_side(layer.name.substr(0, patch_shape_suffix(layer)));
+}
+
+/* A name without the number added to one taken ("Eye_R 1", document_layer_unique_name), the last of them only. */
+static std::string name_number_off(const std::string &name)
+{
+  const size_t space = name.rfind(' ');
+  const bool number = space != std::string::npos && space > 0 && space + 1 < name.size() &&
+                      name.find_first_not_of("0123456789", space + 1) == std::string::npos;
+  return number ? name.substr(0, space) : name;
+}
+
+/* Without any of them: one numbered already whose name is taken gets another ("Eye_R 1 1"). */
+std::string layer_name_unnumbered(const std::string &name)
+{
+  std::string now = name, less = name_number_off(name);
+  while (less != now) {
+    now = less;
+    less = name_number_off(now);
   }
-  const std::string other = bone_mirror_name(layer->name);
-  if (other == layer->name) {
-    return nullptr;
-  }
-  int index = 0;
-  if (std::vector<Layer> *siblings = layer_container(doc, id, &index)) {
-    for (Layer &l : *siblings) {
-      if (l.name == other && l.id != id && l.has_drawing()) {
-        return &l;
-      }
+  return now;
+}
+
+bool layer_names_match(const std::string &a, const std::string &b, int numbers)
+{
+  return numbers == 0 ? a == b :
+         numbers == 1 ? a == b || name_number_off(a) == b || a == name_number_off(b) :
+                        layer_name_unnumbered(a) == layer_name_unnumbered(b);
+}
+
+/* Only a layer of the same kind is another's other side: a drawing never replaces a group. */
+static bool same_kind(const Layer &a, const Layer &b)
+{
+  return a.is_group() == b.is_group() && a.has_drawing() == b.has_drawing();
+}
+
+static const std::vector<Layer> &layers_in(const Document &doc, uint64_t group)
+{
+  const Layer *g = group ? layer_find(doc, group) : nullptr;
+  return g ? g->children : doc.layers;
+}
+
+static uint64_t parent_id(const Document &doc, uint64_t id)
+{
+  const Layer *p = layer_parent(doc, id);
+  return p ? p->id : 0;
+}
+
+static bool in_tree_of(const Document &doc, uint64_t id, uint64_t top)
+{
+  for (const Layer *l = layer_find(doc, id); l; l = layer_parent(doc, l->id)) {
+    if (l->id == top) {
+      return true;
     }
   }
-  /* Then the nearest group's around it that has one: a character's own, not that of another with the same names. */
-  const std::function<Layer *(Layer &)> among = [&](Layer &group) -> Layer * {
-    for (Layer &l : group.children) {
-      if (l.name == other && l.id != id && l.has_drawing()) {
-        return &l;
-      }
-      if (Layer *found = among(l)) {
-        return found;
+  return false;
+}
+
+/* `layer`'s other side among `there`, `here` being the layers it is among: the one of that name, else, of those there with
+ * none of their own, one numbered once more than it, else, leaving out all the numbers added to names taken, the first
+ * (second...) left there for the first (second...) here. */
+static const Layer *other_side_among(const Layer &layer, const std::vector<Layer> &here, const std::vector<Layer> &there,
+                                     const std::set<uint64_t> &avoid)
+{
+  const auto exact = [](const Layer &l, const std::vector<Layer> &list) -> const Layer * {
+    const std::string other = layer_other_side_name(l);
+    for (const Layer &o : list) {
+      if (o.id != l.id && o.name == other && same_kind(o, l)) {
+        return &o;
       }
     }
     return nullptr;
   };
-  for (Layer *around = layer_parent(doc, id); around; around = layer_parent(doc, around->id)) {
-    if (Layer *found = among(*around)) {
-      return found;
+  if (const Layer *found = exact(layer, there); found && !avoid.count(found->id)) {
+    return found;
+  }
+  const std::string stem = layer_name_unnumbered(layer.name), other = layer_name_unnumbered(layer_other_side_name(layer));
+  std::vector<const Layer *> left, right;
+  for (const Layer &l : here) {
+    if (l.id == layer.id || (same_kind(l, layer) && layer_name_unnumbered(l.name) == stem && !exact(l, there))) {
+      left.push_back(&l);
     }
   }
-  for (const Layer *flat : document_layers_flat(doc)) {
-    if (flat->name == other && flat->id != id && flat->has_drawing()) {
-      return layer_find(doc, flat->id);
+  for (const Layer &o : there) {
+    if (o.id != layer.id && same_kind(o, layer) && layer_name_unnumbered(o.name) == other && !avoid.count(o.id) && !exact(o, here)) {
+      right.push_back(&o);
+    }
+  }
+  for (int numbers = 1; numbers < LAYER_NAMES_NUMBERS; numbers++) {
+    for (const Layer *&l : left) {
+      for (const Layer *&o : right) {
+        if (l && o && layer_names_match(layer_other_side_name(*l), o->name, numbers)) {
+          if (l->id == layer.id) {
+            return o;
+          }
+          l = o = nullptr;
+        }
+      }
     }
   }
   return nullptr;
+}
+
+/* Whether two groups of one name each hold both sides (a head turned left and one turned right, both with two ears) rather
+ * than a side each: at least a third of what has a side in them is of the other than `side`, `here`'s. */
+static bool each_holds_both(const std::vector<Layer> &here, const std::vector<Layer> &there, int side)
+{
+  int own = 0, across = 0;
+  for (const Layer &l : here) {
+    const int s = layer_name_side(l);
+    own += s == side;
+    across += s == -side;
+  }
+  for (const Layer &l : there) {
+    const int s = layer_name_side(l);
+    own += s == -side;
+    across += s == side;
+  }
+  return across > 0 && across * 2 >= own;
+}
+
+/* The groups around a layer that have a side, nearest first, their names as on its other side with `across`. */
+static std::vector<std::string> sided_groups_around(const Document &doc, uint64_t id, bool across)
+{
+  std::vector<std::string> names;
+  for (const Layer *p = layer_parent(doc, id); p; p = layer_parent(doc, p->id)) {
+    if (layer_name_side(*p) != 0) {
+      names.push_back(layer_name_unnumbered(across ? layer_other_side_name(*p) : p->name));
+    }
+  }
+  return names;
+}
+
+/* The other side of a layer in groups that don't match its own (one arm in front of the body, one behind it): the nearest
+ * of its name, in no sided group or in the same ones as it is, some left out. Not one that is another layer's: of that
+ * name beside it, or in the groups of the other names. */
+static const Layer *other_side_elsewhere(const Document &doc, const Layer &layer, const std::set<uint64_t> &avoid)
+{
+  const std::string other = layer_other_side_name(layer);
+  const std::vector<std::string> groups = sided_groups_around(doc, layer.id, true);
+  const auto some_of = [](const std::vector<std::string> &few, const std::vector<std::string> &all) {
+    size_t i = 0;
+    for (const std::string &name : all) {
+      i += i < few.size() && few[i] == name;
+    }
+    return i == few.size();
+  };
+  const auto path = [&](const Layer &l, bool across) {
+    std::vector<std::string> names;
+    for (const Layer *p = &l; p; p = layer_parent(doc, p->id)) {
+      const bool sided = layer_name_side(*p) != 0;
+      names.push_back(!sided ? p->name : layer_name_unnumbered(across ? layer_other_side_name(*p) : p->name));
+    }
+    return names;
+  };
+  const std::vector<const Layer *> flat = document_layers_flat(doc);
+  const auto anothers = [&](const Layer &found) {
+    const uint64_t in = parent_id(doc, found.id);
+    const std::vector<std::string> there = path(found, false);
+    return std::any_of(flat.begin(), flat.end(), [&](const Layer *l) {
+      return l->id != layer.id && l->name == layer.name && same_kind(*l, layer) &&
+             (parent_id(doc, l->id) == in || path(*l, true) == there);
+    });
+  };
+  std::vector<uint64_t> around;
+  for (const Layer *p = layer_parent(doc, layer.id); p; p = layer_parent(doc, p->id)) {
+    around.push_back(p->id);
+  }
+  const Layer *best = nullptr;
+  size_t nearest = around.size() + 1;
+  for (const Layer *l : flat) {
+    if (l->name != other || !same_kind(*l, layer) || avoid.count(l->id) || in_tree_of(doc, l->id, layer.id) ||
+        in_tree_of(doc, layer.id, l->id))
+    {
+      continue;
+    }
+    size_t shared = 0;
+    while (shared < around.size() && !in_tree_of(doc, l->id, around[shared])) {
+      shared++;
+    }
+    const std::vector<std::string> its = sided_groups_around(doc, l->id, false);
+    if (shared < nearest && (some_of(groups, its) || some_of(its, groups)) && !anothers(*l)) {
+      best = l;
+      nearest = shared;
+    }
+  }
+  return best;
+}
+
+LayerOtherSide layer_other_side(const Document &doc, uint64_t id, const std::set<uint64_t> &avoid)
+{
+  LayerOtherSide r;
+  const Layer *layer = layer_find(doc, id);
+  if (!layer) {
+    return r;
+  }
+  const uint64_t own = parent_id(doc, id);
+  const int side = layer_name_side(*layer);
+  r.parent = own;
+  /* Its other side is where the group around it has its own, when that group is on the layer's side (a drawing of the other
+   * side in there belongs with those beside it), or has a group around it that is and the layer no side. */
+  int around = 0;
+  for (const Layer *p = layer_parent(doc, id); p && around == 0; p = layer_parent(doc, p->id)) {
+    around = layer_name_side(*p);
+  }
+  if (around != 0 && (side == 0 || side == around)) {
+    const LayerOtherSide group = layer_other_side(doc, own);
+    if (group.partner == 0) {
+      r.missing = !group.missing.empty() ? group.missing : layer_other_side_name(*layer_find(doc, own));
+    }
+    else if (side == 0 || !each_holds_both(layers_in(doc, own), layers_in(doc, group.partner), side)) {
+      r.parent = group.partner;
+    }
+  }
+  if (side == 0 && r.parent == own) {
+    r.partner = r.missing.empty() ? id : 0;
+    return r;
+  }
+  const std::vector<Layer> &here = layers_in(doc, own);
+  const auto found = [&](const Layer *l) {
+    r.partner = l ? l->id : 0;
+    if (l) {
+      r.missing.clear();
+    }
+    return l != nullptr;
+  };
+  if (found(other_side_among(*layer, here, layers_in(doc, r.parent), avoid)) || side == 0) {
+    return r;
+  }
+  if (r.parent != own && found(other_side_among(*layer, here, here, avoid))) {
+    r.moves = true;
+    return r;
+  }
+  if (const Layer *l = other_side_elsewhere(doc, *layer, avoid); found(l)) {
+    r.parent = parent_id(doc, l->id);
+  }
+  return r;
+}
+
+int layer_other_side_index(const Document &doc, uint64_t id, uint64_t group)
+{
+  const std::vector<Layer> &here = layers_in(doc, parent_id(doc, id)), &there = layers_in(doc, group);
+  const auto index_of = [](const std::vector<Layer> &list, uint64_t of) {
+    for (size_t i = 0; i < list.size(); i++) {
+      if (list[i].id == of) {
+        return int(i);
+      }
+    }
+    return -1;
+  };
+  const auto across = [&](int i) { return index_of(there, layer_other_side(doc, here[size_t(i)].id).partner); };
+  const int own = index_of(here, id);
+  int at = -1;
+  for (int i = own + 1; at < 0 && i < int(here.size()); i++) {
+    at = across(i);
+  }
+  for (int i = own - 1; at < 0 && i >= 0; i--) {
+    const int above = across(i);
+    at = above >= 0 ? above + 1 : -1;
+  }
+  at = std::max(at, 0);
+  /* Not between a layer and what is clipped to it, but under what is clipped to this one on its own side. */
+  std::set<uint64_t> clipped;
+  for (int i = own - 1; i >= 0 && here[size_t(i)].clip_to_below; i--) {
+    clipped.insert(layer_other_side(doc, here[size_t(i)].id).partner);
+  }
+  while (own >= 0 && !here[size_t(own)].clip_to_below && at > 0 && at < int(there.size()) &&
+         there[size_t(at - 1)].clip_to_below && !clipped.count(there[size_t(at - 1)].id))
+  {
+    at--;
+  }
+  return at;
+}
+
+bool layer_other_side_fits(const Document &doc, uint64_t group)
+{
+  const Layer *g = group ? layer_find(doc, group) : nullptr;
+  for (const Layer *l = g; l; l = layer_parent(doc, l->id)) {
+    if (l->is_reference()) {
+      return false;
+    }
+  }
+  return !g || !g->frame_by_frame;
+}
+
+std::string layer_symmetrize_tells(const Document &doc, uint64_t id)
+{
+  const Layer *layer = layer_find(doc, id);
+  if (!layer || layer_name_side(*layer) == 0) {
+    return "";
+  }
+  const LayerOtherSide other = layer_other_side(doc, id);
+  const Layer *group = other.parent ? layer_find(doc, other.parent) : nullptr;
+  const std::string in = group ? " in " + group->name : "";
+  if ((!other.partner || other.moves) && other.parent != parent_id(doc, id) && !layer_other_side_fits(doc, other.parent)) {
+    const Layer *beside = other.partner ? layer_find(doc, other.partner) : nullptr;
+    return (beside ? "Replaces " + beside->name : std::string("Makes a new one")) + " beside " + layer->name + ": " + group->name +
+           " can't hold it";
+  }
+  if (const Layer *partner = other.partner ? layer_find(doc, other.partner) : nullptr) {
+    return other.moves ? "Moves " + partner->name + " to " + group->name + " and replaces it there" :
+                         "Replaces " + partner->name + in;
+  }
+  return !other.missing.empty() ? "Makes a new one beside " + layer->name + ": there is no " + other.missing :
+                                  "Makes a new one" + in;
+}
+
+Layer *layer_mirror_partner(Document &doc, uint64_t id)
+{
+  const Layer *layer = layer_find(std::as_const(doc), id);
+  if (!layer || !layer->has_drawing() || bone_mirror_name(layer->name) == layer->name) {
+    return nullptr;
+  }
+  const uint64_t partner = layer_other_side(doc, id).partner;
+  return partner ? layer_find(doc, partner) : nullptr;
 }
 
 /* `base` named for a side the way `group` is (its suffix, prefix or Left / Right word); `base` itself
@@ -85,19 +375,14 @@ static std::string sided_like(const std::string &base, const std::string &group)
   return base;
 }
 
-/* The group named for `group`'s other side (null: none, or a name without a side). */
+/* The group on `group`'s other side (null: none, or a name without a side). */
 static Layer *group_mirror_partner(Document &doc, const Layer &group)
 {
-  const std::string other = bone_mirror_name(group.name);
-  if (other == group.name) {
+  if (bone_mirror_name(group.name) == group.name) {
     return nullptr;
   }
-  for (const Layer *flat : document_layers_flat(doc)) {
-    if (flat->name == other && flat->id != group.id && flat->is_group()) {
-      return layer_find(doc, flat->id);
-    }
-  }
-  return nullptr;
+  const uint64_t partner = layer_other_side(doc, group.id).partner;
+  return partner ? layer_find(doc, partner) : nullptr;
 }
 
 bool layer_mirror_x_set(Document &doc, uint64_t id, bool on)
@@ -182,7 +467,6 @@ Layer &document_add_layer_mirrored(Document &doc, LayerType type)
 void document_mirror_layer_names(Document &doc, const Document &previous)
 {
   const std::vector<const Layer *> flat = document_layers_flat(doc);
-  const std::vector<const Layer *> flat_before = document_layers_flat(previous);
   const auto taken = [&](const std::string &name) {
     for (const Layer *l : document_layers_flat(doc)) {
       if (l->name == name) {
@@ -201,16 +485,12 @@ void document_mirror_layer_names(Document &doc, const Document &previous)
     if (old_other == was->name || new_other == l->name) {
       continue;
     }
-    /* The old partner: the old other side's name then, unchanged now. */
-    for (const Layer *p : flat_before) {
-      if (p->name != old_other || p->id == l->id) {
-        continue;
-      }
+    /* The old partner: its other side then, its name unchanged now. */
+    if (const Layer *p = layer_find(previous, layer_other_side(previous, l->id).partner)) {
       const Layer *now = layer_find(doc, p->id);
       if (now && now->name == p->name && !taken(new_other)) {
         renames.push_back({p->id, new_other});
       }
-      break;
     }
   }
   for (const auto &[id, name] : renames) {
@@ -241,14 +521,7 @@ void document_mirror_layer_order(Document &doc, const Document &previous)
   }
   for (const uint64_t id : groups) {
     Layer *group = layer_find(doc, id);
-    const std::string other = bone_mirror_name(group->name);
-    Layer *partner = nullptr;
-    for (const Layer *flat : document_layers_flat(doc)) {
-      if (flat->name == other && flat->is_group() && flat->id != id) {
-        partner = layer_find(doc, flat->id);
-        break;
-      }
-    }
+    Layer *partner = group_mirror_partner(doc, *group);
     if (!partner) {
       continue;
     }
@@ -264,9 +537,9 @@ void document_mirror_layer_order(Document &doc, const Document &previous)
     /* Each partner layer with a counterpart here, by where that counterpart now is. */
     std::vector<std::pair<int, int>> ranked; /* (counterpart's place, partner index) */
     for (int j = 0; j < int(partner->children.size()); j++) {
-      const std::string name = bone_mirror_name(partner->children[j].name);
+      const uint64_t counterpart = layer_other_side(doc, partner->children[j].id).partner;
       for (int i = 0; i < int(group->children.size()); i++) {
-        if (group->children[i].name == name && name != partner->children[j].name) {
+        if (group->children[i].id == counterpart) {
           ranked.push_back({i, j});
           break;
         }
@@ -403,7 +676,8 @@ int layer_mirror_partners_end(Document &doc, const PartnerMirror &mirror)
   for (const auto &[id, before] : mirror.before) {
     const Layer *layer = layer_find(doc, id);
     Layer *partner = layer_mirror_partner(doc, id);
-    if (!layer || !partner || partner->type != LayerType::Vector ||
+    /* (A locked one stays as it is, the edit its layer's alone.) */
+    if (!layer || !partner || partner->locked || partner->type != LayerType::Vector ||
         (partner->is_reference() && !partner->reference.edit_points))
     {
       continue;
@@ -714,8 +988,9 @@ bool layer_mirror_shape(Document &doc, Layer &layer, int shape, Layer **r_layer,
   return false;
 }
 
-/* Whether two colours have the same keys, whichever of them are picked. */
-static bool same_color_keys(const ColorKeys &a, const ColorKeys &b)
+/* Whether two colours have the same keys, whichever of them are picked. `renamed`: an action called something else since (a
+ * fix takes the names of what it plays with) has the same ones. */
+static bool same_color_keys(const ColorKeys &a, const ColorKeys &b, bool renamed = false)
 {
   if (a.blank() || b.blank()) {
     return a.blank() == b.blank();
@@ -723,11 +998,28 @@ static bool same_color_keys(const ColorKeys &a, const ColorKeys &b)
   const auto alike = [](std::vector<Key<float>> x, const std::vector<Key<float>> &y) {
     for (size_t i = 0; i < x.size() && i < y.size(); i++) {
       x[i].selected = y[i].selected;
+      /* (A setup worked out on another frame, less what an action added there, is a hair off.) */
+      x[i].value = std::abs(x[i].value - y[i].value) < 1e-5f ? y[i].value : x[i].value;
+      x[i].rest = std::abs(x[i].rest - y[i].rest) < 1e-5f ? y[i].rest : x[i].rest;
     }
     return x == y;
   };
+  const auto lists = [](const Channel<float> &ch) {
+    std::vector<std::vector<Key<float>>> all;
+    for (const auto &[name, keys] : ch.actions) {
+      all.push_back(keys);
+    }
+    return all;
+  };
   for (size_t i = 0; i < COLOR_PARTS; i++) {
-    if (!alike(a[i].keys, b[i].keys) || !(a[i].actions == b[i].actions)) {
+    if (!alike(a[i].keys, b[i].keys)) {
+      return false;
+    }
+    if (a[i].actions == b[i].actions) {
+      continue;
+    }
+    const auto x = lists(a[i]), y = lists(b[i]);
+    if (!renamed || x.size() != y.size() || !std::is_permutation(x.begin(), x.end(), y.begin())) {
       return false;
     }
   }
@@ -745,19 +1037,53 @@ static bool color_edited(const ColorKeys &keys, Color color)
   return false;
 }
 
-/* (`other_frame`: `b` is as it was on another frame, where a colour with keys is another without having been changed.) */
-static bool same_look(const Shape &a, const Shape &b, bool other_frame)
+/* Whether two colours are their own the same: with keys, less what the actions add to each, which changes as a bone turns. */
+static bool same_own_color(const ColorKeys &keys_a, Color a, const ColorKeys &keys_b, Color b)
+{
+  const auto own = [](const ColorKeys &keys, Color color, size_t i) {
+    return color_part(color, i) - (keys.made() ? keys[i].from_action_bones + keys[i].fix_between : 0.0f);
+  };
+  for (size_t i = 0; i < COLOR_PARTS; i++) {
+    if (std::abs(own(keys_a, a, i) - own(keys_b, b, i)) > 1e-5f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* A shape as it was on another timeline (`from`: the action its layer's keys were of, "" the main one), as it would have
+ * been with its colours' keys those of `to`: changing timelines changes no look. */
+static Shape shape_on_timeline(Shape shape, const std::string &from, const std::string &to)
+{
+  shape.style.fill = shape_setup_color(shape, true);
+  shape.style.line = shape_setup_color(shape, false);
+  shape_each_color(shape, [&](ColorKeys &keys, Color &color, bool /*fill*/) {
+    for (size_t i = 0; i < COLOR_PARTS && keys.made(); i++) {
+      channel_timeline_swap(keys[i], color_part(color, i), from, "");
+      channel_timeline_swap(keys[i], color_part(color, i), "", to);
+      keys[i].from_action_bones = keys[i].fix_between = 0.0f;
+    }
+  });
+  return shape;
+}
+
+/* (`elsewhere`: `b` is as it was on another frame or timeline, where a colour with keys is another without having been
+ * changed.) */
+static bool same_look(const Shape &a, const Shape &b, bool elsewhere)
 {
   if (a.has_fill != b.has_fill || a.has_outline != b.has_outline || a.material != b.material ||
-      !same_color_keys(a.fill_color_keys, b.fill_color_keys) || !same_color_keys(a.line_color_keys, b.line_color_keys))
+      !same_color_keys(a.fill_color_keys, b.fill_color_keys, true) || !same_color_keys(a.line_color_keys, b.line_color_keys, true))
   {
     return false;
   }
-  if (!other_frame || !shape_colors_keyed(a)) {
+  if (!shape_colors_keyed(a)) {
     return a.style == b.style;
   }
   Style style = a.style;
-  if (color_edited(a.fill_color_keys, style.fill) || color_edited(a.line_color_keys, style.line)) {
+  if (elsewhere ? color_edited(a.fill_color_keys, style.fill) || color_edited(a.line_color_keys, style.line) :
+                  !same_own_color(a.fill_color_keys, style.fill, b.fill_color_keys, b.style.fill) ||
+                      !same_own_color(a.line_color_keys, style.line, b.line_color_keys, b.style.line))
+  {
     return false;
   }
   style.fill = a.fill_color_keys.blank() ? style.fill : b.style.fill;
@@ -874,9 +1200,15 @@ void document_mirror_looks(Document &doc, const Document &previous)
       ids.push_back(flat->id);
     }
   }
+  /* The timeline a layer's keys are of. */
+  const auto timeline = [](const Document &in, uint64_t id) {
+    return layer_find(in, id) && layer_keys_editable(in, id) ? in.action : std::string();
+  };
   const bool other_frame = doc.frame_current != previous.frame_current;
   for (const uint64_t id : ids) {
     Layer *layer = layer_find(doc, id);
+    const std::string open = timeline(doc, id), open_then = timeline(previous, id);
+    const bool elsewhere = other_frame || open != open_then;
     std::optional<Layer> made, other_made;
     const Layer *was = layer ? layer_before(previous, *layer, made) : nullptr;
     if (!was) {
@@ -885,7 +1217,11 @@ void document_mirror_looks(Document &doc, const Document &previous)
     for (int s = 0; s < int(layer->drawing.shapes.size()); s++) {
       const Shape &shape = layer->drawing.shapes[s];
       const Shape *before = shape_before(was, shape, s);
-      if (!before || same_look(shape, *before, other_frame)) {
+      std::optional<Shape> before_here, to_before_here;
+      if (before && open != open_then && shape_colors_keyed(*before)) {
+        before = &before_here.emplace(shape_on_timeline(*before, open_then, open));
+      }
+      if (!before || same_look(shape, *before, elsewhere)) {
         continue;
       }
       Layer *other = nullptr;
@@ -893,9 +1229,16 @@ void document_mirror_looks(Document &doc, const Document &previous)
       if (!layer_mirror_shape(doc, *layer, s, &other, &image)) {
         continue;
       }
+      if (other != layer && other->locked) {
+        continue;
+      }
       Shape &to = other->drawing.shapes[image];
       const Shape *to_before = shape_before(layer_before(previous, *other, other_made), to, image);
-      if (to_before && !same_look(to, *to_before, other_frame)) {
+      const std::string to_open = timeline(doc, other->id), to_open_then = timeline(previous, other->id);
+      if (to_before && to_open != to_open_then && shape_colors_keyed(*to_before)) {
+        to_before = &to_before_here.emplace(shape_on_timeline(*to_before, to_open_then, to_open));
+      }
+      if (to_before && !same_look(to, *to_before, other_frame || to_open != to_open_then)) {
         continue; /* Changed too (both sides edited): it keeps its own. */
       }
       to.has_fill = shape.has_fill;
@@ -905,19 +1248,24 @@ void document_mirror_looks(Document &doc, const Document &previous)
       const Color own_fill = to.style.fill, own_line = to.style.line;
       const bool fill_with = same_color_keys(to.fill_color_keys, before->fill_color_keys);
       const bool line_with = same_color_keys(to.line_color_keys, before->line_color_keys);
+      const auto edited = [&](const ColorKeys &keys, Color color, const ColorKeys &keys_then, Color then) {
+        return elsewhere ? color_edited(keys, color) : !same_own_color(keys, color, keys_then, then);
+      };
+      const bool fill_edited = edited(shape.fill_color_keys, shape.style.fill, before->fill_color_keys, before->style.fill);
+      const bool line_edited = edited(shape.line_color_keys, shape.style.line, before->line_color_keys, before->style.line);
       to.style = shape.style;
       /* Its colours' keys too, where the two had the same ones; keyed on its own, it takes only an edit made on the frame
        * shown, for its own keys to record. */
       if (fill_with) {
         to.fill_color_keys = shape.fill_color_keys;
       }
-      else if (other_frame && !color_edited(shape.fill_color_keys, shape.style.fill)) {
+      else if (!fill_edited) {
         to.style.fill = own_fill;
       }
       if (line_with) {
         to.line_color_keys = shape.line_color_keys;
       }
-      else if (other_frame && !color_edited(shape.line_color_keys, shape.style.line)) {
+      else if (!line_edited) {
         to.style.line = own_line;
       }
       if (reflected) {
@@ -1038,6 +1386,9 @@ MeshPoint image_point(const MeshPoint &p, const Transform2D &to)
   /* What it does on other frames (a fill taking its lines' keys, a keyed shape pasted), turned over with it. */
   q.transform = to.apply_vector(p.transform);
   place_keys_carry(q.pos_keys, to);
+  if (p.pos == p.setup_pos + p.transform) {
+    q.pos = q.setup_pos + q.transform; /* (To the last digit, or it reads as moved, and is keyed.) */
+  }
   /* The way the pen leaned, and the stamps' own turn, the other way round. */
   const float2 leans = to.apply_vector({std::cos(p.azimuth), std::sin(p.azimuth)});
   q.azimuth = p.tilt > 0.0f && length(leans) > 0.0f ? std::atan2(leans.y, leans.x) : p.azimuth;
@@ -1053,14 +1404,18 @@ MeshPoint image_point(const MeshPoint &p, const Transform2D &to)
 CurvePoint image_curve_point(const VectorDrawing &d, const Curve &curve, int i, int point, const Transform2D &to)
 {
   CurvePoint cp = curve.points[size_t(i)];
+  const bool in_as_kept = cp.handles_set && cp.handle_in_keys.has_last &&
+                          cp.handle_in == handle_from_change(cp.setup_in, cp.change_in, true);
+  const bool out_as_kept = cp.handles_set && cp.handle_out_keys.has_last &&
+                           cp.handle_out == handle_from_change(cp.setup_out, cp.change_out, false);
   Transform2D turn = to;
   turn.tx = turn.ty = 0.0f;
   handle_keys_carry(cp, true, turn);
   handle_keys_carry(cp, false, turn);
   const auto [in, out] = shown_handles(d, curve, i);
   cp.point = point;
-  cp.handle_in = to.apply_vector(in);
-  cp.handle_out = to.apply_vector(out);
+  cp.handle_in = in_as_kept ? handle_from_change(cp.setup_in, cp.change_in, true) : to.apply_vector(in);
+  cp.handle_out = out_as_kept ? handle_from_change(cp.setup_out, cp.change_out, false) : to.apply_vector(out);
   cp.aligned = shown_aligned(curve.points[size_t(i)]);
   cp.handles_set = true;
   cp.select_in = cp.select_out = false;
@@ -1455,9 +1810,16 @@ static void mirror_new_geometry(Document &doc, Layer &layer, const Layer &was, c
       const int segments_before = dst.curves[size_t(end.curve)].segment_count();
       /* Grown at its end, the image runs outward as this side does when this side grows at its end too. */
       const auto handles_put = [&](CurvePoint &cp, int k) {
-        const auto [in, out] = shown_handles(from, curve, k);
-        cp.handle_in = target.to.apply_vector(after ? in : out);
-        cp.handle_out = target.to.apply_vector(after ? out : in);
+        const CurvePoint image = image_curve_point(from, curve, k, cp.point, target.to);
+        /* (With their keys; one that leads where it did stays as it is.) */
+        const float2 in = after ? image.handle_in : image.handle_out;
+        if (!cp.handles_set || distance(cp.handle_in, in) > 1e-4f) {
+          cp.handle_in = in;
+        }
+        cp.handle_out = after ? image.handle_out : image.handle_in;
+        cp.setup_out = after ? image.setup_out : image.setup_in;
+        cp.change_out = after ? image.change_out : image.change_in;
+        cp.handle_out_keys = after ? image.handle_out_keys : image.handle_in_keys;
         cp.handles_set = true;
         cp.curvature = curve.points[size_t(k)].curvature;
         cp.aligned = shown_aligned(curve.points[size_t(k)]);
@@ -1659,7 +2021,7 @@ static void mirror_new_geometry(Document &doc, Layer &layer, const Layer &was, c
     }
     ShapeEdge edge;
     bool reversed = false;
-    if (a < 0 || b < 0 || a == b || segment_between(dst, a, b, &edge, &reversed) || !drawing_make_segment(dst, a, b) ||
+    if (a < 0 || b < 0 || a == b || segment_between(dst, a, b, &edge, &reversed) || !drawing_make_segment(dst, a, b, doc.frame_current) ||
         !segment_between(dst, a, b, &edge, &reversed))
     {
       continue;
@@ -1746,7 +2108,7 @@ bool layer_mirror_line_to(const Document &const_doc, const Layer &layer, Transfo
   Document &doc = const_cast<Document &>(const_doc);
   r_to = Transform2D::scaling({-1.0f, 1.0f});
   if (const Layer *partner = layer_mirror_partner(doc, layer.id)) {
-    if (partner->type != LayerType::Vector || partner->is_reference()) {
+    if (partner->locked || partner->type != LayerType::Vector || partner->is_reference()) {
       return false;
     }
     r_to = layer_world_transform(doc, layer.id).inverted() * layer_world_transform(doc, partner->id) *
@@ -1831,7 +2193,7 @@ bool layer_mirror_new_geometry(Document &doc, uint64_t id, const Layer &previous
   const Transform2D flip{-1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
   MirrorTarget target{layer, flip, true, int(previous.drawing.points.size())};
   if (Layer *partner = layer_mirror_partner(doc, id)) {
-    if (partner->type != LayerType::Vector || partner->is_reference()) {
+    if (partner->locked || partner->type != LayerType::Vector || partner->is_reference()) {
       return false;
     }
     target = {partner, layer_mirror_to_partner(doc, id, partner->id), false,

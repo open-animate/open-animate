@@ -213,4 +213,78 @@ assert ops.wm.tool_select() == {'FINISHED'}
 assert wm.timeline_row_alt_click(row("Transform"), 23)
 assert selected() == [30] and doc.frame_current == 23, (selected(), doc.frame_current)
 
+# --- A key that isn't on the path (a turn, for a bone's head or a layer) ends no stretch of it ------------------------------
+def kept_keys(layer, path):
+    return {k["frame"]: k for k in layer.keyframes(path)}
+
+
+ops.wm.read_homefile(confirmed="1")
+doc.frame_current, doc.auto_key, doc.path_all = 0, True, True
+still = layers.active
+still.add_curve([(0, 0), (.3, 0), (.3, .3)], closed=True)
+ops.layer.new_bone()
+rig = layers.active
+ops.armature.bone_add(name="arm", head_x="0", head_y="0", tail_x="1", tail_y="0", parent="")
+for f in (8, 16, 24, 28, 40):
+    doc.frame_current = f
+    if f != 24:
+        rig.bone_set("arm", position=(.01 * f, .02 * f))
+        still.location_x = .02 * f
+    if f in (8, 24, 40):
+        rig.bone_set("arm", angle=.01 * f)
+        still.rotation = float(f)
+    assert ops.anim.keyframe_insert() in ({"FINISHED"}, {"CANCELLED"})
+for layer, move, turn in ((rig, 'bones["arm"].position', 'bones["arm"].angle'), (still, "position", "rotation")):
+    for path in (move, turn):
+        layer.keyframe_delete(path, 16 if path == turn else 24)
+        if path == turn:
+            layer.keyframe_delete(path, 28)
+    assert sorted(kept_keys(layer, move)) == [0, 8, 16, 28, 40], (layer.name, sorted(kept_keys(layer, move)))
+    assert sorted(kept_keys(layer, turn)) == [0, 8, 24, 40], (layer.name, sorted(kept_keys(layer, turn)))
+    ops.layer.select_none()
+    layers.active = layer
+    if layer is rig:
+        layer.select_bone("arm")
+    assert ops.wm.tool_motion_path() == {"FINISHED"}
+    assert ops.anim.motion_path_brush_set(edit_layer="0" if layer is rig else "1") == {"FINISHED"}
+    doc.frame_current = 22
+    none()
+    h, p = wm.timeline_key_header(), wm.motion_path_timing_panel()
+    assert (p["start"], p["end"]) == (16, 28) and tuple(h["span"]) == (16, 28), (layer.name, h, p)
+    was = kept_keys(layer, turn)
+    assert wm.timeline_key_header_call("anim.keys_interpolation_set", interp="STEP")
+    assert kept_keys(layer, move)[28]["interp"] == "STEP", (layer.name, kept_keys(layer, move)[28])
+    assert kept_keys(layer, turn) == was, (layer.name, was, kept_keys(layer, turn))
+
+assert ops.anim.motion_path_brush_set(edit_layer="0") == {"FINISHED"}
+
+# --- Picked keys two paths share (a forearm's, its IK End's) stay picked through what the header does ------------------------
+ops.wm.read_homefile(confirmed="1")
+doc.frame_current, doc.auto_key, doc.path_all, doc.path_show_all = 0, True, True, True
+ops.layer.new_bone()
+rig = layers.active
+ops.armature.bone_add(name="up", head_x="0", head_y=".6", tail_x=".1", tail_y="0")
+ops.armature.bone_add(name="lo", head_x=".1", head_y="0", tail_x="0", tail_y="-.6", parent="up")
+ops.armature.select_none()
+assert ops.armature.ik_base_add(bone="up") == {"FINISHED"}
+assert ops.armature.ik_end_add(bone="lo") == {"FINISHED"}
+assert ops.armature.ik_pin_set(bone="lo", to="SCENE") == {"FINISHED"}
+rig.select_bone("lo")
+rest = rig.bones[1]["angle"]
+for f, a in ((8, .2), (14, -.1), (20, .3), (30, .1)):
+    doc.frame_current = f
+    rig.bone_set("up", position=(.1 * a, .2 * a))
+    rig.bone_set("lo", angle=rest + a)
+    assert ops.anim.keyframe_insert() == {"FINISHED"}
+assert ops.wm.tool_motion_path() == {"FINISHED"}
+rig.select_bone("lo")
+at = [r["name"] for r in wm.timeline_row_details(True)].index("Angle")
+for frame in (25, 40):
+    for key in (8, 14):
+        doc.frame_current = frame
+        assert wm.timeline_key_press(at, key)
+        assert wm.timeline_key_header_call("anim.keys_interpolation_set", interp="LINEAR")
+        picked = [f for f, k in kept_keys(rig, 'bones["lo"].angle').items() if k["selected"]]
+        assert picked == [key], ("let go of by the header", frame, key, picked)
+
 print("Selected stretch tests passed")

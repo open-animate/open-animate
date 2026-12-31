@@ -236,4 +236,30 @@ assert steps() == step
 assert _oanim.move_pick_click(c.id)
 assert steps() == step + 1 and fresh(c).point_count == 5
 
+# --- A gradient's points are its stops: it isn't in the menu, and a click on it says so ---------------------------------
+count = len(_oanim.move_menu_rows(""))
+assert ops.layer.new_gradient(x1="-1", y1="0", x2="1", y2="0") == {'FINISHED'}
+gradient = layers.active.id
+pick(fresh(a), [0, 1])
+assert len(_oanim.move_menu_rows("")) == count and gradient not in _oanim.move_menu_rows("")
+step = steps()
+assert not _oanim.move_pick_click(gradient)
+assert "stops" in str(wm.banner_report()), wm.banner_report()
+assert steps() == step
+
+# --- Refused in Edit Frame 0: put back as it was, each layer where it was in memory (the menu clicked goes on with them) ---
+c = fresh(c)
+c.locked = True
+doc = oanim.data.document
+doc.frame_current = 6
+wm.set_edit_mode("EDIT_FRAME_0")
+pick(fresh(a), [0, 1])
+step = steps()
+held = [(l.id, _oanim.layer_address(l.id)) for l in layers.all()]
+for target in (c.id, gradient):
+    assert ops.mesh.move_to_layer(target=str(target)) == {'CANCELLED'}
+    assert [(l.id, _oanim.layer_address(l.id)) for l in layers.all()] == held, target
+assert doc.frame_current == 6 and steps() == step
+wm.set_edit_mode("POSE")
+
 print("test_move_to_layer: OK")

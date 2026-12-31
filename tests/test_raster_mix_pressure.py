@@ -108,6 +108,18 @@ for engine in (1,):
     assert top.raster_pixel((100.5) * ps, 0.5 * ps)[3] == 0.0
     hidden, top, ps = on_top(True, hide_below=True)
     assert hidden < 0.05, (engine, "a hidden layer isn't seen", hidden)
+    # Past the document's frame, where the camera looks, and on the right of a layer of many pixels.
+    for by, camera, resolution in ((2600, True, 100), (700, False, 400)):
+        ps = fresh()[1]
+        oanim.data.camera.location_x = by * ps if camera else 0.0
+        line(ps, ORANGE, [(x + by, y) for x, y in ALONG], engine)
+        assert ops.layer.new_raster() == {"FINISHED"}
+        if resolution != 100:
+            assert ops.raster.resolution_set(percent=str(resolution)) == {"FINISHED"}
+        top = oanim.data.layers.active
+        line(ps, BLUE, [(x + by, y) for x, y in DOWN], engine, **dict(SMEAR, rasterAllLayers=1))
+        far = sum(top.raster_pixel((by + 0.5) * ps, (y + 0.5) * ps)[0] for y in range(15, 60, 3))
+        assert abs(far - seen) < 0.2 * seen, (engine, by, resolution, far, seen)
     # A layer at half opacity gives less.
     layer, ps = fresh()
     line(ps, ORANGE, ALONG, engine)

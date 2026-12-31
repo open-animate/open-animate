@@ -123,4 +123,79 @@ rig.select_bone("still")
 assert row("Summary")[0] >= 0 and row(rig.name)[0] >= 0, row("Summary")[1]
 ops.anim.timeline_lock(lock="0")
 
+# --- A channel pinned, its layer not picked: only that channel is listed, so only its keys are taken -------------------------------
+FIN = {"FINISHED"}
+layers, wm = oanim.data.layers, oanim.wm
+
+
+def pinned_scene(pinned, lock):
+    """A drawing and a rig keyed on 10 and 20 with one channel of `pinned` pinned, another drawing picked."""
+    ops.wm.read_homefile(confirmed="1")
+    doc.auto_key, doc.frame_current = True, 0
+    art = layers.active
+    art.name = "Art"
+    ops.layer.new()
+    other = layers.active
+    other.name = "Other"
+    ops.layer.new_bone()
+    rig = layers.active
+    rig.name = "Rig"
+    for i, name in enumerate(("arm", "leg")):
+        ops.armature.bone_add(name=name, head_x=str(2 * i), head_y="0", tail_x=str(2 * i + 1), tail_y="0", parent="")
+    for frame in (10, 20):
+        doc.frame_current = frame
+        for l in (art, other, rig):
+            l.location_x, l.rotation = frame * 0.05, frame * 0.02
+        for name in ("arm", "leg"):
+            rig.bone_set(name, angle=frame * 0.02)
+    assert ops.anim.keyframe_insert() == FIN
+    # Where only a channel with no row has a key: the Summary has none there.
+    doc.frame_current = 44
+    art.location_x = rig.location_x = 3
+    doc.frame_current = 20
+    doc.timeline_only_selected = True
+    ops.armature.select_none()
+    owner = art if pinned == "rotation" else rig
+    assert ops.anim.channel_pin(paths=pinned, layer=str(owner.id), pinned="1") == FIN
+    for l in layers.all():
+        l.selected = l.id == other.id
+    layers.active = other
+    if lock:
+        assert ops.anim.timeline_lock(lock="1") == FIN
+    return art, other, rig
+
+
+def frames_of(layer, path):
+    return [k["frame"] for k in layer.keyframes(path) if k["frame"]]
+
+
+for lock in (False, True):
+    for pinned in ("rotation", 'bones["arm"].angle'):
+        for how in ("A", "the Summary's key", "all picked before"):
+            art, other, rig = pinned_scene(pinned, lock)
+            owner = art if pinned == "rotation" else rig
+            summary = next(r for r in wm.timeline_row_details(False) if r["summary"])
+            assert [f for f in summary["frames"] if f] == [10, 20], (pinned, summary)
+            if how == "A":
+                wm.event_simulate("A", area="Timeline")
+            elif how == "the Summary's key":
+                wm.timeline_key_press(0, 10)
+            else:
+                doc.timeline_only_selected = False
+                ops.anim.keys_select_all()
+                doc.timeline_only_selected = True
+            wm.event_simulate("X", area="Timeline")
+            want = [20] if how == "the Summary's key" else []
+            assert frames_of(owner, pinned) == want and frames_of(other, "rotation") == want, (lock, pinned, how)
+            for path in ("position", "rotation") + (('bones["arm"].angle', 'bones["leg"].angle') if owner == rig else ()):
+                if path != pinned:
+                    assert frames_of(owner, path) == [10, 20] + [44] * (path == "position"), (lock, pinned, how, path, "has no row")
+
+# Its rig picked, no bone of it: the pinned bone's row is listed, so A takes its keys, and not the other bone's.
+art, other, rig = pinned_scene('bones["arm"].angle', False)
+other.selected, rig.selected, layers.active = False, True, rig
+wm.event_simulate("A", area="Timeline")
+wm.event_simulate("X", area="Timeline")
+assert (frames_of(rig, 'bones["arm"].angle'), frames_of(rig, 'bones["leg"].angle')) == ([], [10, 20])
+
 print("Play from past the end and the padlock: passed")

@@ -13,6 +13,7 @@
 #include <numeric>
 #include <queue>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 
 namespace oanim {
@@ -403,6 +404,7 @@ static bool align_timeline(std::vector<Key<float2>> &in, std::vector<Key<float2>
     return ch;
   };
   const Channel<float2> ci = evaluated(in), co = evaluated(out);
+  const CycleKeysOwnValues own_values;
   std::set<int> frames;
   for (const auto *keys : {&in, &out}) {
     for (const Key<float2> &k : *keys) {
@@ -909,6 +911,19 @@ void drawing_keys_drop(VectorDrawing &drawing)
   }
 }
 
+/* A colour as it is on frame 0, `color` being what shows: its key there, or its own without what the actions add. */
+static Color color_setup(const ColorKeys &keys, Color color)
+{
+  if (!keys.made()) {
+    return color;
+  }
+  for (size_t i = 0; i < COLOR_PARTS; i++) {
+    const Channel<float> &ch = keys[i];
+    color_part(color, i) = ch.animated() ? ch.evaluate(0) : color_part(color, i) - ch.from_action_bones - ch.fix_between;
+  }
+  return color_in_range(color);
+}
+
 VectorDrawing drawing_setup_pose(const VectorDrawing &drawing)
 {
   VectorDrawing setup = drawing;
@@ -925,23 +940,14 @@ VectorDrawing drawing_setup_pose(const VectorDrawing &drawing)
   }
   for (Shape &shape : setup.shapes) {
     shape.smoothing = setup_of(shape.smoothing_keys, shape.smoothing);
-    shape_each_color(shape, [](const ColorKeys &keys, Color &color, bool /*fill*/) {
-      for (size_t i = 0; i < COLOR_PARTS && keys.made(); i++) {
-        color_part(color, i) = keys[i].animated() ? keys[i].evaluate(0) : color_part(color, i);
-      }
-    });
+    shape_each_color(shape, [](const ColorKeys &keys, Color &color, bool /*fill*/) { color = color_setup(keys, color); });
   }
   return setup;
 }
 
 Color shape_setup_color(const Shape &shape, bool fill)
 {
-  Color color = fill ? shape.style.fill : shape.style.line;
-  const ColorKeys &keys = fill ? shape.fill_color_keys : shape.line_color_keys;
-  for (size_t i = 0; i < COLOR_PARTS && keys.made(); i++) {
-    color_part(color, i) = keys[i].animated() ? keys[i].evaluate(0) : color_part(color, i);
-  }
-  return color;
+  return fill ? color_setup(shape.fill_color_keys, shape.style.fill) : color_setup(shape.line_color_keys, shape.style.line);
 }
 
 void shape_color_keys_drop(Shape &shape)
@@ -950,6 +956,7 @@ void shape_color_keys_drop(Shape &shape)
     for (size_t i = 0; i < COLOR_PARTS && keys.made(); i++) {
       color_part(color, i) -= keys[i].from_action_bones + keys[i].fix_between;
     }
+    color = keys.made() ? color_in_range(color) : color;
     keys.clear();
   });
 }
@@ -1351,6 +1358,31 @@ std::vector<int> shape_children(const VectorDrawing &drawing, uint64_t id)
     }
   }
   return out;
+}
+
+/* The sub shapes of shape `from`, about to be part of shape `into`, go on under that one. */
+static void shape_children_take(VectorDrawing &drawing, uint64_t from, uint64_t into)
+{
+  if (from == 0 || into == 0 || from == into) {
+    return;
+  }
+  const auto parent_of = [&](uint64_t id) -> uint64_t {
+    const int s = drawing_shape_index(drawing, id);
+    return s < 0 ? 0 : drawing.shapes[size_t(s)].parent;
+  };
+  /* (Under it itself: it takes its place first.) */
+  uint64_t up = parent_of(into);
+  for (size_t n = 0; n < drawing.shapes.size() && up != 0 && up != from; n++) {
+    up = parent_of(up);
+  }
+  if (up == from) {
+    drawing.shapes[size_t(drawing_shape_index(drawing, into))].parent = parent_of(from);
+  }
+  for (Shape &shape : drawing.shapes) {
+    if (shape.parent == from && shape.id != into) {
+      shape.parent = into;
+    }
+  }
 }
 
 int shape_tree_root(const VectorDrawing &drawing, int s)
@@ -2072,6 +2104,34 @@ int drawing_extrude_branch(VectorDrawing &drawing, int point, const Style &style
   return added;
 }
 
+/* The handle out of what was a line's end, now it leads on: new shape, not an edit, so no key is made of it. With `turns` it
+ * turns as the handle in does on every frame, in line with it. */
+static void end_handle_lead(CurvePoint &cp, float2 handle, bool turns)
+{
+  Channel<float2> keys;
+  float2 change;
+  if (turns) {
+    keys = cp.handle_in_keys;
+    change = {cp.change_in.x, 0.0f};
+    const auto turn_alone = [](std::vector<Key<float2>> &on) {
+      for (Key<float2> &k : on) {
+        k.value.y = k.rest.y = 0.0f;
+      }
+    };
+    turn_alone(keys.keys);
+    for (auto &[name, on] : keys.actions.writable()) {
+      turn_alone(on);
+    }
+    keys.from_action_bones.y = 0.0f;
+  }
+  keys.last = change;
+  keys.has_last = true;
+  cp.setup_out = handle_from_change(handle, float2(-change.x, 0.0f), false);
+  cp.change_out = change;
+  cp.handle_out = handle_from_change(cp.setup_out, change, false);
+  cp.handle_out_keys = std::move(keys);
+}
+
 void drawing_extrude_align(VectorDrawing &drawing, int point)
 {
   const CurveEnd end = drawing_curve_end_at(drawing, point);
@@ -2110,7 +2170,7 @@ void drawing_extrude_align(VectorDrawing &drawing, int point)
   CurvePoint &from = curve.points[size_t(n - 2)], &to = curve.points[size_t(n - 1)];
   if (corner) {
     /* A corner stays a corner: straight toward the new point, as a peaked point's handles run. */
-    set_handle(from, false, chord / 3.0f);
+    end_handle_lead(from, chord / 3.0f, false);
     set_handle(to, true, chord / -3.0f);
     return;
   }
@@ -2120,7 +2180,7 @@ void drawing_extrude_align(VectorDrawing &drawing, int point)
   const float2 arrives = along * (2.0f * dot(way, along)) - way;
   /* Shorter the further it turns (none straight back), so a sharp turn doesn't swing out in a loop first. */
   const float reach = chord_len / 3.0f * (1.0f + dot(way, along)) * 0.5f;
-  set_handle(from, false, way * reach);
+  end_handle_lead(from, way * reach, true);
   set_handle(to, true, arrives * -reach);
   from.aligned = to.aligned = true;
 }
@@ -2150,7 +2210,7 @@ std::vector<int> drawing_extrude_selected(VectorDrawing &drawing, const Style &s
     if (was_end.handles_set && (was_end.aligned || was_end.curvature > 0.0f) && length(was_end.handle_out) < 1e-6f &&
         length(was_end.handle_in) > 1e-6f)
     {
-      was_end.handle_out = -was_end.handle_in;
+      end_handle_lead(was_end, -was_end.handle_in, true);
     }
     curve.points.push_back({added});
     /* Shapes that cover the whole curve grow with it. */
@@ -3246,7 +3306,24 @@ static bool make_segment_between(VectorDrawing &drawing, int a, int b)
   return true;
 }
 
-bool drawing_make_segment(VectorDrawing &drawing, int a, int b)
+/* Whether any of `drawing`'s keys play again (Cycle) on `frame`. A key made there would stop them, the whole drawing's with Key
+ * Whole Drawing, so there a new point or handle goes where its keys have it, which between them can be a little off the line. */
+static bool drawing_loops_at(const VectorDrawing &drawing, int frame)
+{
+  const auto loops = [&](const auto &ch) {
+    const auto after = std::find_if(ch.keys.begin(), ch.keys.end(), [&](const auto &k) { return k.frame > frame; });
+    return after != ch.keys.begin() && std::prev(after)->interp == Interp::Cycle;
+  };
+  return std::any_of(drawing.points.begin(), drawing.points.end(),
+                     [&](const MeshPoint &p) { return loops(p.pos_keys) || loops(p.radius_keys); }) ||
+         std::any_of(drawing.curves.begin(), drawing.curves.end(), [&](const Curve &curve) {
+           return std::any_of(curve.points.begin(), curve.points.end(), [&](const CurvePoint &cp) {
+             return loops(cp.handle_in_keys) || loops(cp.handle_out_keys) || loops(cp.curvature_keys);
+           });
+         });
+}
+
+bool drawing_make_segment(VectorDrawing &drawing, int a, int b, int frame)
 {
   const int n_points = int(drawing.points.size());
   if (a == b || a < 0 || b < 0 || a >= n_points || b >= n_points) {
@@ -3326,6 +3403,13 @@ bool drawing_make_segment(VectorDrawing &drawing, int a, int b)
        * the keys bulging to one side, and a mirrored line's other side otherwise. */
       if (float2 &rest = out ? cp.setup_out : cp.setup_in; length(rest) < 1e-6f) {
         rest = (point_setup_pos(drawing.points[toward]) - point_setup_pos(drawing.points[cp.point])) / 3.0f;
+        /* And on every frame its ends are keyed on. (On this one too, an edit to key where its keys turn it otherwise, but not
+         * where that would stop a loop.) */
+        const float2 leans = h;
+        handle_follow_shares(cp, !out, drawing.points[cp.point], drawing, {{cp.point, 2.0f / 3.0f}, {toward, 1.0f / 3.0f}}, frame);
+        if (distance(h, leans) > 1e-5f && !drawing_loops_at(drawing, frame_from_start(frame))) {
+          h = leans;
+        }
       }
       /* An open curve's smooth end is aligned with nothing to line up (its far handle had no length). Leaning that
        * handle out of line with the other, it stays aligned no more: it is free as it shows, or the first drag of
@@ -3387,6 +3471,7 @@ bool drawing_make_segment(VectorDrawing &drawing, int a, int b)
       Shape &into = drawing.shapes[shape_a];
       const std::vector<ShapeEdge> more = drawing.shapes[shape_b].edges;
       into.edges.insert(into.edges.end(), more.begin(), more.end());
+      drawing.joined.made.push_back({drawing.shapes[shape_b].id, into.id});
       drawing.shapes.erase(drawing.shapes.begin() + shape_b);
       grown = shape_b < shape_a ? shape_a - 1 : shape_a;
     }
@@ -3680,7 +3765,7 @@ static bool shape_all_selected(const VectorDrawing &drawing, const Shape &shape)
   return !shape.edges.empty();
 }
 
-int drawing_join_fills(VectorDrawing &drawing)
+int drawing_join_fills(VectorDrawing &drawing, bool *r_intersects)
 {
   std::vector<int> picked;
   std::vector<float2> outline;
@@ -3699,6 +3784,38 @@ int drawing_join_fills(VectorDrawing &drawing)
       picked.push_back(s);
     }
   }
+  drawing_ensure_ids(drawing);
+  /* A sub shape of one of them goes along with it, as it is, where that leaves some to join. */
+  {
+    std::set<uint64_t> ids;
+    for (const int s : picked) {
+      ids.insert(drawing.shapes[size_t(s)].id);
+    }
+    std::vector<int> tops;
+    for (const int s : picked) {
+      uint64_t up = drawing.shapes[size_t(s)].parent;
+      for (size_t n = 0; n < drawing.shapes.size() && up != 0 && !ids.contains(up); n++) {
+        const int above = drawing_shape_index(drawing, up);
+        up = above < 0 ? 0 : drawing.shapes[size_t(above)].parent;
+      }
+      if (up == 0) {
+        tops.push_back(s);
+      }
+    }
+    if (tops.size() >= 2) {
+      picked = std::move(tops);
+    }
+  }
+  std::erase_if(picked, [&](int s) {
+    const uint64_t id = drawing.shapes[size_t(s)].id;
+    const bool intersects = std::any_of(drawing.shapes.begin(), drawing.shapes.end(), [&](const Shape &shape) {
+      return shape.parent == id && shape.op == ShapeOp::Intersect;
+    });
+    if (intersects && r_intersects) {
+      *r_intersects = true;
+    }
+    return intersects;
+  });
   if (picked.size() < 2) {
     return 0;
   }
@@ -3713,6 +3830,10 @@ int drawing_join_fills(VectorDrawing &drawing)
   joined.has_fill = true;
   if (joined.fill_rule == FillRule::Loops) {
     joined.fill_rule = FillRule::EvenOdd;
+  }
+  for (size_t k = picked.size() - 1; k >= 1; k--) {
+    drawing.joined.made.push_back({drawing.shapes[size_t(picked[k])].id, joined.id});
+    shape_children_take(drawing, drawing.shapes[size_t(picked[k])].id, joined.id);
   }
   for (size_t k = picked.size() - 1; k >= 1; k--) {
     drawing.shapes.erase(drawing.shapes.begin() + picked[k]);
@@ -4008,6 +4129,7 @@ int drawing_shapes_join(VectorDrawing &drawing, uint64_t look, bool at_selected)
       if (m != owner) {
         gone[size_t(m)] = true;
         into[drawing.shapes[size_t(m)].id] = drawing.shapes[size_t(owner)].id;
+        drawing.joined.made.push_back({drawing.shapes[size_t(m)].id, drawing.shapes[size_t(owner)].id, m == fill_from, m == line_from});
         joined++;
       }
     }
@@ -4056,11 +4178,356 @@ static std::string shape_copy_name(const VectorDrawing &drawing, const std::stri
   }
 }
 
-int drawing_shapes_split(VectorDrawing &drawing, const std::map<uint64_t, int> &before)
+/* What a shape's loops and those of the shapes under it cover, on its own or all together. */
+static void tree_loops(const VectorDrawing &drawing, const Shape &shape, std::vector<std::vector<float2>> &loops)
 {
+  for (std::vector<float2> &loop : shape_fill_loops(drawing, shape, 12)) {
+    loops.push_back(std::move(loop));
+  }
+  for (const int c : shape_children(drawing, shape.id)) {
+    tree_loops(drawing, drawing.shapes[size_t(c)], loops);
+  }
+}
+
+/* `drawing` as its points are now and as they are on frame 0 and on each frame one of them is keyed: a sub shape moves over
+ * a part it isn't on now. */
+static std::vector<VectorDrawing> drawing_as_keyed(const VectorDrawing &drawing)
+{
+  std::vector<VectorDrawing> out = {drawing};
+  std::set<int> frames;
+  for (const MeshPoint &p : drawing.points) {
+    for (const auto &key : p.pos_keys.keys) {
+      frames.insert(key.frame);
+    }
+  }
+  for (const int frame : frames) {
+    VectorDrawing &then = out.emplace_back(drawing);
+    for (MeshPoint &p : then.points) {
+      if (p.pos_keys.animated()) {
+        p.pos = p.setup_pos + p.pos_keys.evaluate(frame);
+      }
+    }
+  }
+  return out;
+}
+
+/* Whether two points' keys move them alike, on every timeline (but for rounding: a whole drawing moved). */
+static bool keys_alike(const std::vector<Key<float2>> &a, const std::vector<Key<float2>> &b)
+{
+  const auto near = [](float2 p, float2 q) { return distance(p, q) <= 1e-4f; };
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(), [&](Key<float2> k, const Key<float2> &o) {
+    if (!near(k.value, o.value) || !near(k.rest, o.rest) || !near(k.path_in, o.path_in) || !near(k.path_out, o.path_out)) {
+      return false;
+    }
+    k.value = o.value;
+    k.rest = o.rest;
+    k.path_in = o.path_in;
+    k.path_out = o.path_out;
+    k.selected = o.selected;
+    return k == o;
+  });
+}
+
+/* Whether a channel's keys, on any timeline, ever change what they key. */
+template<typename T> static bool keys_change(const Channel<T> &ch, const T &rest)
+{
+  const auto change = [&](const std::vector<Key<T>> &keys) {
+    return std::any_of(keys.begin(), keys.end(), [&](const Key<T> &k) {
+      if constexpr (std::is_same_v<T, float>) {
+        return std::fabs(k.value - rest) > 1e-4f;
+      }
+      else {
+        return distance(k.value, rest) > 1e-4f;
+      }
+    });
+  };
+  return change(ch.keys) || std::any_of(ch.actions.begin(), ch.actions.end(), [&](const auto &a) { return change(a.second); });
+}
+
+/* Whether some of `points` can move against the others: by keys on any timeline, or by bones they follow otherwise. On which
+ * frames, and how far, isn't asked: an action bone turned, a pose or a frame between two keys can put them anywhere. */
+static bool points_move_apart(const VectorDrawing &drawing, const std::set<int> &points)
+{
+  if (points.empty()) {
+    return false;
+  }
+  const MeshPoint &first = drawing.points[size_t(*points.begin())];
+  for (const int i : points) {
+    const MeshPoint &p = drawing.points[size_t(i)];
+    if (p.weights != first.weights || !keys_alike(p.pos_keys.keys, first.pos_keys.keys) ||
+        p.pos_keys.actions.size() != first.pos_keys.actions.size())
+    {
+      return true;
+    }
+    for (const auto &[name, keys] : p.pos_keys.actions) {
+      const auto other = first.pos_keys.actions.find(name);
+      if (other == first.pos_keys.actions.end() || !keys_alike(keys, other->second)) {
+        return true;
+      }
+    }
+  }
+  for (const Curve &curve : drawing.curves) {
+    for (const CurvePoint &cp : curve.points) {
+      if (points.contains(cp.point) &&
+          (keys_change(cp.handle_in_keys, float2()) || keys_change(cp.handle_out_keys, float2()) ||
+           keys_change(cp.curvature_keys, cp.curvature_keys.keys.empty() ? cp.curvature : cp.curvature_keys.keys.front().value)))
+      {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/* The points a shape and all those under it run through. */
+static void tree_points(const VectorDrawing &drawing, const Shape &shape, std::set<int> &points)
+{
+  const std::vector<int> own = shape_points(drawing, shape);
+  points.insert(own.begin(), own.end());
+  for (const int c : shape_children(drawing, shape.id)) {
+    tree_points(drawing, drawing.shapes[size_t(c)], points);
+  }
+}
+
+/* Which parts of a shape about to be split its sub shapes go on with, so that it looks the same after. */
+struct PartsSubShapes {
+  /* Each part's group: the parts one shape is made of. A sub shape added to two parts (Union, Exclude) keeps them one, as
+   * what it adds lies over both. */
+  std::vector<int> group;
+  /* Each sub shape (by id) with the groups it acts on, which have a shape of it each. */
+  std::vector<std::pair<uint64_t, std::vector<int>>> under;
+};
+
+/* `parts[0]` is the one that stays the shape `shape` was. `asked`: the parts are to be split (Separate Fills), one shape
+ * added to two of them staying with the first. `bent`: more than their keys and bones moves the points apart. */
+static PartsSubShapes parts_sub_shapes(const VectorDrawing &drawing, const Shape &shape, const std::vector<Shape> &parts,
+                                       bool asked, bool bent)
+{
+  PartsSubShapes out;
+  out.group.resize(parts.size());
+  std::iota(out.group.begin(), out.group.end(), 0);
+  const std::vector<int> children = shape_children(drawing, shape.id);
+  if (children.empty()) {
+    return out;
+  }
+  /* (An open one has no fill for them to act on.) */
+  std::vector<bool> closed;
+  for (const Shape &part : parts) {
+    closed.push_back(shape_closed_all(drawing, part));
+  }
+  std::vector<std::vector<bool>> on(children.size(), std::vector<bool>(parts.size(), false));
+  for (const VectorDrawing &then : drawing_as_keyed(drawing)) {
+    /* A part reaches as far as what is added to it. */
+    std::vector<std::vector<std::vector<float2>>> loops(parts.size());
+    for (size_t k = 0; k < parts.size(); k++) {
+      if (closed[k]) {
+        loops[k] = shape_fill_loops(then, parts[k], 12);
+      }
+    }
+    for (size_t c = 0; c < children.size(); c++) {
+      const Shape &child = then.shapes[size_t(children[c])];
+      std::vector<std::vector<float2>> covers;
+      tree_loops(then, child, covers);
+      const std::vector<FillPiece> area = fill_area(covers, FillRule::Loops);
+      const bool adds = child.op == ShapeOp::Union || child.op == ShapeOp::Exclude;
+      for (size_t k = 0; k < parts.size(); k++) {
+        /* What lies outside an Intersect goes: a part wholly outside it isn't shown at all. */
+        if (!closed[k] || (child.op != ShapeOp::Intersect &&
+                           !fill_overlap(std::vector<FillPiece>(fill_area(loops[k], FillRule::Loops)), area)))
+        {
+          continue;
+        }
+        on[c][k] = true;
+        if (adds && child.shown) {
+          loops[k].insert(loops[k].end(), covers.begin(), covers.end());
+        }
+      }
+    }
+  }
+  /* A hole over a part on none of those frames can come over it on another, by an action, a bone or between two keys, when
+   * either moves: it is given to that part too, which looks no different until it does. (An Exclude too, which would show as
+   * a fill of its own beside either: the parts stay one.) */
+  const std::vector<std::vector<bool>> over = on;
+  std::set<int> added;
+  for (const int c : children) {
+    if (const Shape &child = drawing.shapes[size_t(c)];
+        child.shown && (child.op == ShapeOp::Union || child.op == ShapeOp::Exclude))
+    {
+      tree_points(drawing, child, added);
+    }
+  }
+  for (size_t c = 0; c < children.size(); c++) {
+    const Shape &child = drawing.shapes[size_t(children[c])];
+    if (child.op != ShapeOp::Subtract && !(child.op == ShapeOp::Exclude && child.shown)) {
+      continue;
+    }
+    std::set<int> with = added;
+    tree_points(drawing, child, with);
+    for (size_t k = 0; k < parts.size(); k++) {
+      if (!closed[k] || on[c][k]) {
+        continue;
+      }
+      std::set<int> points = with;
+      const std::vector<int> own = shape_points(drawing, parts[k]);
+      points.insert(own.begin(), own.end());
+      on[c][k] = bent || points_move_apart(drawing, points);
+    }
+  }
+  for (size_t c = 0; c < children.size(); c++) {
+    const Shape &child = drawing.shapes[size_t(children[c])];
+    const auto first = std::find(on[c].begin(), on[c].end(), true);
+    if (first == on[c].end() || !child.shown ||
+        !(child.op == ShapeOp::Exclude || (child.op == ShapeOp::Union && !asked)))
+    {
+      continue;
+    }
+    for (size_t k = 0; k < parts.size(); k++) {
+      if (on[c][k]) {
+        const int was = out.group[k], into = out.group[size_t(first - on[c].begin())], low = std::min(was, into), high = std::max(was, into);
+        std::replace(out.group.begin(), out.group.end(), high, low);
+      }
+    }
+  }
+  for (size_t c = 0; c < children.size(); c++) {
+    const Shape &child = drawing.shapes[size_t(children[c])];
+    /* (Those it is over first: the first has the shape itself, the others a copy.) */
+    std::vector<int> groups;
+    for (const bool now : {true, false}) {
+      for (size_t k = 0; k < parts.size(); k++) {
+        if (on[c][k] && over[c][k] == now && std::find(groups.begin(), groups.end(), out.group[k]) == groups.end()) {
+          groups.push_back(out.group[k]);
+        }
+      }
+    }
+    if (child.op == ShapeOp::Union && !groups.empty()) {
+      groups.resize(1);
+    }
+    out.under.push_back({child.id, std::move(groups)});
+  }
+  return out;
+}
+
+/* A sub shape that acts on shapes split off: it goes under the first of `parents`, a copy of it (and of what is under it),
+ * on points of its own, under each other. */
+struct SubShapeShared {
+  uint64_t shape = 0;
+  std::vector<uint64_t> parents;
+};
+
+/* `ids`: the shape each group is now. */
+static void sub_shapes_shared_add(std::vector<SubShapeShared> &shared, const PartsSubShapes &subs,
+                                  const std::vector<uint64_t> &ids)
+{
+  for (const auto &[child, groups] : subs.under) {
+    /* (On the first alone, it is there.) */
+    if (groups.empty() || groups == std::vector<int>{0}) {
+      continue;
+    }
+    SubShapeShared &share = shared.emplace_back(SubShapeShared{.shape = child, .parents = {}});
+    for (const int g : groups) {
+      share.parents.push_back(ids[size_t(g)]);
+    }
+  }
+}
+
+static void sub_shapes_share(VectorDrawing &drawing, const std::vector<SubShapeShared> &shared)
+{
+  for (const SubShapeShared &share : shared) {
+    const int at = drawing_shape_index(drawing, share.shape);
+    if (at < 0) {
+      continue;
+    }
+    drawing.shapes[size_t(at)].parent = share.parents.front();
+    for (size_t n = 1; n < share.parents.size(); n++) {
+      /* Its points alone picked, for a Duplicate of them. */
+      std::vector<char> picked;
+      std::vector<std::pair<bool, bool>> handles;
+      for (MeshPoint &p : drawing.points) {
+        picked.push_back(char(p.selected));
+        p.selected = false;
+      }
+      for (const Curve &curve : drawing.curves) {
+        for (const CurvePoint &cp : curve.points) {
+          handles.push_back({cp.select_in, cp.select_out});
+        }
+      }
+      std::set<uint64_t> tree;
+      const std::function<void(const Shape &)> pick = [&](const Shape &shape) {
+        tree.insert(shape.id);
+        for (const ShapeEdge &e : shape.edges) {
+          int a, b;
+          curve_segment_points(drawing.curves[size_t(e.curve)], e.segment, &a, &b);
+          drawing.points[size_t(a)].selected = drawing.points[size_t(b)].selected = true;
+        }
+        for (const int c : shape_children(drawing, shape.id)) {
+          pick(drawing.shapes[size_t(c)]);
+        }
+      };
+      pick(drawing.shapes[size_t(drawing_shape_index(drawing, share.shape))]);
+      const size_t points = drawing.points.size();
+      std::map<uint64_t, uint64_t> copies;
+      const bool copied = drawing_duplicate_selected(drawing, &copies);
+      for (size_t i = 0; i < drawing.points.size(); i++) {
+        drawing.points[i].selected = i < points && picked[i];
+      }
+      size_t h = 0;
+      for (Curve &curve : drawing.curves) {
+        for (CurvePoint &cp : curve.points) {
+          if (h < handles.size()) {
+            std::tie(cp.select_in, cp.select_out) = handles[h++];
+          }
+        }
+      }
+      if (!copied) {
+        continue;
+      }
+      drawing_ensure_ids(drawing);
+      /* (Not those of other shapes on the same points.) */
+      for (const auto &[from, into] : copies) {
+        const int c = drawing_shape_index(drawing, into);
+        if (!tree.contains(from)) {
+          drawing.shapes.erase(drawing.shapes.begin() + c);
+          continue;
+        }
+        /* (Copied whole, its edges are in the order of the other's.) */
+        const std::vector<ShapeEdge> &of = drawing.shapes[size_t(drawing_shape_index(drawing, from))].edges;
+        const std::vector<ShapeEdge> &made = drawing.shapes[size_t(c)].edges;
+        for (size_t e = 0; e < made.size() && e < of.size(); e++) {
+          int was[2], is[2];
+          curve_segment_points(drawing.curves[size_t(of[e].curve)], of[e].segment, &was[0], &was[1]);
+          curve_segment_points(drawing.curves[size_t(made[e].curve)], made[e].segment, &is[0], &is[1]);
+          for (const int end : {0, 1}) {
+            drawing.joined.points[drawing.points[size_t(was[end])].id].insert(drawing.points[size_t(is[end])].id);
+          }
+        }
+        Shape copy = std::move(drawing.shapes[size_t(c)]);
+        drawing.shapes.erase(drawing.shapes.begin() + c);
+        const int beside = drawing_shape_index(drawing, from);
+        copy.name = shape_copy_name(drawing, drawing.shapes[size_t(beside)].name);
+        if (from == share.shape) {
+          copy.parent = share.parents[n];
+        }
+        drawing.joined.made.push_back({.from = from, .into = copy.id, .split = true});
+        /* Just after the one it is of: they act on their parent in this order. */
+        drawing.shapes.insert(drawing.shapes.begin() + beside + 1, std::move(copy));
+      }
+    }
+  }
+  if (!shared.empty()) {
+    drawing_shape_tree_mend(drawing);
+  }
+}
+
+int drawing_shapes_split(VectorDrawing &drawing, const std::map<uint64_t, int> &before, bool bent)
+{
+  std::vector<SubShapeShared> shared;
   const std::vector<int> part = point_part_roots(drawing);
   int made = 0;
   for (int s = int(drawing.shapes.size()) - 1; s >= 0; s--) {
+    /* (Two that each cut their parent down to themselves would leave nothing of it.) */
+    if (drawing.shapes[size_t(s)].parent != 0 && drawing.shapes[size_t(s)].op == ShapeOp::Intersect) {
+      continue;
+    }
     /* Its edges by the part they are on now, in the order they first come; each part's part before. */
     std::vector<int> roots;
     std::vector<std::vector<ShapeEdge>> parts;
@@ -4103,26 +4570,49 @@ int drawing_shapes_split(VectorDrawing &drawing, const std::map<uint64_t, int> &
     if (off.empty()) {
       continue;
     }
+    drawing_ensure_ids(drawing);
     Shape &shape = drawing.shapes[size_t(s)];
-    std::vector<Shape> copies;
+    std::vector<Shape> pieces = {shape};
     for (const size_t i : off) {
-      std::erase_if(shape.edges, [&](const ShapeEdge &e) {
+      std::erase_if(pieces[0].edges, [&](const ShapeEdge &e) {
         return std::find(parts[i].begin(), parts[i].end(), e) != parts[i].end();
       });
-      Shape copy = drawing.shapes[size_t(s)];
-      copy.edges = parts[i];
-      copy.id = 0;
+      pieces.push_back(shape);
+      pieces.back().edges = parts[i];
+    }
+    const PartsSubShapes subs = parts_sub_shapes(drawing, shape, pieces, false, bent);
+    std::vector<Shape> copies;
+    std::vector<uint64_t> ids(pieces.size(), shape.id);
+    for (size_t k = 1; k < pieces.size(); k++) {
+      const size_t g = size_t(subs.group[k]);
+      if (g != k) {
+        pieces[g].edges.insert(pieces[g].edges.end(), pieces[k].edges.begin(), pieces[k].edges.end());
+      }
+    }
+    if (subs.group == std::vector<int>(pieces.size(), 0)) {
+      continue;
+    }
+    /* (In the order they were in.) */
+    std::erase_if(shape.edges, [&](const ShapeEdge &e) {
+      return std::find(pieces[0].edges.begin(), pieces[0].edges.end(), e) == pieces[0].edges.end();
+    });
+    for (size_t k = 1; k < pieces.size(); k++) {
+      if (size_t(subs.group[k]) != k) {
+        continue;
+      }
+      Shape copy = std::move(pieces[k]);
+      copy.id = ids[k] = drawing.next_id++;
+      drawing.joined.made.push_back({.from = shape.id, .into = copy.id, .split = true});
       copies.push_back(std::move(copy));
     }
+    sub_shapes_shared_add(shared, subs, ids);
     for (size_t k = 0; k < copies.size(); k++) {
       copies[k].name = shape_copy_name(drawing, drawing.shapes[size_t(s)].name);
       drawing.shapes.insert(drawing.shapes.begin() + std::ptrdiff_t(s) + 1 + std::ptrdiff_t(k), std::move(copies[k]));
       made++;
     }
   }
-  if (made > 0) {
-    drawing_ensure_ids(drawing);
-  }
+  sub_shapes_share(drawing, shared);
   return made;
 }
 
@@ -4271,27 +4761,50 @@ uint64_t drawing_active_point_shape(const VectorDrawing &drawing, uint64_t activ
   return 0;
 }
 
-int drawing_separate_fills(VectorDrawing &drawing)
+int drawing_separate_fills(VectorDrawing &drawing, bool bent)
 {
   int made = 0;
+  std::vector<SubShapeShared> shared;
   for (int s = int(drawing.shapes.size()) - 1; s >= 0; s--) {
-    if (!shape_all_selected(drawing, drawing.shapes[s])) {
+    /* (Two that each cut their parent down to themselves would leave nothing of it.) */
+    if (!shape_all_selected(drawing, drawing.shapes[s]) ||
+        (drawing.shapes[s].parent != 0 && drawing.shapes[s].op == ShapeOp::Intersect))
+    {
       continue;
     }
     std::vector<Shape> runs = shape_runs(drawing, drawing.shapes[s]);
     if (runs.size() < 2) {
       continue;
     }
+    drawing_ensure_ids(drawing);
+    const PartsSubShapes subs = parts_sub_shapes(drawing, drawing.shapes[s], runs, true, bent);
+    std::vector<uint64_t> ids(runs.size(), drawing.shapes[s].id);
+    for (size_t k = runs.size() - 1; k > 0; k--) {
+      /* (Held to a run before it by a sub shape added over both.) */
+      if (const size_t g = size_t(subs.group[k]); g != k) {
+        runs[g].edges.insert(runs[g].edges.end(), runs[k].edges.begin(), runs[k].edges.end());
+        runs[k].edges.clear();
+      }
+    }
     const std::string name = drawing.shapes[s].name;
+    const uint64_t whole = drawing.shapes[s].id;
     drawing.shapes[s] = std::move(runs.front());
+    drawing.shapes[s].id = whole;
+    int at = s;
     for (size_t k = 1; k < runs.size(); k++) {
       Shape &piece = runs[k];
-      piece.id = drawing.next_id++;
+      if (piece.edges.empty()) {
+        continue;
+      }
+      piece.id = ids[k] = drawing.next_id++;
+      drawing.joined.made.push_back({.from = whole, .into = piece.id, .split = true});
       piece.name = name + " " + std::to_string(k + 1);
-      drawing.shapes.insert(drawing.shapes.begin() + s + int(k), std::move(piece));
+      drawing.shapes.insert(drawing.shapes.begin() + ++at, std::move(piece));
       made++;
     }
+    sub_shapes_shared_add(shared, subs, ids);
   }
+  sub_shapes_share(drawing, shared);
   return made;
 }
 
@@ -5249,11 +5762,11 @@ static bool point_is_new(const MeshPoint &p)
   return !p.pos_keys.has_last && !p.pos_keys.animated();
 }
 
-/* Gives new point `p` the motion of the `sides` of `points`, blended by their shares, on the open timeline and on every
+/* Gives new point `p` the motion of the `sides` of `drawing`'s points, blended by their shares, on the open timeline and on every
  * action's; it stays where it is on `frame`. False, and nothing changed: none of them moves. */
-static bool point_motion_take(MeshPoint &p, const std::vector<MeshPoint> &points, const std::vector<MotionShare> &sides,
-                              int frame)
+static bool point_motion_take(MeshPoint &p, const VectorDrawing &drawing, const std::vector<MotionShare> &sides, int frame)
 {
+  const std::vector<MeshPoint> &points = drawing.points;
   std::set<std::string> names;
   bool moves = false;
   for (const MotionShare &side : sides) {
@@ -5279,6 +5792,7 @@ static bool point_motion_take(MeshPoint &p, const std::vector<MeshPoint> &points
   const auto channel_of = [&](size_t i) -> const Channel<float2> & { return points[size_t(sides[i].point)].pos_keys; };
   /* Its keys on a timeline where they have `on`: each a channel, held at its `last` with no key. */
   const auto motion_keys = [&](const std::vector<Channel<float2>> &on) {
+    const CycleKeysOwnValues own_values;
     const auto change_at = [&](int f) { return blended([&](size_t i) { return on[i].evaluate(f); }); };
     std::set<int> frames{0};
     bool posed = false;
@@ -5410,7 +5924,7 @@ bool drawing_points_move(const VectorDrawing &drawing)
 void point_follow_shares(MeshPoint &p, const VectorDrawing &from, const std::vector<MotionShare> &shares, int frame)
 {
   if (point_is_new(p)) {
-    point_motion_take(p, from.points, shares, frame);
+    point_motion_take(p, from, shares, frame);
   }
   if (p.weights.empty()) {
     point_weights_take(p, from.points, shares);
@@ -5424,13 +5938,14 @@ void handle_follow_shares(CurvePoint &cp, bool in, const MeshPoint &p, const Vec
   /* Its end moves as the place it is at does: the handle is what lies between the two. */
   MeshPoint end;
   end.pos = p.pos + handle;
-  if (length(handle) < 1e-9f || !p.pos_keys.has_last || !point_motion_take(end, from.points, shares, frame)) {
+  if (length(handle) < 1e-9f || !p.pos_keys.has_last || !point_motion_take(end, from, shares, frame)) {
     return;
   }
   const float2 setup = end.setup_pos - p.setup_pos;
   bool turns = false;
   /* Its keys on a timeline, where the two have `on_end` and `on_p`. */
   const auto handle_keys = [&](const Channel<float2> &on_end, const Channel<float2> &on_p) {
+    const CycleKeysOwnValues own_values;
     Channel<float2> made;
     bool changes = false;
     float turn = 0.0f;
@@ -5611,6 +6126,7 @@ void drawing_new_points_follow(VectorDrawing &drawing, int frame)
             const float r0 = radius_of(prev, f), r1 = radius_of(next, f), here = width_on(radius_of, f) * by;
             return apart ? here : std::clamp(here, std::min(r0, r1), std::max(r0, r1));
           };
+          const CycleKeysOwnValues own_values;
           std::set<int> frames{0};
           for (const Channel<float> *ch : {&on_prev, &on_next}) {
             for (const Key<float> &k : ch->keys) {
@@ -5680,7 +6196,7 @@ void drawing_new_points_follow(VectorDrawing &drawing, int frame)
       if (next >= 0) {
         sides.push_back({next, t});
       }
-      if (!point_motion_take(drawing.points[size_t(pi)], drawing.points, sides, frame)) {
+      if (!point_motion_take(drawing.points[size_t(pi)], drawing, sides, frame)) {
         continue;
       }
       done[pi] = true;
@@ -5760,6 +6276,7 @@ struct SegmentMotion {
   std::vector<Key<float2>> keys(const Timeline &on, float t, Channel<float2> made,
                                 const std::function<float2(const Changes &)> &change_of) const
   {
+    const CycleKeysOwnValues own_values;
     std::set<int> frames;
     bool posed = false, changes = false;
     for (const Channel<float2> &c : on) {
@@ -5793,7 +6310,8 @@ struct SegmentMotion {
   }
 
   /* Between keys, where the ends are timed or turn differently, what `keys` made so give isn't quite what `change_of` makes of
-   * the segment on `frame`: by this much. There the new point or handle is moved off its keys, an edit to key. */
+   * the segment on `frame`: by this much. There the new point or handle is moved off its keys, an edit to key, but not where
+   * the drawing loops (drawing_loops_at). */
   float2 off_keys(const Channel<float2> &keys, int frame, const std::function<float2(const Changes &)> &change_of) const
   {
     if (!keys.animated()) {
@@ -5859,14 +6377,14 @@ void drawing_place_follow(const VectorDrawing &drawing, ShapeEdge edge, float t,
   for (const std::string &name : segment.actions()) {
     put_away(p.pos_keys, name, segment.keys(segment.action(name), t, Channel<float2>::traced_place(), change_of));
   }
-  const float2 now = bezier_eval(shown, t) - rest;
+  const float2 now = bezier_eval(shown, t) - rest, off = segment.off_keys(p.pos_keys, frame, change_of);
   p.setup_pos = p.pos - now;
-  p.transform = now;
+  p.transform = off != float2() && drawing_loops_at(drawing, frame_from_start(frame)) ? now - off : now;
   /* (To the last digit, or it reads as moved, and is keyed.) */
-  p.pos = p.setup_pos + now;
+  p.pos = p.setup_pos + p.transform;
   p.pos_keys.from_action_bones = now - change_of(segment.less);
   p.pos_keys.fix_between = change_of(segment.less) - change_of(segment.own);
-  p.pos_keys.last = now - segment.off_keys(p.pos_keys, frame, change_of);
+  p.pos_keys.last = now - off;
   p.pos_keys.has_last = true;
 }
 
@@ -5892,6 +6410,7 @@ void drawing_place_offset_follow(const VectorDrawing &drawing, ShapeEdge edge, f
   };
   const float2 rest = offset_on({});
   const auto turn = [&](std::vector<Key<float2>> &keys, const SegmentMotion::Timeline &on) {
+    const CycleKeysOwnValues own_values;
     for (Key<float2> &key : keys) {
       key.value += offset_on(SegmentMotion::at(on, key.frame)) - rest;
     }
@@ -5943,9 +6462,10 @@ void drawing_place_handle_follow(const VectorDrawing &drawing, ShapeEdge edge, f
   keys.fix_between = less - change_of(segment.own);
   keys.last = now - segment.off_keys(keys, frame, change_of);
   keys.has_last = true;
+  const float2 change = keys.last != now && drawing_loops_at(drawing, frame_from_start(frame)) ? keys.last : now;
   (in ? cp.setup_in : cp.setup_out) = setup;
-  (in ? cp.change_in : cp.change_out) = now;
-  (in ? cp.handle_in : cp.handle_out) = handle_from_change(setup, now, in);
+  (in ? cp.change_in : cp.change_out) = change;
+  (in ? cp.handle_in : cp.handle_out) = handle_from_change(setup, change, in);
   (in ? cp.handle_in_keys : cp.handle_out_keys) = std::move(keys);
 }
 

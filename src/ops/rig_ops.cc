@@ -38,6 +38,7 @@
 #include "core/log.hh"
 #include "data/bones.hh"
 #include "data/document.hh"
+#include "data/layer_mirror.hh"
 #include "io/oanim_file.hh"
 #include "ops/edit_ops.hh"
 #include "ops/operator.hh"
@@ -71,7 +72,7 @@ static bool skins_uneven(const std::vector<Transform2D> &skins)
   });
 }
 
-/* How bones moving a layer's points move them now, the same for each: a Parent Bone with Deform: Points (each is weighted all to
+/* How bones moving a layer's points move them now, the same for each: a Parent Bone with Deform: Curve (each is weighted all to
  * it), or weights where every bone they name moves alike. Identity where they don't, or move them unlike each other. */
 static Transform2D points_bone_move(const Document &doc, const Layer &layer)
 {
@@ -79,7 +80,7 @@ static Transform2D points_bone_move(const Document &doc, const Layer &layer)
     return Transform2D();
   }
   const std::vector<Transform2D> skins = layer_point_skins(doc, layer);
-  if (skins.empty() || (!layer.points_follow_bone() && skins_uneven(skins))) {
+  if (skins.empty() || ((!layer.points_follow_bone() || layer_bends_along_curve(doc, layer)) && skins_uneven(skins))) {
     return Transform2D();
   }
   return skins.front();
@@ -126,23 +127,45 @@ static bool on_setup_frame(Context &C)
   return false;
 }
 
-/* The layer on the other side of `id` by name (Hand_L for Hand_R), or `id` itself when there is none. */
+/* `exec`, which changes settings no frame has its own of (what a layer follows), on any frame. Keeping the animation goes
+ * through every frame measured from frame 0: done there, then back to the frame shown. */
+static std::function<OpStatus(Context &)> on_any_frame(std::function<OpStatus(Context &)> exec)
+{
+  return [exec = std::move(exec)](Context &C) {
+    Document &doc = *C.document;
+    const int frame = doc.frame_current;
+    if (frame == 0) {
+      return exec(C);
+    }
+    /* What is posed here and not keyed yet is noted, and stays. */
+    animation_record(doc);
+    if (!op_arg_bool(C, "keep_animation")) {
+      return exec(C);
+    }
+    Document before = doc;
+    const bool edit_frame_zero = doc.edit_frame_zero;
+    doc.edit_frame_zero = false;
+    doc.frame_current = 0;
+    animation_sync(doc);
+    const OpStatus status = exec(C);
+    if (status != OpStatus::Finished) {
+      doc = std::move(before);
+      return status;
+    }
+    doc.edit_frame_zero = edit_frame_zero;
+    doc.frame_current = frame;
+    animation_sync(doc);
+    animation_unkeyed_take(doc, before);
+    return status;
+  };
+}
+
+/* The layer on the other side of `id` by the groups it is in (Glove_L / Hand_L for Glove_R / Hand_R), or `id` itself when
+ * there is none. */
 static uint64_t layer_mirror_id(const Document &doc, uint64_t id)
 {
-  const Layer *layer = id ? layer_find(doc, id) : nullptr;
-  if (!layer) {
-    return id;
-  }
-  const std::string other = bone_mirror_name(layer->name);
-  if (other == layer->name) {
-    return id;
-  }
-  for (const Layer *l : document_layers_flat(doc)) {
-    if (l->name == other) {
-      return l->id;
-    }
-  }
-  return id;
+  const uint64_t other = id ? layer_other_side(doc, id).partner : 0;
+  return other ? other : id;
 }
 
 /* `to` keeps `from`'s keys: every keyed setting of a constraint (its own keys and the actions' on it). */
@@ -168,6 +191,8 @@ static void constraint_keys_take(BoneConstraint &to, const BoneConstraint &from)
   }
   to.weight_keys = from.weight_keys;
   to.wind_catch_keys = from.wind_catch_keys;
+  to.push_position_keys = from.push_position_keys;
+  to.push_rotation_keys = from.push_rotation_keys;
   to.gravity_keys = from.gravity_keys;
   to.wind_keys = from.wind_keys;
   to.wind_direction_keys = from.wind_direction_keys;
@@ -211,6 +236,7 @@ static void bone_outer_copy(Bone &to, const Bone &from)
   to.outer_setup = from.outer_setup;
   to.outer_pose = from.outer_pose;
   to.outer_carry = from.outer_carry;
+  to.outer_kept = from.outer_kept;
   to.outer_flip = from.outer_flip;
   to.outer_stretch = from.outer_stretch;
   to.outer_length = from.outer_length;
@@ -865,13 +891,15 @@ static void register_curve_operators()
                });
   rig_operator("armature.bendy_set", "Bendy Bones",
                "Turn Bendy Bones on or off",
-               bone_layer_active, [](Context &C) {
+               /* (From a drawing's Armature modifier as well.) */
+               [](Context &C) { return active_armature(C) != nullptr; }, [](Context &C) {
                  Layer &armature = *active_armature(C);
                  const bool on = op_arg(C, "bendy", "1") != "0";
-                 const std::string name = op_arg(C, "bone");
+                 const std::string name = op_has_arg(C, "bones") ? op_arg(C, "bones") : op_arg(C, "bone");
+                 const std::string among = "|" + name + "|";
                  int changed = 0, found = 0;
                  for (Bone &b : armature.bones) {
-                   if (name.empty() ? !b.selected : b.name != name) {
+                   if (name.empty() ? !b.selected : b.name != name && among.find("|" + b.name + "|") == std::string::npos) {
                      continue;
                    }
                    found++;
@@ -1350,7 +1378,8 @@ static std::vector<std::string> bone_constraint_driven_fields(BoneConstraintType
       break;
     case BoneConstraintType::Dynamics:
       fields.insert(fields.end(), {"weight", "wind_catch", "own_gravity", "own_wind", "gravity", "wind",
-                                   "wind_direction", "wind_gusts", "wind_gust_speed", "wind_turbulence"});
+                                   "wind_direction", "wind_gusts", "wind_gust_speed", "wind_turbulence", "push_position",
+                                   "push_rotation"});
       for (const char *spring : {"angle_spring.", "position_spring.", "scale_spring."}) {
         for (const char *f : {"enabled", "use_limit", "settle_speed", "bounce", "inertia", "stretch", "limit"}) {
           fields.push_back(std::string(spring) + f);
@@ -1523,7 +1552,7 @@ static void bone_clipboard_register()
         b.connected = false;
         b.outer_layer = b.outer_bone = 0;
         b.outer_carried = false;
-        b.outer_setup = b.outer_pose = b.outer_carry = Transform2D();
+        b.outer_setup = b.outer_pose = b.outer_carry = b.outer_kept = Transform2D();
         kept.finish(armature, true);
       }
       Document mini;
@@ -2556,6 +2585,14 @@ static OpStatus boolean_apply(Context &C, uint64_t layer_id, int index, const st
     }
     return -1;
   };
+  /* The shapes it takes in leave their layers. */
+  for (const MergeTarget &t : m.merge_targets) {
+    const Layer *target = t.layer != layer_id && merge_target_acts(doc, t) ? layer_find(doc, t.layer) : nullptr;
+    if (target && target->type == LayerType::Vector && layer_locked_refused(*target)) {
+      return OpStatus::Cancelled;
+    }
+  }
+  /* (Put back by copying it: the layers stay where they are in memory for the panel this was clicked in.) */
   std::unique_ptr<Document> was;
   for (const MergeTarget &t : m.merge_targets) {
     for (int i = next_boolean(t.layer); merge_target_acts(doc, t) && i >= 0; i = next_boolean(t.layer)) {
@@ -2563,14 +2600,14 @@ static OpStatus boolean_apply(Context &C, uint64_t layer_id, int index, const st
         was = std::make_unique<Document>(doc);
       }
       if (boolean_apply(C, t.layer, i, inside, &taken) != OpStatus::Finished) {
-        doc = std::move(*was);
+        doc = *was;
         return OpStatus::Cancelled;
       }
     }
   }
   const OpStatus done = boolean_apply_one(C, *layer_find(doc, layer_id), index, !r_taken, taken);
   if (done != OpStatus::Finished && was) {
-    doc = std::move(*was);
+    doc = *was;
   }
   else if (done == OpStatus::Finished && !r_taken) {
     boolean_taken_leave(doc, taken);
@@ -3438,10 +3475,7 @@ void rig_operators_register()
                  const Layer *l = C.document ? document_active_layer(*C.document) : nullptr;
                  return l && !l->is_bone_layer() && layer_armature(*C.document, l->id);
                },
-               [](Context &C) {
-                 if (!on_setup_frame(C)) {
-                   return OpStatus::Cancelled;
-                 }
+               on_any_frame([](Context &C) {
                  bool set_bone = op_has_arg(C, "bone");
                  std::string name = op_arg(C, "bone");
                  /* Follow: the bone it is weighted to most (else the active bone, or the nearest), or its weights. */
@@ -3466,12 +3500,19 @@ void rig_operators_register()
                      name = bone->name;
                    }
                  }
-                 const std::string deform = op_arg(C, "deform");
-                 if (!deform.empty() && deform != "LAYER" && deform != "POINTS" && deform != "CURVE" && deform != "RIGID") {
-                   report(ReportType::Error, "deform is LAYER, POINTS, CURVE or RIGID");
+                 std::string deform = op_arg(C, "deform");
+                 /* What scripts from before called them. */
+                 deform = deform == "POINTS" ? "CURVE" : deform == "RIGID" ? "LAYER" : deform;
+                 if (!deform.empty() && deform != "LAYER" && deform != "CURVE") {
+                   report(ReportType::Error, "deform is LAYER or CURVE");
                    return OpStatus::Cancelled;
                  }
-                 int not_at_end = 0;
+                 /* Head and Tail: how much of the bone by each end keeps the drawing's size (Deform: Curve). */
+                 const bool set_head = op_has_arg(C, "head"), set_tail = op_has_arg(C, "tail");
+                 if (deform == "LAYER" && (set_head || set_tail)) {
+                   report(ReportType::Error, "head and tail are for deform CURVE");
+                   return OpStatus::Cancelled;
+                 }
                  const std::string attach_arg = op_arg(C, "attached_to"), turn_arg = op_arg(C, "turn");
                  if (!attach_arg.empty() && attach_arg != "BODY" && attach_arg != "HEAD" && attach_arg != "TAIL") {
                    report(ReportType::Error, "attached_to is BODY, HEAD or TAIL");
@@ -3481,7 +3522,7 @@ void rig_operators_register()
                    report(ReportType::Error, "turn is BONE, HALF or NONE");
                    return OpStatus::Cancelled;
                  }
-                 int not_regular = 0;
+                 int not_regular = 0, no_ends = 0;
                  bool set_chain = op_has_arg(C, "chain_end");
                  std::string chain_end = op_arg(C, "chain_end");
                  /* Extend To: the active layer's chain carried on, as a drawing's right-click on a bone does. */
@@ -3545,6 +3586,11 @@ void rig_operators_register()
                    uint64_t layer = 0;
                    std::vector<int> frames;
                    std::vector<Transform2D> world;
+                   /* Where a Cycle ends on one of those: as it is arrived at (CyclesLanding). */
+                   std::vector<std::pair<int, Transform2D>> landed;
+                   /* The Cycles its transform may come to play over with, and where it showed on the frames that tell. */
+                   std::vector<PlayedOverLooks> looks;
+                   std::map<int, Transform2D> looked;
                  };
                  /* Every action the layers play in (the mainline and their bone layers' actions), each
                   * with its own keyed frames. */
@@ -3596,9 +3642,14 @@ void rig_operators_register()
                      }
                      const Layer &armature = *layer_armature(doc, layer->id);
                      const bool moves = !armature.actions.empty() || !parent_change_frames(doc, *layer, armature).empty();
-                     const bool unevenly = layer_weighted(*layer) || layer->parent_bone_curve || deform == "CURVE" || set_chain;
+                     const Bone *to = set_bone && !name.empty() ? bone_find_by_name(armature, name) : nullptr;
+                     const bool points = deform.empty() ? layer->parent_bone_points : deform == "CURVE";
+                     const bool unevenly = layer_weighted(*layer) || layer_bends_along_curve(doc, *layer) || set_chain ||
+                                           set_head || set_tail ||
+                                           (points && ((to && bone_curve_has(*to)) || layer->parent_bone_head > 0.0f ||
+                                                       layer->parent_bone_tail > 0.0f || !attach_arg.empty()));
                      if (layer->is_group()) {
-                       within(within, *layer, moves && (layer->points_follow_bone() || (!deform.empty() && deform != "LAYER")));
+                       within(within, *layer, moves && (layer->points_follow_bone() || (points && (to || !deform.empty()))));
                      }
                      else if (layer->has_drawing() && unevenly) {
                        if (layer->is_reference()) {
@@ -3667,12 +3718,33 @@ void rig_operators_register()
                        }
                        a.kept.push_back({id, std::move(frames), {}});
                      }
+                     const std::vector<PlayedOver> over = document_played_over(doc);
                      for (Kept &k : a.kept) {
+                       const auto shown_at = [&] {
+                         return layer_world_transform(doc, k.layer) * points_bone_move(doc, *layer_find(doc, k.layer));
+                       };
                        for (const int f : k.frames) {
                          doc.frame_current = f;
                          animation_sync(doc);
-                         const Layer *l = layer_find(doc, k.layer);
-                         k.world.push_back(layer_world_transform(doc, k.layer) * points_bone_move(doc, *l));
+                         k.world.push_back(shown_at());
+                       }
+                       k.looks = played_over_looks(doc, k.frames);
+                       for (const PlayedOverLooks &looks : k.looks) {
+                         for (const auto &[frame, begins] : looks.alike) {
+                           for (const int f : {frame, begins}) {
+                             if (!k.looked.contains(f)) {
+                               doc.frame_current = f;
+                               animation_sync(doc);
+                               k.looked[f] = shown_at();
+                             }
+                           }
+                         }
+                       }
+                       for (const int f : k.frames) {
+                         if (std::any_of(over.begin(), over.end(), [&](const PlayedOver &o) { return o.end == f; })) {
+                           const CyclesLanding landing(doc, f);
+                           k.landed.push_back({f, shown_at()});
+                         }
                        }
                      }
                      doc.frame_current = 0;
@@ -3703,11 +3775,6 @@ void rig_operators_register()
                    }
                    const uint64_t id = bone ? bone->id : 0;
                    if (set_bone && layer->parent_bone != id) {
-                     /* A group given a Parent Bone moves as a whole (Layer) until told otherwise. */
-                     if (layer->is_group() && layer->parent_bone == 0) {
-                       layer->parent_bone_points = false;
-                       layer->parent_bone_curve = false;
-                     }
                      layer->parent_bone = id;
                      /* The modifier that lets it, working. */
                      if (id != 0) {
@@ -3722,9 +3789,38 @@ void rig_operators_register()
                    }
                    /* Attached To: only a regular bone has a head and tail apart (a new bone that isn't one lets go). */
                    const bool regular = layer->parent_bone != 0 && bone_takes_attach(*armature, layer->parent_bone);
-                   if (!regular && layer->parent_bone_attach != BoneAttach::Body) {
+                   if (!regular && (layer->parent_bone_attach != BoneAttach::Body || layer->parent_bone_head != 0.0f ||
+                                    layer->parent_bone_tail != 0.0f))
+                   {
                      layer->parent_bone_attach = BoneAttach::Body;
+                     layer->parent_bone_head = layer->parent_bone_tail = 0.0f;
                      changed++;
+                   }
+                   const bool bendable = layer->has_drawing() || layer->is_group();
+                   const bool was_curve = bendable && layer->parent_bone_points && !layer->attached_to_end();
+                   /* Attached To an end is Layer's, unless Curve is asked for with it. */
+                   const bool to_end = regular && (attach_arg == "HEAD" || attach_arg == "TAIL");
+                   const bool curve = bendable &&
+                                      (deform.empty() ? (was_curve && !to_end) || (regular && (set_head || set_tail)) :
+                                                        deform == "CURVE");
+                   if (bendable && curve != was_curve && layer->parent_bone != 0) {
+                     /* An end it stays at is the same said either way: attached to it, or all of it that end's. */
+                     if (curve) {
+                       if (layer->attached_to_end()) {
+                         layer->parent_bone_head = layer->parent_bone_attach == BoneAttach::Head ? 1.0f : 0.0f;
+                         layer->parent_bone_tail = layer->parent_bone_attach == BoneAttach::Tail ? 1.0f : 0.0f;
+                         layer->parent_bone_attach = BoneAttach::Body;
+                       }
+                     }
+                     else if (layer->attach_as_whole(1.0f) != BoneAttach::Body) {
+                       layer->parent_bone_attach = layer->attach_as_whole(1.0f);
+                       layer->parent_bone_head = layer->parent_bone_tail = 0.0f;
+                     }
+                   }
+                   if (!deform.empty() || curve != was_curve) {
+                     const bool points = bendable ? curve : deform == "CURVE";
+                     changed += curve != was_curve || layer->parent_bone_points != points ? 1 : 0;
+                     layer->parent_bone_points = points;
                    }
                    if (!attach_arg.empty()) {
                      const BoneAttach at = attach_arg == "HEAD"   ? BoneAttach::Head
@@ -3733,9 +3829,36 @@ void rig_operators_register()
                      if (at != BoneAttach::Body && !regular) {
                        not_regular++;
                      }
+                     else if (curve) {
+                       /* (All of it that end's, or the whole bone's.) */
+                       const float h = at == BoneAttach::Head ? 1.0f : 0.0f, t = at == BoneAttach::Tail ? 1.0f : 0.0f;
+                       if (layer->parent_bone_head != h || layer->parent_bone_tail != t) {
+                         layer->parent_bone_head = h;
+                         layer->parent_bone_tail = t;
+                         changed++;
+                       }
+                     }
                      else if (layer->parent_bone_attach != at) {
                        layer->parent_bone_attach = at;
                        changed++;
+                     }
+                   }
+                   if ((set_head || set_tail) && layer->parent_bone != 0) {
+                     if (!regular || !curve) {
+                       no_ends++;
+                     }
+                     else {
+                       float h = set_head ? std::clamp(op_arg_float(C, "head", layer->parent_bone_head), 0.0f, 1.0f) :
+                                            layer->parent_bone_head;
+                       float t = set_tail ? std::clamp(op_arg_float(C, "tail", layer->parent_bone_tail), 0.0f, 1.0f) :
+                                            layer->parent_bone_tail;
+                       /* The one set pushes the other back. */
+                       (set_head ? t : h) = bone_end_amount_beside(set_head ? h : t, set_head ? t : h);
+                       if (layer->parent_bone_head != h || layer->parent_bone_tail != t) {
+                         layer->parent_bone_head = h;
+                         layer->parent_bone_tail = t;
+                         changed++;
+                       }
                      }
                    }
                    if (!turn_arg.empty()) {
@@ -3747,45 +3870,33 @@ void rig_operators_register()
                        changed++;
                      }
                    }
-                   if (deform == "RIGID") {
-                     /* Attached to an end: moving as a whole there (whatever Deform it keeps for Body). */
-                     if (!layer->attached_to_end()) {
-                       not_at_end++;
-                     }
-                     else if (layer->parent_bone_curve) {
-                       layer->parent_bone_curve = false;
-                       changed++;
-                     }
-                   }
-                   else if (!deform.empty()) {
-                     const bool points = deform != "LAYER", curve = deform == "CURVE";
-                     if (layer->parent_bone_points != points || layer->parent_bone_curve != curve) {
-                       layer->parent_bone_points = points;
-                       layer->parent_bone_curve = curve;
-                       changed++;
-                     }
-                   }
-                   bendy_layers.push_back(layer);
                    /* The chain the points bend along: on from the Parent Bone through connected children to `chain_end`
                     * (bendy bones; it makes Deform Curve). */
                    if (set_chain && layer->parent_bone != 0) {
                      /* (Reached: looked at above, before anything changed.) */
                      const Bone *end = chain_end.empty() ? nullptr : bone_find_by_name(*armature, chain_end);
                      const uint64_t end_id = end && end->id != layer->parent_bone ? end->id : 0;
-                     if (layer->parent_bone_chain_end != end_id || (end_id != 0 && !layer->parent_bone_curve)) {
+                     if (layer->parent_bone_chain_end != end_id || (end_id != 0 && !layer->points_follow_bone())) {
                        layer->parent_bone_chain_end = end_id;
+                       if (end_id != 0 && layer->attached_to_end()) {
+                         layer->parent_bone_head = layer->parent_bone_attach == BoneAttach::Head ? 1.0f : 0.0f;
+                         layer->parent_bone_tail = layer->parent_bone_attach == BoneAttach::Tail ? 1.0f : 0.0f;
+                         layer->parent_bone_attach = BoneAttach::Body;
+                       }
                        if (end_id != 0) {
                          layer->parent_bone_points = true;
-                         layer->parent_bone_curve = true;
                        }
                        changed++;
                      }
+                     if (end_id != 0) {
+                       bendy_layers.push_back(layer);
+                     }
                    }
                  }
-                 /* A drawing bending with Deform: Curve bends along bendy bones: its chain's are turned on. */
+                 /* A chain is for bending along: its bones' Bendy Bones are turned on. */
                  int bent = 0;
                  for (const Layer *layer : bendy_layers) {
-                   const Layer *armature = layer->parent_bone_curve ? layer_armature(doc, layer->id) : nullptr;
+                   const Layer *armature = layer_armature(doc, layer->id);
                    bent += armature && layer_curve_bones_bendy(*layer_find(doc, armature->id), *layer) ? 1 : 0;
                  }
                  if (keep && changed > 0 && !bends.empty()) {
@@ -3799,11 +3910,19 @@ void rig_operators_register()
                    use_action(action->owner, action->name);
                    /* The new bone's: what places the layer on each frame, before its own transform; the
                     * transform that puts it where it was, keyed there. */
-                   std::vector<std::tuple<uint64_t, int, Transform2D>> keys;
+                   struct PlaceKey {
+                     uint64_t layer = 0;
+                     int frame = 0;
+                     Transform2D local;
+                     bool lands = false;
+                   };
+                   std::vector<PlaceKey> keys;
+                   std::map<uint64_t, std::optional<PlayedOver>> loops;
                    for (const Kept &k : action->kept) {
-                     for (size_t i = 0; i < k.frames.size() && !by_points(k.layer); i++) {
-                       doc.frame_current = k.frames[i];
-                       animation_sync(doc);
+                     if (by_points(k.layer)) {
+                       continue;
+                     }
+                     const auto local_for = [&](const Transform2D &shown_then) {
                        const Layer *l = layer_find(doc, k.layer);
                        const Transform2D world = layer_world_transform(doc, k.layer);
                        /* (Its own transform as it is now: the actions' keys just put right may move it here.) */
@@ -3812,17 +3931,53 @@ void rig_operators_register()
                         * move in document space, the same whatever the layer's own transform): the
                         * layer's transform is what takes them back to where they showed. */
                        const Transform2D bone = world * points_bone_move(doc, *l) * world.inverted();
-                       keys.push_back({k.layer, k.frames[i], above.inverted() * bone.inverted() * k.world[i]});
+                       return above.inverted() * bone.inverted() * shown_then;
+                     };
+                     for (size_t i = 0; i < k.frames.size(); i++) {
+                       doc.frame_current = k.frames[i];
+                       animation_sync(doc);
+                       keys.push_back({k.layer, k.frames[i], local_for(k.world[i])});
+                     }
+                     for (const auto &[frame, shown_then] : k.landed) {
+                       const CyclesLanding landing(doc, frame);
+                       keys.push_back({k.layer, frame, local_for(shown_then), true});
+                     }
+                     /* Where what puts it right is the same again each time a Cycle goes round, its keys play over with that
+                      * (keys of its own after it play what they hold). */
+                     std::map<int, Transform2D> needed;
+                     for (const auto &[frame, shown_then] : k.looked) {
+                       doc.frame_current = frame;
+                       animation_sync(doc);
+                       needed[frame] = local_for(shown_then);
+                     }
+                     const Layer *l = layer_find(doc, k.layer);
+                     for (const PlayedOverLooks &looks : k.looks) {
+                       const auto later = [&](const auto &ch) { return !ch.keys.empty() && ch.keys.back().frame > looks.over.end; };
+                       if (!later(l->position_keys) && !later(l->rotation_keys) && !later(l->scale_keys) &&
+                           std::all_of(looks.alike.begin(), looks.alike.end(), [&](const auto &pair) {
+                             const Transform2D &p = needed.at(pair.first), &q = needed.at(pair.second);
+                             const auto near = [](float u, float v) { return std::fabs(u - v) <= 1e-4f * std::max(1.0f, std::fabs(u)); };
+                             return near(p.a, q.a) && near(p.b, q.b) && near(p.c, q.c) && near(p.d, q.d) && near(p.tx, q.tx) &&
+                                    near(p.ty, q.ty);
+                           }))
+                       {
+                         loops[k.layer] = looks.over;
+                         break;
+                       }
                      }
                    }
                    doc.frame_current = 0;
                    animation_sync(doc);
                    /* The setup first: what the action bones add on the other frames is measured from it. */
-                   std::stable_partition(keys.begin(), keys.end(), [](const auto &k) { return std::get<1>(k) == 0; });
-                   for (const auto &[id, frame, local] : keys) {
+                   std::stable_partition(keys.begin(), keys.end(), [](const PlaceKey &k) { return k.frame == 0; });
+                   for (const auto &[id, frame, local, lands] : keys) {
                      if (doc.frame_current != frame) {
                        doc.frame_current = frame;
                        animation_sync(doc);
+                     }
+                     std::optional<CyclesLanding> landing;
+                     if (lands) {
+                       landing.emplace(doc, frame);
                      }
                      Layer *l = layer_find(doc, id);
                      float2 position, scale;
@@ -3830,7 +3985,10 @@ void rig_operators_register()
                      local_from_transform(local, l->scale, l->rotation_keys.animated() ? l->rotation_keys.evaluate(frame) : l->rotation,
                                           &position, &rotation, &scale);
                      /* Unkeyed channels get their setup key too, so the other frames stay as they were. */
-                     const auto put = [frame = frame](auto &ch, const auto &value, const auto &want) {
+                     const auto put = [frame = frame, lands = lands, loop = loops[id]](auto &ch, const auto &value, const auto &want) {
+                       if (!put_right_on(ch, frame, lands, loop)) {
+                         return;
+                       }
                        /* Keys hold the value without what action bones add there. */
                        const auto added = ch.from_action_bones;
                        if (!ch.animated()) {
@@ -3841,6 +3999,19 @@ void rig_operators_register()
                      put(l->position_keys, l->position, position);
                      put(l->rotation_keys, l->rotation, rotation);
                      put(l->scale_keys, l->scale, scale);
+                   }
+                   bool plays_over = false;
+                   for (const auto &[id, loop] : loops) {
+                     if (Layer *l = loop ? layer_find(doc, id) : nullptr) {
+                       channel_play_over(l->position_keys, *loop);
+                       channel_play_over(l->rotation_keys, *loop);
+                       channel_play_over(l->scale_keys, *loop);
+                       plays_over = true;
+                     }
+                   }
+                   if (plays_over) {
+                     /* (The frame shown as the keys now have it: not an edit to record.) */
+                     animation_evaluate(doc, doc.frame_current);
                    }
                    doc.frame_current = 0;
                    animation_sync(doc);
@@ -3892,29 +4063,29 @@ void rig_operators_register()
                    report(ReportType::Warning, "Attached To Head or Tail takes a regular Parent Bone (a pin or a "
                                                "controller has no ends apart)");
                  }
-                 if (not_at_end > 0 && changed == 0) {
-                   report(ReportType::Warning, "Rigid is for a layer attached to its bone's head or tail");
+                 if (no_ends > 0 && changed == 0) {
+                   report(ReportType::Warning, "Head and Tail take a drawing or a group on a regular Parent Bone");
                  }
                  if (keep && changed == 0) {
                    std::vector<uint64_t> bendy_ids;
                    for (const Layer *layer : bendy_layers) {
                      bendy_ids.push_back(layer->id);
                    }
-                   doc = std::move(untouched);
+                   doc = untouched;
                    /* (Only their bones turned bendy.) */
                    for (const uint64_t id : bendy_ids) {
                      const Layer *layer = bent > 0 ? layer_find(doc, id) : nullptr;
-                     const Layer *armature = layer && layer->parent_bone_curve ? layer_armature(doc, id) : nullptr;
+                     const Layer *armature = layer ? layer_armature(doc, id) : nullptr;
                      if (armature) {
                        layer_curve_bones_bendy(*layer_find(doc, armature->id), *layer);
                      }
                    }
                  }
                  if (bent > 0 && changed == 0) {
-                   animation_evaluate(doc, doc.frame_current);
+                   animation_evaluate_kept(doc);
                  }
                  return changed > 0 || bent > 0 ? OpStatus::Finished : OpStatus::Cancelled;
-               });
+               }));
 
   rig_operator("armature.copy_bone_color_to_selected", "Copy Bone Color to Selected",
                "Give the other selected bones the active bone's colour set",
@@ -4303,11 +4474,11 @@ void rig_operators_register()
                  }
                  if (op_has_arg(C, "inherit_scale")) {
                    const std::string s = op_arg(C, "inherit_scale");
-                   if (s != "FULL" && s != "UNIFORM" && s != "NONE") {
-                     report(ReportType::Warning, "inherit_scale is FULL, UNIFORM or NONE");
+                   if (s != "FULL" && s != "STRETCH" && s != "UNIFORM" && s != "NONE") {
+                     report(ReportType::Warning, "inherit_scale is FULL, STRETCH, UNIFORM or NONE");
                      return refused();
                    }
-                   inherit_scale = s == "UNIFORM" ? InheritScale::Uniform : s == "NONE" ? InheritScale::None : InheritScale::Full;
+                   inherit_scale = s == "STRETCH" ? InheritScale::Stretch : s == "UNIFORM" ? InheritScale::Uniform : s == "NONE" ? InheritScale::None : InheritScale::Full;
                  }
                  const bool inherits = inherit_rotation != bone->inherit_rotation || inherit_scale != bone->inherit_scale;
                  if (!inherits && local_location == bone->local_location) {
@@ -4416,18 +4587,23 @@ void rig_operators_register()
                    return all;
                  };
                  std::string springs_kept;
+                 const auto keep = [](const std::vector<std::string> &names) { return names.size() == 1 ? " keeps its" : " keep their"; };
+                 const auto also = [&](const std::string &what) { springs_kept += (springs_kept.empty() ? "" : "; ") + what; };
                  if (!notes.driven.empty()) {
-                   springs_kept = joined(notes.driven) + (notes.driven.size() == 1 ? " keeps its" : " keep their") +
-                                  " springs, set by a driver" +
-                                  (notes.strand.empty() ? "" : ", and so does the rest of the strand (" + joined(notes.strand) + ")") +
-                                  (notes.around.empty() ? "" :
-                                                          "; " + joined(notes.around) +
-                                                              (notes.around.size() == 1 ? " keeps its" : " keep their") +
-                                                              " springs too, in the pinned chain " +
-                                                              (notes.driven.size() == 1 ? notes.driven.front() + " hangs" : "they hang") + " from") +
-                                  (notes.kept_differ.empty() ? "" : "; " + joined(notes.kept_differ) +
-                                                                        (notes.kept_differ.size() == 1 ? " swings" : " swing") +
-                                                                        " a little differently on the bones baked");
+                   also(joined(notes.driven) + keep(notes.driven) + " springs, set by a driver" +
+                        (notes.strand.empty() ? "" : ", and so does the rest of the strand (" + joined(notes.strand) + ")"));
+                 }
+                 if (!notes.chain.empty()) {
+                   also(joined(notes.chain) + keep(notes.chain) + " springs, as a driver sets " + joined(notes.chain_driven) +
+                        " in the same pinned chain");
+                 }
+                 if (!notes.around.empty()) {
+                   also(joined(notes.around) + keep(notes.around) + " springs too, in the pinned chain " +
+                        (notes.driven.size() == 1 && notes.chain.empty() ? notes.driven.front() + " hangs" : "they hang") + " from");
+                 }
+                 if (!notes.kept_differ.empty()) {
+                   also(joined(notes.kept_differ) + (notes.kept_differ.size() == 1 ? " swings" : " swing") +
+                        " a little differently on the bones baked");
                  }
                  if (keys == 0) {
                    report(ReportType::Warning, springs_kept.empty() ? "No bone has dynamics to bake" : "Nothing baked: " + springs_kept);
@@ -4707,7 +4883,7 @@ void rig_operators_register()
                      if (layer->parent_bone == id && layer->parent_bone_attach == BoneAttach::Tail) {
                        layer->parent_bone = previous;
                      }
-                     else if (layer->parent_bone == id && layer->parent_bone_curve &&
+                     else if (layer->parent_bone == id && !layer_curve_chain(armature, *layer).empty() &&
                               (layer->parent_bone_chain_end == 0 || layer->parent_bone_chain_end == id))
                      {
                        layer->parent_bone_chain_end = previous;
@@ -4721,7 +4897,7 @@ void rig_operators_register()
                     * go out with every piece before it as they stretch. */
                    for (Bone &child : armature.bones) {
                      if (std::find(children.begin(), children.end(), child.id) != children.end()) {
-                       if (child.keep_end_distance && !child.connected && !bone_is_controller(child) &&
+                       if (bone_keeps_end(child) && !child.connected && !bone_is_controller(child) &&
                            child.position.x <= 0.5f * whole)
                        {
                          continue;
@@ -4729,6 +4905,22 @@ void rig_operators_register()
                        child.position.x -= piece * float(pieces - 1);
                        child.parent = previous;
                      }
+                   }
+                   /* So do the bones of the bone layers inside that hang from it. */
+                   const auto hand_on = [&](auto &&self, Layer &layer) -> void {
+                     for (Bone &child : layer.bones) {
+                       if (child.outer_bone == id && child.outer_layer == armature.id &&
+                           !(bone_keeps_end(child) && !bone_is_controller(child) && child.position.x <= 0.5f * whole))
+                       {
+                         bone_outer_parent_set(*C.document, layer, child, armature, previous, child.follow_knob);
+                       }
+                     }
+                     for (Layer &inside : layer.children) {
+                       self(self, inside);
+                     }
+                   };
+                   for (Layer &inside : armature.children) {
+                     hand_on(hand_on, inside);
                    }
                    /* What reaches with its tip, a Stretch To or an IK End (not one at the bone's head), is the last piece's: on the
                     * first the pieces after it would hang past the point it reaches. */
@@ -6340,23 +6532,35 @@ void rig_operators_register()
           /* (Without what springs add: they swing by the new rest, and points keyed against that would bend.) */
           doc.springs_still = keep;
           const DrawingsShownAll kept = keep ? drawings_shown_capture_all(doc, keyed) : DrawingsShownAll();
-          /* The timelines ("" the main one) with a pose on frame 0: every bone has its place in it, those without keys there too. */
+          /* The timelines ("" the main one) with a pose on frame 0, whichever of the bone layers around this one and inside
+           * those has it: every bone has its place in it, those without keys there too. */
           std::set<std::string> begin_posed;
-          for (const Bone &b : armature->bones) {
-            const auto add = [&](const auto &ch) {
-              const auto begins = [](const auto &keys) { return !keys.empty() && keys.front().frame == 0 && keys.front().posed; };
-              if (begins(ch.keys)) {
-                begin_posed.insert(doc.action);
-              }
-              for (const auto &[action, keys] : ch.actions) {
-                if (action != doc.action && begins(keys)) {
-                  begin_posed.insert(action);
+          uint64_t outermost = armature_id;
+          while (const Layer *around = layer_armature(doc, outermost)) {
+            outermost = around->id;
+          }
+          for (const Layer *l : document_layers_flat(doc)) {
+            if (!l->is_bone_layer() || (l->id != outermost && !layer_inside(doc, l->id, outermost))) {
+              continue;
+            }
+            /* (An action being edited has its keys in the bone layer it is of and those inside it.) */
+            const bool edited = !doc.action.empty() && (l->id == doc.action_layer || layer_inside(doc, l->id, doc.action_layer));
+            for (const Bone &b : l->bones) {
+              const auto add = [&](const auto &ch) {
+                const auto begins = [](const auto &keys) { return !keys.empty() && keys.front().frame == 0 && keys.front().posed; };
+                if (begins(ch.keys)) {
+                  begin_posed.insert(edited ? doc.action : std::string());
                 }
-              }
-            };
-            add(b.position_keys);
-            add(b.angle_keys);
-            add(b.scale_keys);
+                for (const auto &[action, keys] : ch.actions) {
+                  if (!(edited && action == doc.action) && begins(keys)) {
+                    begin_posed.insert(action);
+                  }
+                }
+              };
+              add(b.position_keys);
+              add(b.angle_keys);
+              add(b.scale_keys);
+            }
           }
           PosesCarried saved_poses(doc, keep ? keyed : std::vector<uint64_t>());
           SetupSnapshot before = setup_snapshot(doc, {armature_id});
@@ -6672,6 +6876,16 @@ void rig_operators_register()
           /* A timeline without keys for a bone shows it at rest: where the rest moved, it gets one key
            * (frame 1 on) holding the old rest, so it shows as it did. */
           const std::map<uint64_t, SetupSnapshot::BoneSetup> &was_setups = before.layers.front().bones;
+          /* (Its own actions and those of the bone layers around it, which it is in too. Not one that adds its keys, nor a
+           * fix, as their change from the setup: nothing where it has none.) */
+          std::vector<std::string> held_actions;
+          for (const Layer *owner = armature; owner; owner = layer_armature(doc, owner->id)) {
+            for (const std::string &action : owner->actions) {
+              if (!action_adds_or_plays(doc, *owner, action) && !bone_fix_find(*owner, action)) {
+                held_actions.push_back(action);
+              }
+            }
+          }
           for (Bone &b : armature->bones) {
             /* (A bone whose Copy constraints' targets moved shows differently too, though it rests where it did.) */
             const BoneCopyShift copied = bone_copy_shift(*armature, b, was_setups);
@@ -6706,11 +6920,7 @@ void rig_operators_register()
               if (keep && begin_posed.contains("")) {
                 begin(ch.keys);
               }
-              for (const std::string &action : armature->actions) {
-                /* (Nor a fix: it adds its keys as their change from the setup, nothing where it has none.) */
-                if (action_adds_or_plays(doc, *armature, action) || bone_fix_find(*armature, action)) {
-                  continue;
-                }
+              for (const std::string &action : held_actions) {
                 auto &keys = ch.actions[action];
                 if (!posed(keys)) {
                   keys.clear();
@@ -6902,12 +7112,17 @@ void rig_operators_register()
             picked.push_back({id, std::move(points)});
           }
         }
-        /* The frames the selection is keyed on here, and how its keys move on from each. */
-        std::map<int, Interp> frames;
+        /* The frames the selection is keyed on here, and how its keys move on from each (a Cycle: from which frame it
+         * starts over). */
+        struct MovesOn {
+          Interp interp = Interp::Smooth;
+          int from = 0;
+        };
+        std::map<int, MovesOn> frames;
         const auto add = [&](const auto &ch) {
           for (const auto &k : ch.keys) {
             if (k.frame != 0 && !frames.count(k.frame)) {
-              frames[k.frame] = k.interp;
+              frames[k.frame] = {k.interp, k.interp == Interp::Cycle ? cycle_start(ch, k) : 0};
             }
           }
         };
@@ -6932,7 +7147,7 @@ void rig_operators_register()
           return OpStatus::Cancelled;
         }
         /* The selection's own frames: a key added on another frame moves as the selection does there. */
-        const std::map<int, Interp> selection_frames = frames;
+        const std::map<int, MovesOn> selection_frames = frames;
         const std::string fit = op_arg(C, "fit", "MOVE");
         const bool turn = fit == "TURN" || fit == "SCALE", grow = fit == "SCALE";
         /* The bone's own keys here too: it follows the selection from now on, so a key it had on
@@ -6950,11 +7165,14 @@ void rig_operators_register()
         const std::string offset_arg = op_arg(C, "keep_offset", "1");
         const bool keep_offset = offset_arg == "1" || offset_arg == "True" || offset_arg == "true";
         const uint64_t armature_id = armature->id;
-        /* What the bone moves: drawings it bends point by point, and layers (groups) it moves as a whole. */
+        /* What the bone moves: drawings it bends point by point, and layers (groups) it moves as a whole. Those of the bone layers
+         * inside with bones hung from this one's too. */
+        std::vector<uint64_t> rigs = HungChildrenKeep(doc, {armature_id}).layers();
+        rigs.push_back(armature_id);
         std::vector<uint64_t> drawings, wholes;
         for (const Layer *l : document_layers_flat(doc)) {
           const Layer *above = layer_armature(doc, l->id);
-          if (!above || above->id != armature_id || l->is_bone_layer() || l->is_reference()) {
+          if (!above || std::find(rigs.begin(), rigs.end(), above->id) == rigs.end() || l->is_bone_layer() || l->is_reference()) {
             continue;
           }
           drawings.push_back(l->id);
@@ -6964,14 +7182,6 @@ void rig_operators_register()
         }
         const std::string children_arg = op_arg(C, "move_children", "1");
         const bool move_children = children_arg == "1" || children_arg == "True" || children_arg == "true";
-        std::vector<uint64_t> children;
-        if (!move_children) {
-          for (const Bone &c : armature->bones) {
-            if (c.parent == bone_id) {
-              children.push_back(c.id);
-            }
-          }
-        }
         /* A layer moved as a whole that holds the selection (a group the bone follows): the bone takes
          * its motion, so its drawings' points are keyed back where they showed, their keys left with
          * what the bone doesn't do; its own transform is left alone. */
@@ -7012,14 +7222,22 @@ void rig_operators_register()
         });
         /* The frames what it moves is keyed on too: a key there left as it was would pull it away for a
          * frame. */
-        std::set<uint64_t> moving{bone_id};
-        if (move_children) {
-          for (const Bone &c : armature->bones) {
-            if (bone_is_descendant(*armature, c.id, bone_id)) {
-              moving.insert(c.id);
+        std::set<std::pair<uint64_t, uint64_t>> moving{{armature_id, bone_id}};
+        for (bool more = move_children; more;) {
+          more = false;
+          for (const uint64_t rig : rigs) {
+            for (const Bone &c : layer_find(doc, rig)->bones) {
+              if (moving.count(c.parent != 0 ? std::pair(rig, c.parent) : std::pair(c.outer_layer, c.outer_bone))) {
+                more = moving.insert({rig, c.id}).second || more;
+              }
             }
           }
         }
+        /* Bone `bone` of the bone layer `l` is in moves. */
+        const auto moves = [&](const Layer &l, uint64_t bone) {
+          const Layer *rig = layer_armature(doc, l.id);
+          return rig && moving.count({rig->id, bone}) != 0;
+        };
         const auto add_drawing = [&](const Layer &l) {
           for (const MeshPoint &p : l.drawing.points) {
             add(p.pos_keys);
@@ -7033,7 +7251,7 @@ void rig_operators_register()
         };
         for (const uint64_t w : wholes) {
           const Layer *l = layer_find(doc, w);
-          if (moving.count(l->followed_bone())) {
+          if (moves(*l, l->followed_bone())) {
             add(l->position_keys);
             add(l->rotation_keys);
             add(l->scale_keys);
@@ -7049,11 +7267,11 @@ void rig_operators_register()
           }
           /* A group above with a Parent Bone bends it with its bone, its own weights left out. */
           const Layer &by = layer_bone_binder(doc, *l);
-          bool bent = by.points_follow_bone() && moving.count(by.parent_bone);
+          bool bent = by.points_follow_bone() && moves(by, by.parent_bone);
           const bool weighed = &by == l && layer_bones_bend(doc, *l);
           for (size_t i = 0; i < l->drawing.points.size() && !bent && weighed; i++) {
             for (const BoneWeight &w : l->drawing.points[i].weights) {
-              bent = bent || (w.weight > 0.0f && moving.count(w.bone));
+              bent = bent || (w.weight > 0.0f && moves(*l, w.bone));
             }
           }
           if (bent) {
@@ -7061,13 +7279,27 @@ void rig_operators_register()
           }
         }
         std::vector<int> frame_list;
-        for (auto &[f, interp] : frames) {
+        for (auto &[f, moves_on] : frames) {
           frame_list.push_back(f);
           if (!selection_frames.count(f)) {
             auto at = selection_frames.upper_bound(f);
-            interp = at == selection_frames.begin() ? at->second : std::prev(at)->second;
+            moves_on = at == selection_frames.begin() ? at->second : std::prev(at)->second;
+            /* (The loop is the Cycle key's own: a key past it is one it plays up to.) */
+            if (moves_on.interp == Interp::Cycle) {
+              moves_on = {};
+            }
           }
         }
+        /* `ch`'s key on `f` moving on so. */
+        const auto moves_on_as = [](auto &ch, int f, const MovesOn &how) {
+          if (auto *k = ch.key_at(f)) {
+            k->interp = how.interp;
+            if (how.interp == Interp::Cycle) {
+              k->cycle_absolute = false;
+              k->cycle_back = std::max(f - how.from, 0);
+            }
+          }
+        };
         const int was_frame = doc.frame_current;
         /* Where the selection rests (frame 0) and shows on each frame, in the bone layer's space. */
         std::vector<float2> rest;
@@ -7084,8 +7316,8 @@ void rig_operators_register()
           float angle = 0.0f, size = 1.0f;
           /* The layers moved as a whole, where they show (document space). */
           std::vector<Transform2D> wholes;
-          /* The children kept in place, where they are (bone layer space). */
-          std::vector<Transform2D> children;
+          /* The children kept in place, as they are. */
+          BoneChildrenStay children;
           /* The repointed drawings' points and handles as they show (document space). */
           std::vector<std::vector<float2>> points;
           std::vector<std::vector<std::pair<float2, float2>>> handles;
@@ -7129,9 +7361,8 @@ void rig_operators_register()
           for (const uint64_t id : wholes) {
             t.wholes.push_back(layer_world_transform(doc, id));
           }
-          const std::vector<BonePose> posed = armature_keyed_pose(*layer_find(doc, armature_id), false);
-          for (const uint64_t id : children) {
-            t.children.push_back(bone_pose_find(posed, id)->pose);
+          if (!move_children) {
+            t.children = BoneChildrenStay(doc, armature_id, bone_id);
           }
           for (const uint64_t id : repoint) {
             const Layer *l = layer_find(doc, id);
@@ -7160,9 +7391,15 @@ void rig_operators_register()
         /* Only this bone is keyed: Auto-Freeze would key every other bone on these frames too. */
         doc.auto_freeze_keys = false;
         const float setup_angle = std::atan2(setup.setup.b, setup.setup.a);
+        /* Each channel keyed for the bone and the children kept in place, as it is to be on each frame. */
+        std::vector<std::pair<uint64_t, uint64_t>> keyed{{armature_id, bone_id}};
+        for (const auto &child : targets.front().children.children()) {
+          keyed.push_back(child);
+        }
+        std::vector<std::vector<std::tuple<float2, float, float2>>> values;
         for (size_t fi = 0; fi < frame_list.size(); fi++) {
           const int f = frame_list[fi];
-          const Interp interp = frames[f];
+          const MovesOn moves_on = frames[f];
           doc.frame_current = f;
           animation_sync(doc);
           armature = layer_find(doc, armature_id);
@@ -7180,40 +7417,22 @@ void rig_operators_register()
           if (grow) {
             b.scale = float2{targets[fi].size, targets[fi].size};
           }
-          /* Children kept in place: worked out again in the bone's new pose. */
-          if (!children.empty()) {
-            const std::vector<BonePose> moved_poses = armature_keyed_pose(*armature, false);
-            for (size_t ci = 0; ci < children.size(); ci++) {
-              Bone &c = *bone_find(*armature, children[ci]);
-              const Transform2D local =
-                  bone_axes_inverse(*armature, c, bone_pose_find(moved_poses, bone_id), false) * targets[fi].children[ci];
-              c.position = bone_pose_find(moved_poses, c.id)->seat.inverted().apply(targets[fi].children[ci].apply({0, 0}));
-              c.angle = std::atan2(local.b, local.a);
-              if (grow && targets[fi].size > 1e-6f) {
-                c.scale = c.scale * (1.0f / targets[fi].size);
-              }
-            }
-          }
+          /* Children kept in place: worked out again in the bone's new pose, from how they were before any frame was keyed. */
+          targets[fi].children.put_back(doc);
+          bone_outer_parents_update(doc);
           animation_record(doc);
-          for (const uint64_t id : children) {
-            Bone &c = *bone_find(*armature, id);
-            for (auto *k : {c.position_keys.key_at(f), c.scale_keys.key_at(f)}) {
-              if (k) {
-                k->interp = interp;
-              }
-            }
-            if (auto *k = c.angle_keys.key_at(f)) {
-              k->interp = interp;
-            }
+          for (const auto &[in, id] : targets[fi].children.children()) {
+            Bone &c = *bone_find(*layer_find(doc, in), id);
+            moves_on_as(c.position_keys, f, moves_on);
+            moves_on_as(c.scale_keys, f, moves_on);
+            moves_on_as(c.angle_keys, f, moves_on);
           }
-          if (auto *k = b.position_keys.key_at(f)) {
-            k->interp = interp;
+          moves_on_as(b.position_keys, f, moves_on);
+          if (turn) {
+            moves_on_as(b.angle_keys, f, moves_on);
           }
-          if (auto *k = b.angle_keys.key_at(f); k && turn) {
-            k->interp = interp;
-          }
-          if (auto *k = b.scale_keys.key_at(f); k && grow) {
-            k->interp = interp;
+          if (grow) {
+            moves_on_as(b.scale_keys, f, moves_on);
           }
           for (size_t wi = 0; wi < wholes.size(); wi++) {
             Layer *l = layer_find(doc, wholes[wi]);
@@ -7240,9 +7459,9 @@ void rig_operators_register()
             l->position_keys.set_key(f, position);
             l->rotation_keys.set_key(f, rotation);
             l->scale_keys.set_key(f, scale);
-            l->position_keys.key_at(f)->interp = interp;
-            l->rotation_keys.key_at(f)->interp = interp;
-            l->scale_keys.key_at(f)->interp = interp;
+            moves_on_as(l->position_keys, f, moves_on);
+            moves_on_as(l->rotation_keys, f, moves_on);
+            moves_on_as(l->scale_keys, f, moves_on);
             l->position = position;
             l->rotation = rotation;
             l->scale = scale;
@@ -7273,6 +7492,33 @@ void rig_operators_register()
             }
           }
           animation_record(doc);
+          values.emplace_back();
+          for (const auto &[in, id] : keyed) {
+            const Bone &c = *bone_find(*layer_find(doc, in), id);
+            values.back().emplace_back(bone_transform_from_position(c, c.position) - c.position_keys.from_action_bones,
+                                       c.angle - c.setup_angle - c.angle_keys.from_action_bones,
+                                       c.scale - c.scale_keys.from_action_bones);
+          }
+        }
+        /* One that hadn't changed on a frame has no key there: those of the other frames would pull it off. */
+        for (size_t ki = 0; ki < keyed.size(); ki++) {
+          Bone &c = *bone_find(*layer_find(doc, keyed[ki].first), keyed[ki].second);
+          const auto hold = [&](auto &ch, size_t fi, const auto &value) {
+            if (ch.animated() && !ch.key_at(frame_list[fi])) {
+              ch.set_key(frame_list[fi], value);
+              moves_on_as(ch, frame_list[fi], frames[frame_list[fi]]);
+            }
+          };
+          for (size_t fi = 0; fi < frame_list.size(); fi++) {
+            const auto &[position, angle, scale] = values[fi][ki];
+            hold(c.position_keys, fi, position);
+            if (turn || ki > 0) {
+              hold(c.angle_keys, fi, angle);
+            }
+            if (grow || ki > 0) {
+              hold(c.scale_keys, fi, scale);
+            }
+          }
         }
         doc.auto_key = auto_key;
         doc.auto_freeze_keys = auto_freeze;
@@ -8191,6 +8437,7 @@ void rig_operators_register()
                      return OpStatus::Cancelled;
                    }
                    layer_armature_add(layer);
+                   layer_armature_start(*C.document, layer);
                    return OpStatus::Finished;
                  }
                  if (modifier_layer(C)->is_group() && !deform) {
@@ -8280,6 +8527,7 @@ void rig_operators_register()
                     * where an Outline cage it rides on puts things. */
                    m.deform_curve_method = m.type == ModifierType::FollowDeform ? CurveMethod::Smooth : CurveMethod::Envelope;
                    m.deform_cage_method = m.type == ModifierType::FollowDeform ? CageMethod::Outline : CageMethod::Envelope;
+                   m.deform_even_spacing = m.type != ModifierType::FollowDeform;
                    /* At the bottom, below Armature: it measures from the drawing before the bones and shares
                     * each point between them by its weight. */
                    layer.modifiers.push_back(m);
@@ -8364,7 +8612,7 @@ void rig_operators_register()
                [modifier_layer](Context &C) {
                  Layer &layer = *modifier_layer(C);
                  const int index = op_arg_int(C, "index", -1);
-                 if (index < 0 || index >= int(layer.modifiers.size())) {
+                 if (index < 0 || index >= int(layer.modifiers.size()) || layer_locked_refused(layer)) {
                    return OpStatus::Cancelled;
                  }
                  if (!modifier_can_apply(layer.modifiers[index])) {

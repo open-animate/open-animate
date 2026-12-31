@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <queue>
 #include <unordered_set>
+#include <utility>
 
 namespace oanim {
 
@@ -159,13 +161,33 @@ static std::vector<uint8_t> trapped_ball(const BucketGrid &g, const std::vector<
       }
     }
   }
+  /* Every other ring goes to the corners too (not between two walls): as far on a slant as straight on, so no strip is
+   * left beside a slanted line, which would pass for a leak. */
   for (int k = 0; k < grow; k++) {
     std::vector<size_t> next;
+    const auto take = [&](size_t n) {
+      if (!cov[n] && !walls[n]) {
+        cov[n] = 1;
+        next.push_back(n);
+      }
+    };
     for (const size_t p : front) {
-      for (const size_t n : neighbours(g, p)) {
-        if (n != SIZE_MAX && !cov[n] && !walls[n]) {
-          cov[n] = 1;
-          next.push_back(n);
+      const std::array<size_t, 4> beside = neighbours(g, p);
+      for (const size_t n : beside) {
+        if (n != SIZE_MAX) {
+          take(n);
+        }
+      }
+      if (k % 2 == 0) {
+        continue;
+      }
+      const int x = int(p % size_t(g.w)), y = int(p / size_t(g.w));
+      for (const int dy : {-1, 1}) {
+        for (const int dx : {-1, 1}) {
+          const int nx = x + dx, ny = y + dy;
+          if (nx >= 0 && ny >= 0 && nx < g.w && ny < g.h && !walls[size_t(y) * g.w + nx] && !walls[size_t(ny) * g.w + x]) {
+            take(size_t(ny) * g.w + nx);
+          }
         }
       }
     }
@@ -276,6 +298,40 @@ std::vector<uint8_t> bucket_close_gaps(const BucketGrid &g, const std::vector<ui
     }
   }
   if (list.empty()) {
+    /* Nothing leaks: the corners the ball couldn't round into are filled too. A corner only narrows from the ball's fill
+     * inwards; what widens again on the way is a small place past a gap, and stays empty. */
+    std::vector<uint8_t> widens(leak_size.size(), 0), reached(g.size(), 0);
+    std::priority_queue<std::pair<float, size_t>> widest;
+    for (size_t p = 0; p < g.size(); p++) {
+      if (!tb[p]) {
+        continue;
+      }
+      for (const size_t k : neighbours(g, p)) {
+        if (k != SIZE_MAX && leak_id[k] >= 0) {
+          widest.emplace(dist[p], p);
+          break;
+        }
+      }
+    }
+    while (!widest.empty()) {
+      const auto [narrowest, p] = widest.top();
+      widest.pop();
+      for (const size_t k : neighbours(g, p)) {
+        if (k == SIZE_MAX || leak_id[k] < 0 || reached[k]) {
+          continue;
+        }
+        reached[k] = 1;
+        if (dist[k] > narrowest + 1.5f) {
+          widens[size_t(leak_id[k])] = 1;
+        }
+        widest.emplace(std::min(narrowest, dist[k]), k);
+      }
+    }
+    for (size_t p = 0; p < g.size(); p++) {
+      if (leak_id[p] >= 0 && !widens[size_t(leak_id[p])]) {
+        tb[p] = 1;
+      }
+    }
     return tb;
   }
   const int reach = int(std::ceil(r)) + 4;

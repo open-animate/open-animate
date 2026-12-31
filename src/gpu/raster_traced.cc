@@ -7596,7 +7596,14 @@ static bool line_laid(const VectorDrawing &shown, const Shape &shown_shape, cons
   if (r.carried && !(settings.ribbon && settings.name != BRUSH_ROUND_TIP) &&
       (method == BrushAnimStamps::FadeIn || method == BrushAnimStamps::DrawIntoGaps))
   {
-    auto m = std::make_shared<Maker>(Maker{settings});
+    /* (With the settings it goes by, which may be a copy made only for this call.) */
+    struct Kept {
+      explicit Kept(const BrushSettings &s) : settings(s), maker{settings} {}
+      const BrushSettings settings;
+      Maker maker;
+    };
+    const auto kept = std::make_shared<Kept>(settings);
+    std::shared_ptr<Maker> m(kept, &kept->maker);
     maker_fill(*m, images, r.half / ps, line_colors_of(settings, main, sub, seed));
     maker_line_inputs(*m, seed, settings, r.half / ps);
     m->erase = settings.blend == int(BrushBlend::Erase);
@@ -8446,6 +8453,9 @@ static void stamps_shown(const LineLaid &laid, const BrushSettings &settings, co
  * Reach's share (line_end_clear), or on past it while within that share past the edge, however far that is along a
  * line meeting the edge at a slant, and the stamps either side of a cut taper over the brush's start and end taper
  * lengths from it. */
+static void joint_stamps_taper(float ps, const BrushCut &cut, const std::vector<TracedStamp> &from,
+                               const std::vector<Shown> &shown, const std::vector<size_t> &order,
+                               const std::vector<char> &gone, float in, float out, std::vector<float> &keep);
 static std::vector<float> stamps_cut(const LineLaid &laid, const BrushSettings &settings, float ps, const BrushCut *cut,
                                      const std::vector<TracedStamp> &from, const std::vector<Shown> &shown)
 {
@@ -8473,13 +8483,17 @@ static std::vector<float> stamps_cut(const LineLaid &laid, const BrushSettings &
     }
     const float2 p = pos * ps;
     gone[i] = !cut->shows(p);
-    if (cut->taper) {
-      clear[i] = std::max(from[s.src].rx, from[s.src].ry) * scale * ps * (1.0f - 2.0f * cut->reach);
+    if (cut->taper || cut->joint) {
+      clear[i] = cut->taper ? std::max(from[s.src].rx, from[s.src].ry) * scale * ps * (1.0f - 2.0f * cut->reach) : 0.0f;
       order.push_back(i);
     }
   }
   if (cut->taper && !order.empty()) {
-    const auto sits = [&](size_t k) { return line_end_clear(cut->shows, shown[order[k]].pos * ps, clear[order[k]]); };
+    const auto sits = [&](size_t k) {
+      const float2 p = shown[order[k]].pos * ps;
+      return cut->joint ? cut->shows(p) && line_end_clear(cut->clears, p, clear[order[k]]) :
+                          line_end_clear(cut->shows, p, clear[order[k]]);
+    };
     const std::vector<char> was = gone;
     const size_t count = order.size();
     for (size_t k = 0; k < count; k++) {
@@ -8519,7 +8533,7 @@ static std::vector<float> stamps_cut(const LineLaid &laid, const BrushSettings &
     }
   }
   float in = 0.0f, out = 0.0f;
-  if (cut->taper) {
+  if (cut->taper || cut->joint) {
     const LinePieces &on = laid.laid_on();
     std::vector<float> lengths;
     float total = 0.0f;
@@ -8529,6 +8543,10 @@ static std::vector<float> stamps_cut(const LineLaid &laid, const BrushSettings &
     }
     float fade = 0.0f;
     taper_lengths(settings, laid.half / ps, ps, total, sample_lengths(on.pieces, lengths), in, out, fade);
+  }
+  if (cut->joint) {
+    joint_stamps_taper(ps, *cut, from, shown, order, gone, in, out, keep);
+    return keep;
   }
   constexpr float FAR = 1e30f;
   std::vector<float> since(shown.size(), FAR), until(shown.size(), FAR);
@@ -8559,6 +8577,96 @@ static std::vector<float> stamps_cut(const LineLaid &laid, const BrushSettings &
     keep[i] = std::clamp(f, 0.0f, 1.0f);
   }
   return keep;
+}
+
+/* A line Joint Patches cut (stamps_cut's `keep`; `order`: the stamps shown, `gone`: those cut away): each stamp as big as
+ * its line is wide there (a plain Round one's straight end is cut by joint_flat_end). Where the line meets the other
+ * piece's edge one stamp more is laid, so its line goes on from it without a nick. At a mask's edge as ever. */
+static void joint_stamps_taper(float ps, const BrushCut &cut, const std::vector<TracedStamp> &from,
+                               const std::vector<Shown> &shown, const std::vector<size_t> &order,
+                               const std::vector<char> &gone, float in, float out, std::vector<float> &keep)
+{
+  for (size_t i = 0; i < keep.size(); i++) {
+    keep[i] = gone[i] ? 0.0f : cut.width(shown[i].pos * ps);
+  }
+  const int count = int(order.size());
+  const auto at = [&](int k) { return shown[order[size_t(k)]].pos * ps; };
+  const auto away = [&](int k) { return gone[order[size_t(k)]] != 0; };
+  /* A cut between stamp `k`, which shows, and the next one the `way` it goes. */
+  const auto end = [&](int k, int way) {
+    const float2 last = at(k), next = at(k + way);
+    if (std::any_of(cut.tips.begin(), cut.tips.end(), [&](const LineTip &t) {
+          return distance_to_segment(t.at, last, next) <= distance(last, next) * 0.5f + 1e-6f;
+        }))
+    {
+      return;
+    }
+    if (cut.clears(next)) {
+      /* No wider than one right on the edge reaches: a whole one past it would stick out of the corner there. */
+      float lo = 0.0f, hi = 1.0f;
+      for (int step = 0; step < 10; step++) {
+        const float mid = (lo + hi) * 0.5f;
+        (cut.shows(last + (next - last) * mid) ? lo : hi) = mid;
+      }
+      const size_t i = order[size_t(k + way)];
+      const float radius = std::max(from[shown[i].src].rx, from[shown[i].src].ry) * shown[i].scale * ps;
+      const float past = distance(last, next) * (1.0f - lo);
+      keep[i] = std::max(keep[i], radius > past ? (1.0f - past / radius) * cut.width(last + (next - last) * lo) : 0.0f);
+      return;
+    }
+    const float taper = (way > 0 ? out : in) * ps;
+    if (!cut.taper || taper <= 0.0f) {
+      return;
+    }
+    float gone_by = distance(last, next);
+    for (int j = k; j >= 0 && j < count && !away(j) && gone_by < taper; j -= way) {
+      const size_t i = order[size_t(j)];
+      keep[i] = std::min(keep[i], gone_by / taper);
+      if (j - way >= 0 && j - way < count) {
+        gone_by += distance(at(j), at(j - way));
+      }
+    }
+  };
+  for (int k = 0; k < count; k++) {
+    if (away(k)) {
+      continue;
+    }
+    if (k > 0 && away(k - 1)) {
+      end(k, -1);
+    }
+    if (k + 1 < count && away(k + 1)) {
+      end(k, 1);
+    }
+  }
+}
+
+/* The crease's end a plain Round stamp at `p` reaches past and is cut straight at, or null. */
+static const LineTip *joint_flat_end(const BrushCut *cut, const BrushSettings &settings, float2 p, float radius)
+{
+  if (!cut || !cut->joint || !brush_round_plain(settings)) {
+    return nullptr;
+  }
+  for (const LineTip &t : cut->tips) {
+    /* (A stamp past it is of a crease going the other way, from the other corner: whole there.) */
+    if (t.flat && distance(p, t.at) <= radius * 1.5f && dot(p - t.at, t.way) <= radius * 0.05f) {
+      return &t;
+    }
+  }
+  return nullptr;
+}
+
+/* The settings a line is laid with: without the brush's tapers on a closed one whose ends are a Joint Patch's creases. */
+static BrushSettings joint_laid_settings(const BrushSettings &settings, const VectorDrawing &shown, const Shape &shape,
+                                         const BrushCut *cut)
+{
+  BrushSettings lay = settings;
+  if (cut && !cut->own_tapers && lay.taper_on) {
+    std::vector<float2> outline;
+    bool closed = false;
+    shape_outline(shown, shape, 1, outline, nullptr, &closed);
+    lay.taper_on = !closed;
+  }
+  return lay;
 }
 
 /* A plain Round line that another look's line goes on from (a sub shape's own, CurvePoint::line_joined) ends flat there:
@@ -8710,8 +8818,9 @@ bool traced_line_dabs(const VectorDrawing &shown, const Shape &shown_shape, cons
   }
   ps = std::max(ps, 1e-9f);
   LineLaid laid;
-  if (!line_laid(shown, shown_shape, rest, rest_shape, settings, images, main, sub, ps, seed, open_end, laid, memo,
-                 boil)) {
+  if (!line_laid(shown, shown_shape, rest, rest_shape, joint_laid_settings(settings, shown, shown_shape, cut), images, main,
+                 sub, ps, seed, open_end, laid, memo, boil))
+  {
     return nothing(true);
   }
   if (r_stamps) {
@@ -8907,6 +9016,14 @@ bool traced_line_dabs(const VectorDrawing &shown, const Shape &shown_shape, cons
           v->gd = grain_each ? st.depth : std::clamp(settings.grain_depth, 0.0f, 1.0f);
         }
       }
+      if (const LineTip *flat = joint_flat_end(cut, settings, pos * ps, st.rx * scale * ps)) {
+        /* As a joined line's flat end (stamps_end_flat): each corner's way past it, for the shader to leave out. */
+        for (BrushVertex *v : {&tl, &tr, &br, &bl}) {
+          v->gx = dot(float2(v->x, v->y) - flat->at, flat->way);
+          v->gy = -1e6f;
+          v->gd = -1.0f;
+        }
+      }
       BrushVertex *to = r_dabs.per_image[image_of(sh)].data() + size_t(slot[i]) * 6;
       to[0] = tl;
       to[1] = tr;
@@ -9046,8 +9163,8 @@ bool traced_outline_widths(const VectorDrawing &drawing, const Shape &shape, con
   }
   const std::vector<BrushImage> &images = brush_tip_images(*tip, brush);
   LineLaid laid;
-  if (images.empty() || !line_laid(drawing, shape, rest, rest_shape, brush, images, shape.style.line, shape.style.line,
-                                   ps, 0, false, laid) ||
+  if (images.empty() || !line_laid(drawing, shape, rest, rest_shape, joint_laid_settings(brush, drawing, shape, cut), images,
+                                   shape.style.line, shape.style.line, ps, 0, false, laid) ||
       laid.stamps.empty())
   {
     return false;
@@ -9736,8 +9853,8 @@ bool traced_line_paint(const VectorDrawing &shown, const Shape &shown_shape, con
   LineLaid laid;
   {
     OANIM_PROFILE("traced_paint_laid");
-    if (!line_laid(shown, shown_shape, rest, rest_shape, settings, images, main, sub, ps, seed, open_end, laid,
-                   line_memo, boil))
+    if (!line_laid(shown, shown_shape, rest, rest_shape, joint_laid_settings(settings, shown, shown_shape, cut), images, main,
+                   sub, ps, seed, open_end, laid, line_memo, boil))
     {
       return true;
     }

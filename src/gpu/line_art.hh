@@ -14,6 +14,7 @@
 #include <memory>
 #include <vector>
 
+#include "anim/layer_pick.hh"
 #include "data/raster.hh"
 
 namespace oanim {
@@ -49,9 +50,10 @@ struct LineArtArea {
 
 /* The Line Art layers' lines as walls in `painted`'s pixels (`ps` layer units each), shown layers only; `own` stands for
  * `painted`'s own picture (as it was before the stroke) when it is raster line art itself (a vector layer's own lines
- * never wall in its own). Null when there are none. */
+ * never wall in its own). They reach as far as the lines do; where that is too many pixels, those round `middle` (a place
+ * in the document). Null when there are none. */
 std::shared_ptr<const LineArtWalls> line_art_walls(const Document &doc, const Layer &painted, const RasterImage &own,
-                                                   float ps);
+                                                   float ps, float2 middle = float2(0.0f, 0.0f));
 
 /* The shown Line Art layers whose lines wall in `painted`'s strokes (a vector layer's own left out of its own). */
 std::vector<const Layer *> line_art_sources(const Document &doc, const Layer &painted);
@@ -59,16 +61,29 @@ std::vector<const Layer *> line_art_sources(const Document &doc, const Layer &pa
 /* A vector Line Art layer's drawing as shown, its lines' walls. */
 VectorDrawing line_art_drawing(const Document &doc, const Layer &l);
 
+/* Where Joint Patches hide a vector Line Art layer's line: no wall there, as none shows. `mark`: what it goes by (0: none
+ * hides any). */
+struct LineArtCuts {
+  LineCutter::Joint joint;
+  Transform2D to_document;
+  uint64_t mark = 0;
+};
+/* Those of `l`'s patches to others of `sources`: with a piece that is no wall itself its line walls whole, or nothing would
+ * close the area there. */
+LineArtCuts line_art_cuts(const Document &doc, const Layer &l, const std::vector<const Layer *> &sources);
+
 /* One of those layers' lines as walls in document pixels `ps` across (the Magic Wand's, which has no layer to be in the
- * pixels of). */
-void line_art_layer_walls(LineArtWalls &walls, const Document &doc, const Layer &l, float ps);
+ * pixels of), among `sources`. */
+void line_art_layer_walls(LineArtWalls &walls, const Document &doc, const Layer &l, float ps,
+                          const std::vector<const Layer *> &sources);
 
 /* A picture's or a drawing's (line_art_drawing's) lines as walls, `to_its` taking the window's pixels to the picture's, and
  * the drawing's space to the window's pixels. */
 void line_art_picture_walls(LineArtWalls &walls, const RasterImage &picture, const Transform2D &to_its);
-void line_art_drawing_walls(LineArtWalls &walls, const VectorDrawing &drawing, const Transform2D &to_its);
+void line_art_drawing_walls(LineArtWalls &walls, const VectorDrawing &drawing, const Transform2D &to_its,
+                            const LineArtCuts &cuts);
 
-/* The area a stroke starting at pixel (x, y) stays inside. Null when it starts outside the window, or on a line with
+/* The area a stroke starting at pixel (x, y) stays inside. Null when it starts on a line with
  * no open pixel within 3 of it (it paints as it would without). */
 std::shared_ptr<const LineArtArea> line_art_area(const LineArtWalls &walls, int64_t x, int64_t y);
 

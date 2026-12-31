@@ -16,6 +16,7 @@
  * Recording runs before every undo step, before the frame changes, and before saving, so
  * edits always land on the frame they were made at. */
 
+#include <algorithm>
 #include <functional>
 #include <optional>
 #include <map>
@@ -54,6 +55,9 @@ void animation_evaluate(Document &doc, int frame);
 /* The frame shown worked out again after keys on it changed, with the edits there not keyed yet (Auto Keying off) left as
  * they are: keying one of them, or retiming a key, isn't going to another frame. */
 void animation_evaluate_kept(Document &doc);
+/* The edits not keyed (Auto Keying off) that `before` had on the frame shown, the same one, put back into `doc`, which went to
+ * another frame and back meanwhile: each where its keys are as they were. */
+void animation_unkeyed_take(Document &doc, const Document &before);
 /* Whether two copies of a layer (not its children) differ in what belongs to a frame: its keys on any timeline, its
  * setup and unkeyed values, its drawing's points, handles and shapes, its pixels. Not in its name, its settings, its
  * looks or what is selected. Both as they were just recorded. */
@@ -273,8 +277,9 @@ struct ActionBonesInside {
  * layers it moves with its own bones (what their own actions do apart). */
 void action_bone_actions_add_at(const Layer &owner, int frame, std::vector<Bone> &bones, bool on_path,
                                 const std::vector<ActionBonesInside> &inside = {}, const std::string &edited = {});
-/* What they add to the position (its Transform) of `owner`'s bone `i` on `frame`, from its layer's keys there. */
-float2 bone_actions_move_at(const Layer &owner, size_t i, int frame);
+/* What they and those of the bone layers around it add to the position (its Transform) of `owner`'s bone `i` on `frame`,
+ * from the layers' keys there. */
+float2 bone_actions_move_at(const Document &doc, const Layer &owner, size_t i, int frame);
 /* --- Fix actions that follow bones (BoneFix, data/layer.hh: the Bone Actions tab's Fix Actions). One is an ordinary action
  * while edited (its bones keyed and moved in it, the action bone actions playing under it from where they are); on the
  * mainline it plays after the action bone actions, never moving the bones it follows or an action
@@ -513,6 +518,15 @@ bool layer_color_keys_make(Layer &layer, const std::string &path);
  * already. Returns how many bones were keyed. */
 int layer_ik_shown_keys(Layer &layer, const Layer &shown, int frame, const std::function<bool(const void *)> &keyed,
                         const KeyType *type = nullptr);
+/* The poses keyed in the document as the pinned chains of `layers` show on them, taken before keys are put on the frame shown,
+ * and put back once they are (null: nothing to keep): a chain without a key there is held by IK between its keys, and
+ * would show otherwise on the poses it isn't keyed on, or that the bones it hangs from have. */
+class IKPosesKeep;
+std::shared_ptr<IKPosesKeep> ik_poses_before_keys(const Document &doc, const std::vector<Layer *> &layers);
+/* The frame shown itself first (before ik_ways_hold, which reads the chain there): a fix that follows a bone IK turned plays by
+ * its key from then on. */
+void ik_frame_hold(Document &doc, IKPosesKeep *was);
+void ik_poses_hold(Document &doc, IKPosesKeep *was);
 /* Keys every channel of the layer at `frame` with its current value (I). Returns
  * how many keys were set. */
 int layer_insert_keys(Layer &layer, int frame);
@@ -573,6 +587,22 @@ void auto_freeze_hold(Document &doc, Layer &layer, Channel<float> &ch, int frame
 std::vector<int> layer_key_frames(const Layer &layer);
 /* Whether any of them plays keys over from there on (a Cycle). */
 bool layer_keys_loop(const Layer &layer);
+/* Where the timeline being edited plays keys over, each once. */
+std::vector<PlayedOver> document_played_over(const Document &doc);
+/* While one lives the timeline shows `frame` as its Cycle keys there are arrived at: on its own frame such a key shows where
+ * it starts over from already, and what it holds itself only the frames before it do. */
+class CyclesLanding {
+ public:
+  CyclesLanding(Document &doc, int frame);
+  ~CyclesLanding();
+  CyclesLanding(const CyclesLanding &) = delete;
+  CyclesLanding &operator=(const CyclesLanding &) = delete;
+
+ private:
+  Document &doc_;
+  int frame_;
+  std::vector<std::pair<bool, int>> were_;
+};
 /* Whether any of the layer's channels has a key (cheaper than layer_key_frames). */
 bool layer_has_keys(const Layer &layer);
 
@@ -654,11 +684,15 @@ struct KeyFilter {
   /* With picked_bones_only: a layer none of whose bones is picked passes all of them, and pinned channels pass always (the
    * rows of a locked timeline, which lists every bone then). */
   bool picked_bones_or_all = false;
+  /* The Summary's, with channels pinned: the layers listed for their pins alone, of which only the pinned channels pass. Set
+   * (empty too), pinned channels pass picked_bones_only in every layer, having rows of their own. */
+  std::shared_ptr<const std::set<uint64_t>> pins_of;
   /* Only these channels (what the timeline's Summary sums up). */
   std::shared_ptr<const std::set<const void *>> channels;
   bool everything() const
   {
-    return kinds == KEY_ALL && !selected_only && path.empty() && !pinned_only && !picked_bones_only && !channels;
+    return kinds == KEY_ALL && !selected_only && path.empty() && !pinned_only && !picked_bones_only && !pins_of &&
+           !channels;
   }
 };
 /* The kind of channel a path names (see ChannelRef). */
@@ -832,6 +866,14 @@ std::string timeline_edited_name(const Document &doc);
 constexpr int KEY_FRAME_LAST = 1048574;
 /* A layer or a bone's skin scaled under this is flat: what shows in it says nothing about where it rests. */
 constexpr float SQUASHED_FLAT = 1e-5f;
+/* Whether `m` lays things flat, one way or both: the least it stretches tells, as edge-on between two keys is rarely exactly
+ * 0 wide, and a share of the most too, for what is large. */
+inline bool squashed_flat(const Transform2D &m)
+{
+  return !(m.least_scale() >= SQUASHED_FLAT * std::max(1.0f, 0.1f * m.most_scale()));
+}
+/* That artwork of `name`'s can't be changed on the frame shown, as it lies flat there. */
+std::string squashed_flat_text(const Document &doc, const std::string &name);
 int keys_duplicate_offset(const std::vector<Layer *> &layers, int offset);
 void layers_duplicate_selected_keys(const Document &doc, const std::vector<Layer *> &layers, int offset);
 /* Neighbouring keyed frames (a, b) across which nothing changes: every channel keyed at either

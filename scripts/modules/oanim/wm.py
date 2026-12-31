@@ -492,10 +492,10 @@ def properties_panel_click(tab, title, open, default_open=True):
     _oanim.properties_panel_click(tab, title, bool(default_open), bool(open))
 
 
-def layer_eyedropper_pick(layer):
+def layer_eyedropper_pick(layer, shift=False):
     """Click a layer (a Layer or its id) while a layer eyedropper is on, as a Layers editor row is: the one
-    mask.pick starts, say. Whether one was on."""
-    return _oanim.layer_eyedropper_pick(int(getattr(layer, "id", layer)))
+    mask.pick starts, say. `shift` held, a mask's stays out for another layer. Whether one was on."""
+    return _oanim.layer_eyedropper_pick(int(getattr(layer, "id", layer)), bool(shift))
 
 
 def set_overlay(name, on=True):

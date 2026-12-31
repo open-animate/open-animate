@@ -246,7 +246,7 @@ assert grp.parent == grig and inner.parent == grp
 oanim.data.layers.active = inner
 assert oanim.ops.layer.parent_bone_set(bone="other", deform="LAYER") == {'FINISHED'}  # its own, to be overridden
 oanim.data.layers.active = grp
-assert oanim.ops.layer.parent_bone_set(bone="arm") == {'FINISHED'}
+assert oanim.ops.layer.parent_bone_set(bone="arm", deform="LAYER") == {'FINISHED'}
 assert inner.parent_bone_group == grp.name and grp.parent_bone_group == ""
 doc.frame_current = 10
 grig.bone_set("arm", angle=1.5707963)

@@ -1510,6 +1510,15 @@ UI_COLOR(BoneCurve, "bone.curve",
 UI_COLOR(BoneCurveHandleOff, "bone.curve_handle_off",
          "A handle not under the pointer.",
          "#2A2A2A", "#2A2A2A")
+UI_COLOR(BoneKeptBody, "bone.kept_body",
+         "While Head or Tail is changed: the part of the bone that takes the stretch.",
+         "#FFFFFF", "#FFFFFF")
+UI_COLOR(BoneKeptHead, "bone.kept_head",
+         "While Head or Tail is changed: the part by the head that keeps its size.",
+         "#35A3A5", "#35A3A5")
+UI_COLOR(BoneKeptTail, "bone.kept_tail",
+         "While Head or Tail is changed: the part by the tail that keeps its size.",
+         "#E0953A", "#E0953A")
 UI_COLOR(IkEnd, "ik.end",
          "IK ends.",
          "#EF9F27", "#EF9F27")

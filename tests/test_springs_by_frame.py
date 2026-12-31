@@ -200,4 +200,23 @@ doc.frame_current = 0
 assert ops.armature.dynamics_bake() == {'FINISHED'}
 assert max(math.dist(driven[f], hair(f)) for f in range(1, 41)) < 2e-3, "baked"
 
+# A driver that reads the frame itself, on what else turns the springing bone: baked as that is on each frame, not on the one shown.
+scene(follow=False)
+doc.frame_end = 40
+constraint("Tuft", "Hair", "COPY_ROTATION")
+layers["Tuft"].bone_constraint_set("Hair", 1, target="Arm")
+for frame, angle in ((10, 1.0), (20, 0.0), (30, 0.8)):
+    doc.frame_current = frame
+    layers["Tuft"].bone_set("Arm", angle=angle)
+driver("Tuft", 'bones["Hair"].constraints[1].influence', "frame / 40")
+for shown in (0, 25):
+    doc.frame_current = 0
+    was = {f: hair(f) for f in range(1, 41)}
+    layers.active = layers["Tuft"]
+    doc.frame_current = shown
+    assert ops.armature.dynamics_bake() == {'FINISHED'}
+    apart = {f: round(math.dist(was[f], hair(f)), 4) for f in was}
+    assert max(apart.values()) < 5e-3, ("baked on frame %d" % shown, max(apart.values()), apart)
+    assert ops.ed.undo() == {'FINISHED'}
+
 print("springs by frame ok")

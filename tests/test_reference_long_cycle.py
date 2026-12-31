@@ -23,16 +23,18 @@ def only(name):
     named(name).selected = True
 
 
-def scene(points, end, frames=False):
-    """Art, a ring, moving as it goes (not frame by frame), and Copy, its live copy, half its points in a Cycle from frame 50."""
+def scene(points, end, frames=False, rests=False):
+    """Art, a ring, moving as it goes (not frame by frame), and Copy, its live copy, half its points in a Cycle from frame 50 (`rests`:
+    from 1000, one that adds nothing for 900 frames each time round, then moves to and fro)."""
     assert ops.wm.read_homefile(confirmed="1") == DONE
     doc.auto_key, doc.auto_freeze_keys, doc.frame_end = True, False, end
 
     def move(name, frame, wide, high=1.):
         doc.frame_current = frame
         only(name)
+        layer = named(name)
         for i in range(0, points, 2):
-            named(name).set_point(i, (wide * math.cos(i * math.tau / points), high * math.sin(i * math.tau / points)))
+            layer.set_point(i, (wide * math.cos(i * math.tau / points), high * math.sin(i * math.tau / points)))
 
     def new_keys(interp):
         ops.anim.keys_deselect_all()
@@ -54,11 +56,13 @@ def scene(points, end, frames=False):
     assert ops.layer.reference_set(edit_points="1") == DONE
     new_keys("LINEAR")
     # (At an even speed: few keys a time round, whose first peak alone was found at each look along the animation.)
-    for frame in (10, 20, 40):
-        move("Copy", frame, 1.5 + .01 * frame)
-    move("Copy", 50, 2.)
+    # (`rests`: moved away first where it is to be as Art is, for every point to have a key.)
+    ends = 1000 if rests else 50
+    for frame, wide in (((900, 3.), *((f, 4. if f % 4 else 3.4) for f in range(900, 1000, 2)), (1000, 3.), (1000, 3.4)) if rests else
+                        ((10, 1.6), (20, 1.7), (40, 1.9), (50, 2.))):
+        move("Copy", frame, wide)
     ops.anim.keys_deselect_all()
-    assert ops.anim.keys_select(layers=str(named("Copy").id), frame_start="50", frame_end="50") == DONE
+    assert ops.anim.keys_select(layers=str(named("Copy").id), frame_start=str(ends), frame_end=str(ends)) == DONE
     assert ops.anim.keys_interpolation_set(interp="CYCLE") == DONE
     doc.frame_current = 0
     only("Copy")
@@ -126,6 +130,16 @@ assert "to frame 1250 of 6000" in text and "slow" in text, text
 assert wm.banner_report()[1] == "WARNING", wm.banner_report()
 off = max(math.dist(p, q) for a, b in zip(was, film(frames)) for p, q in zip(a, b))
 assert off < 2e-3, off
+
+# --- So many keys a time round that not one more fits, and a rest as each begins: found as it moves again, and said -------------
+scene(400, 6000, rests=True)
+frames = [0, 100, 910, 1000, 1400, 1900, 1910]
+was = film(frames)
+broken()
+kind, text = wm.banner_report()[1], wm.banner_report()[3]
+off = {f: max(math.dist(p, q) for p, q in zip(a, b)) for f, a, b in zip(frames, was, film(frames))}
+assert all(off[f] < 2e-3 for f in frames if f <= 1900) and off[1910] > .3, off
+assert kind == "WARNING", wm.banner_report()
 
 # --- Frame by frame its drawings take turns, which costs nothing: to the end ------------------------------------------
 scene(400, 6000, frames=True)

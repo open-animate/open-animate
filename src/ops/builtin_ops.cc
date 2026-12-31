@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <utility>
 
 #include <SDL3/SDL_stdinc.h>
 
@@ -107,6 +108,26 @@ void waiting_edits_push(Context &C)
   if (color_picker_changed()) {
     C.undo->push("Color", *C.document);
     color_picker_stepped();
+  }
+}
+
+void picked_color_frame_left(Context &C)
+{
+  if (!C.undo || !C.document || !color_picker_changed()) {
+    return;
+  }
+  Document &doc = *C.document;
+  if (doc.evaluated_frame == FRAME_NONE || doc.evaluated_frame == doc.frame_current) {
+    return;
+  }
+  const int to = std::exchange(doc.frame_current, doc.evaluated_frame);
+  const int steps = undo_steps_made();
+  C.undo->push("Color", doc);
+  doc.frame_current = to;
+  /* (None made: a colour the document has no part in, a theme's or the pen's, whose edit goes on.) */
+  if (undo_steps_made() != steps) {
+    color_picker_stepped();
+    color_picker_begin_again();
   }
 }
 
@@ -250,7 +271,11 @@ static void playback_operators_register()
           return OpStatus::Finished;
         }
         int first = 0, last = 0;
-        if (!motion_path_range(doc, motion_path_targets(C), first, last) || last <= first) {
+        std::vector<MotionPathTarget> targets = motion_path_targets(C);
+        if (targets.empty()) {
+          targets = motion_path_slider_targets(doc);
+        }
+        if (!motion_path_range(doc, targets, first, last) || last <= first) {
           report(ReportType::Warning, "No range to play: select something with keys around this frame");
           return OpStatus::Cancelled;
         }

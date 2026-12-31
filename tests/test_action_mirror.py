@@ -325,3 +325,68 @@ assert ops.armature.symmetrize(positions="0") == {'FINISHED'}
 assert next(b for b in rig.bones if b["name"] == "Turn_R")["head"] == moved, "left where it was"
 assert sorted(actions(rig)) == ["Turn_L", "Turn_R"], actions(rig)
 assert ops.armature.symmetrize(positions="0", action_bone_actions="0") == {'CANCELLED'}, "nothing to do"
+
+# --- Two layers of one name on each side, and an open line's ends ----------------------------------------------------
+ops.wm.read_homefile(confirmed="1")
+doc, layers = oanim.data.document, oanim.data.layers
+doc.auto_key = True
+ops.layer.new_bone()
+rig = layers.active
+ops.armature.bone_add(name="Turn_L", head_x="0.5", head_y="1.5", tail_x="1.0", tail_y="1.5")
+rig.bone_set("Turn_L", strength=0.0)
+LID = [(0.2, 0.0), (0.5, 0.4), (0.8, 0.0)]
+
+
+def lid(name, side):
+    l = drawing(name, [(x * side, y) for x, y in LID], rig)
+    l.move_handle(0, 0, "OUT", (0.15 * side, 0.2))
+    l.move_handle(0, 1, "OUT", (0.65 * side, 0.4))
+    l.move_handle(0, 1, "IN", (0.35 * side, 0.4))
+    l.move_handle(0, 2, "IN", (0.85 * side, 0.2))
+    return l.id
+
+
+def by_id(i):
+    return next(l for l in layers.all() if l.id == i)
+
+
+# The older of the two, which the action does nothing to, is under the one it moves, on both sides.
+old_l, old_r = lid("Lid_L", 1), lid("Lid_R", -1)
+new_l, new_r = lid("Lid_L", 1), lid("Lid_R", -1)
+order = [l.id for l in layers.all()]
+assert (order.index(new_l) < order.index(old_l)) == (order.index(new_r) < order.index(old_r)), order
+layers.active = rig
+rig.select_bone("Turn_L")
+assert ops.anim.action_new(name="Turn_L", action_bone="1") == {'FINISHED'}
+doc.frame_current = 10
+rig.bone_set("Turn_L", angle=next(b for b in rig.bones if b["name"] == "Turn_L")["setup_angle"] + TURN)
+moving = by_id(new_l)
+layers.active = moving
+moving.set_point(1, (0.5, -0.1))
+moving.move_handle(0, 0, "OUT", (0.4, -0.1))
+moving.move_handle(0, 2, "IN", (0.6, -0.15))
+doc.frame_current = 0
+doc.action = ""
+layers.active = rig
+rig.select_bone("Turn_L")
+assert ops.armature.symmetrize() == {'FINISHED'}
+
+
+def shown_in(i, action):
+    doc.action = action
+    doc.frame_current = 10
+    shape = bezier(by_id(i))
+    doc.frame_current = 0
+    doc.action = ""
+    return shape
+
+
+def flip(shape):
+    return [(-x, y) for x, y in shape]
+
+
+still = bezier(by_id(new_r))
+assert apart(shown_in(new_r, "Turn_R"), still) > 0.1, "the other side's keys aren't wiped by the layer sharing its name"
+assert apart(shown_in(old_r, "Turn_R"), still) < 1e-3, "and the one that doesn't move stays"
+d = apart(flip(shown_in(new_l, "Turn_L")), shown_in(new_r, "Turn_R"))
+assert d < 1e-3, ("an open line's end handles are mirrored too", d)

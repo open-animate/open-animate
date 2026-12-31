@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.28)
 # on the macOS they were made for or newer.
 set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Oldest macOS the app runs on")
 
-project(OpenAnimate VERSION 0.1.1 LANGUAGES C CXX)
+project(OpenAnimate VERSION 0.2.0 LANGUAGES C CXX)
 # What a test build is of its version: "Alpha 1", "Beta 1" or "Release Candidate 1", and so on. Empty for the release.
 set(OANIM_VERSION_LABEL "")
 if(APPLE)
@@ -47,6 +47,7 @@ set(OANIM_SOURCES
   src/anim/switch.cc
   src/anim/bone_family.cc
   src/anim/layer_pick.cc
+  src/anim/joint_patch.cc
   src/anim/dynamics.cc
   src/anim/sculpt.cc
   src/anim/timing_curve.cc
@@ -589,6 +590,138 @@ add_test(NAME ik_keep_angle_body_moved
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_ik_keep_angle_body_moved.py)
 add_test(NAME duplicate_connected
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_duplicate_connected.py)
+add_test(NAME added_line_stamps_kept
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_added_line_stamps_kept.py)
+add_test(NAME cycle_new_points
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_cycle_new_points.py)
+add_test(NAME shape_joins_followed
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_shape_joins_followed.py)
+add_test(NAME edit_picked_ends
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_edit_picked_ends.py)
+add_test(NAME pinned_leg_cycle
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_pinned_leg_cycle.py)
+add_test(NAME keep_animation_cycle
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_keep_animation_cycle.py)
+add_test(NAME locked_artwork
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_locked_artwork.py)
+add_test(NAME edit_frame_zero_line_art
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_edit_frame_zero_line_art.py)
+add_test(NAME bake_looping_keys
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_bake_looping_keys.py)
+add_test(NAME snap_two_bone_layers
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_snap_two_bone_layers.py)
+add_test(NAME copy_of_flat_original
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_copy_of_flat_original.py)
+add_test(NAME path_key_picks_kept
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_path_key_picks_kept.py)
+add_test(NAME pinned_posed_on_0
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_pinned_posed_on_0.py)
+add_test(NAME insert_key_looping_chain
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_insert_key_looping_chain.py)
+add_test(NAME pinned_arm_moved_from_shown
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_pinned_arm_moved_from_shown.py)
+add_test(NAME new_points_key_nothing
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_new_points_key_nothing.py)
+add_test(NAME shape_splits_followed
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_shape_splits_followed.py)
+add_test(NAME link_keys_where_read
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_link_keys_where_read.py)
+add_test(NAME insert_key_bone_size
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_insert_key_bone_size.py)
+add_test(NAME on_path_inner_bones
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_on_path_inner_bones.py)
+add_test(NAME driven_copy_look
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_driven_copy_look.py)
+add_test(NAME insert_key_pinned_arm
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_insert_key_pinned_arm.py)
+add_test(NAME pinned_arm_hand_hung
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_pinned_arm_hand_hung.py)
+add_test(NAME locked_made_anew
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_locked_made_anew.py)
+add_test(NAME live_copy_first_key
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_live_copy_first_key.py)
+add_test(NAME split_sub_shapes
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_split_sub_shapes.py)
+add_test(NAME flat_points_stay
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_flat_points_stay.py)
+add_test(NAME pinned_leg_all_cycle
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_pinned_leg_all_cycle.py)
+add_test(NAME edits_by_a_hair
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_edits_by_a_hair.py)
+add_test(NAME mirror_locked_side
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_mirror_locked_side.py)
+add_test(NAME locked_paths
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_locked_paths.py)
+add_test(NAME join_fills_sub_shapes
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_join_fills_sub_shapes.py)
+add_test(NAME split_hole_moves
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_split_hole_moves.py)
+add_test(NAME subdivide_hung_child
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_subdivide_hung_child.py)
+add_test(NAME only_bones_hung
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_only_bones_hung.py)
+add_test(NAME bone_follow_children_stay
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_bone_follow_children_stay.py)
+add_test(NAME bone_follow_hung
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_bone_follow_hung.py)
+add_test(NAME pinned_hand_no_rotation
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_pinned_hand_no_rotation.py)
+add_test(NAME pinned_hand_constrained
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_pinned_hand_constrained.py)
+add_test(NAME fix_replace_pinned_key
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_fix_replace_pinned_key.py)
+add_test(NAME fix_replace_pinned_turn
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_fix_replace_pinned_turn.py)
+add_test(NAME color_keys_under_action
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_color_keys_under_action.py)
+add_test(NAME color_keys_edit_frame_zero
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_color_keys_edit_frame_zero.py)
+add_test(NAME color_keys_mirror_timeline
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_color_keys_mirror_timeline.py)
+add_test(NAME copy_recolor_under_action
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_copy_recolor_under_action.py)
+add_test(NAME push_recolor_keyed
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_push_recolor_keyed.py)
+add_test(NAME joint_patch_copies
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_joint_patch_copies.py)
+add_test(NAME joint_patch_symmetrize
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_joint_patch_symmetrize.py)
+add_test(NAME joint_patch_live_copy
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_joint_patch_live_copy.py)
+add_test(NAME joint_patch_shape_bone
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_joint_patch_shape_bone.py)
+add_test(NAME action_mirror_joint_patch
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_action_mirror_joint_patch.py)
+add_test(NAME joint_patch_sized
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_joint_patch_sized.py)
+add_test(NAME pinned_forearm_limit
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_pinned_forearm_limit.py)
+add_test(NAME pinned_forearm_limit_under
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_pinned_forearm_limit_under.py)
+add_test(NAME symmetrize_two_fixes
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_symmetrize_two_fixes.py)
+add_test(NAME fix_replace_pinned_sized
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_fix_replace_pinned_sized.py)
+add_test(NAME fix_replace_path_key
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_fix_replace_path_key.py)
+add_test(NAME picker_frame_left
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_picker_frame_left.py)
+add_test(NAME number_given_up
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_number_given_up.py)
+add_test(NAME joint_patch_drawn
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_joint_patch_drawn.py)
+add_test(NAME joint_patch_export
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_joint_patch_export.py)
+add_test(NAME joint_patch_line_art
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_joint_patch_line_art.py)
+add_test(NAME symmetrize_other_sides
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_symmetrize_other_sides.py)
+add_test(NAME mask_rows_picked
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_mask_rows_picked.py)
+add_test(NAME rest_pose_ends
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_rest_pose_ends.py)
+add_test(NAME masks_after_changes
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_masks_after_changes.py)
 add_test(NAME cut_keeps_align
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_cut_keeps_align.py)
 add_test(NAME window_knife_bent
@@ -753,6 +886,8 @@ add_test(NAME resolution_link
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_resolution_link.py)
 add_test(NAME flip_name
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_flip_name.py)
+add_test(NAME symmetrize_by_folder
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_symmetrize_by_folder.py)
 add_test(NAME symmetrize_by_side
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_symmetrize_by_side.py)
 add_test(NAME symmetrize_uneven_hung
@@ -942,6 +1077,14 @@ add_test(NAME zoom_images_reused
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_zoom_images_reused.py)
 add_test(NAME mask_kinds
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_mask_kinds.py)
+add_test(NAME cut_tucked_under
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_cut_tucked_under.py)
+add_test(NAME alpha_mask_parts
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_alpha_mask_parts.py)
+add_test(NAME group_picture_updates
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_group_picture_updates.py)
+add_test(NAME clip_to_layers
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_clip_to_layers.py)
 add_test(NAME clip_to_below
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_clip_to_below.py)
 add_test(NAME mask_eye
@@ -954,6 +1097,8 @@ add_test(NAME mirror
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_mirror.py)
 add_test(NAME mask_cuts
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_mask_cuts.py)
+add_test(NAME joint_patch
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_joint_patch.py)
 add_test(NAME mask_lines_sliced
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_mask_lines_sliced.py)
 add_test(NAME handles
@@ -1020,6 +1165,10 @@ add_test(NAME look_at
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_look_at.py)
 add_test(NAME live_dynamics
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_live_dynamics.py)
+add_test(NAME push_bone
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_push_bone.py)
+add_test(NAME only_bones_deforms
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_only_bones_deforms.py)
 add_test(NAME timeline_unlisted_keys
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_timeline_unlisted_keys.py)
 add_test(NAME timeline_pins
@@ -1164,6 +1313,8 @@ add_test(NAME motion_path_tool
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_motion_path_tool.py)
 add_test(NAME key_header_path
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_key_header_path.py)
+add_test(NAME pin_scale_shown
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_pin_scale_shown.py)
 add_test(NAME pin_bones
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_pin_bones.py)
 add_test(NAME controller_knob
@@ -1276,10 +1427,18 @@ add_test(NAME children_put_back
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_children_put_back.py)
 add_test(NAME bone_stretch
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_bone_stretch.py)
+add_test(NAME inherit_stretch
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_inherit_stretch.py)
 add_test(NAME unkeyed_edits_stay
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_unkeyed_edits_stay.py)
 add_test(NAME unkeyed_size_stays
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_unkeyed_size_stays.py)
+add_test(NAME bone_head_tail
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_bone_head_tail.py)
+add_test(NAME joint_patch_outline
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_joint_patch_outline.py)
+add_test(NAME parent_bone_any_frame
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_parent_bone_any_frame.py)
 add_test(NAME bone_group_deform
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_bone_group_deform.py)
 add_test(NAME deform_handle_drag_corner
@@ -1420,6 +1579,10 @@ add_test(NAME stretch_sync
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_stretch_sync.py)
 add_test(NAME stretch_pick_hidden_path
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_stretch_pick_hidden_path.py)
+add_test(NAME motion_path_tool_toggle
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_motion_path_tool_toggle.py)
+add_test(NAME window_slider_pick
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_window_slider_pick.py)
 add_test(NAME stretch_pick_any_row
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_stretch_pick_any_row.py)
 add_test(NAME motion_path_pupil_offsets
@@ -1586,6 +1749,8 @@ add_test(NAME envelope_seamless
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_envelope_seamless.py)
 add_test(NAME envelope_methods
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_envelope_methods.py)
+add_test(NAME envelope_even_spacing
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_envelope_even_spacing.py)
 add_test(NAME envelope_blended_line
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_envelope_blended_line.py)
 add_test(NAME round_line_seen_width
@@ -2128,6 +2293,8 @@ add_test(NAME symmetrize_settings
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_symmetrize_settings.py)
 add_test(NAME symmetrize_match
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_symmetrize_match.py)
+add_test(NAME symmetrize_patches
+  COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_symmetrize_patches.py)
 add_test(NAME workspace_rename
   COMMAND OpenAnimate --background --python ${CMAKE_SOURCE_DIR}/tests/test_workspace_rename.py)
 add_test(NAME workspaces

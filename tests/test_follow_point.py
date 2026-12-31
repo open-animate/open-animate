@@ -248,7 +248,7 @@ carried_group = new_group("CarriedGroup", carried_art)
 for layer in (carried_cage, carried_group):
     layers.active = layer
     assert ops.layer.move_to_group(group=str(carrier.id)) == {'FINISHED'}
-    assert ops.layer.parent_bone_set(bone="turn") == {'FINISHED'}
+    assert ops.layer.parent_bone_set(bone="turn", deform="LAYER" if layer is carried_group else "CURVE") == {'FINISHED'}
 carried_deform = add_deform(carried_group, carried_cage)
 follow(carrier, "free", carried_group, carried_deform)
 assert constraint(carrier, "free")["follow_error"] == "", constraint(carrier, "free")

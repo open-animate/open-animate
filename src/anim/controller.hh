@@ -73,6 +73,9 @@ inline bool bone_is_point(const Bone &bone)
 {
   return bone.type == BoneType::Pin || bone.type == BoneType::Controller2D;
 }
+/* A controller that is only a slider: sides across or sides up and down, not both, its knob kept in the box, so it only
+ * ever goes along that line. */
+bool controller_is_slider(const Bone &bone);
 /* 0 X, 1 Y. */
 inline int controller_side_axis(int side)
 {

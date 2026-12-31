@@ -222,6 +222,32 @@ mainline()
 knob(9.0, 24.0)
 assert close(turn(), 0.8, 0.01), ("and it plays so", turn())
 
+# --- Past its own last key, with the fix's line going on, a bone follows the main actions again --------------------------
+assert ops.anim.action_set(name=fix) == {'FINISHED'}
+doc.frame_current = 13
+assert close(turn("leg"), 0.3, 0.01), turn("leg")
+turned("leg", 0.8)
+linear()
+for frame, want in ((13, 0.8), (19, 0.95), (25, 1.1)):
+    doc.frame_current = frame
+    assert close(turn("leg"), want, 0.01), ("the leg past its key", frame, turn("leg"), want)
+fresh().keyframe_delete('bones["leg"].angle', 13)
+settle()
+
+# --- A line cut right after one of its points is moved there: the new point is on it, and stays --------------------------
+doc.frame_current = 13
+layers.active = face_now()
+face_now().set_point(2, (2.0, 3.5))
+face_now().select_points([0], select=False)
+face_now().select_points([1, 2])
+assert ops.mesh.subdivide() == {'FINISHED'} and face_now().point_count == 4
+cut = point(3)
+settle()
+assert close(point(3), cut) and close(cut[1], 1.75, 0.3) and close(point(2)[1], 3.5), ("the new point", cut, point(3), point(2))
+assert ops.ed.undo() == {'FINISHED'} and face_now().point_count == 3
+layers.active = fresh()
+mainline()
+
 # --- Auto-Freeze Keys: another pose of the layer shows what it did -------------------------------------------------------
 assert ops.anim.action_set(name=fix) == {'FINISHED'}
 doc.auto_freeze_keys = True

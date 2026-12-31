@@ -59,7 +59,7 @@ doc.path_all = True
 doc.frame_end = 10
 assert not doc.motion_paths
 assert ops.wm.tool_motion_path() == {'FINISHED'}
-assert doc.motion_paths, "the Motion Path tool shows the paths it edits"
+assert not doc.motion_paths and oanim.wm.motion_paths(), "the Motion Path tool shows the paths it edits by itself"
 label = art.name + " point 0"
 pid = str(art.point_ids[0])
 on = dict(layer=str(art.id), point=pid)
@@ -101,6 +101,7 @@ assert p["own_motion"] and close(at(p, 10), (3.5, 2.0)), ("a key handle picked: 
 assert ops.anim.motion_path_select(frame="10", **on) == {'FINISHED'}
 
 # --- Outside the tool: only looked at, the real path, the key still picked -------------------------------------
+doc.motion_paths = True  # (shown with any tool)
 ops.wm.tool_select()
 p = path(label)
 assert not p["own_motion"], "nothing is edited outside the tool"

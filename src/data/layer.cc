@@ -415,7 +415,7 @@ LayerMask mask_card_flatten(const LayerMask &card)
 
 std::string mask_card_name(const LayerMask &card, int index)
 {
-  return card.name.empty() ? "Mask " + std::to_string(index + 1) : card.name;
+  return !card.name.empty() ? card.name : card.follow_order ? "Clip to Layers" : "Mask " + std::to_string(index + 1);
 }
 
 std::vector<uint64_t> mask_card_layers(const LayerMask &card)

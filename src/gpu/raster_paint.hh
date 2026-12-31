@@ -69,7 +69,7 @@ void raster_stroke_selection(RasterStroke &stroke, const Document &doc, const La
 /* After raster_stroke_begin, with Stay Inside Line Art on (`inside`): the Line Art layers' lines as its walls. */
 void raster_stroke_line_art(RasterStroke &stroke, const Document &doc, const Layer &layer, bool inside);
 /* After raster_stroke_begin, for a brush that mixes with Sample All Layers: what every shown layer shows, on the layer's
- * pixels over the camera's frame (a quarter wider each way), its colours taken up from that (raster_layers_seen). */
+ * pixels over the camera's frame (paint_window), its colours taken up from that (raster_layers_seen). */
 void raster_stroke_sample(RasterStroke &stroke, const Document &doc, const Layer &layer, const BrushSettings &brush,
                           bool gpu);
 /* After the others above: with the layer's Mirror X on, the stroke is painted mirrored across the layer's vertical axis
@@ -82,8 +82,18 @@ void raster_stroke_mirror(RasterStroke &stroke, const Layer &layer);
  * does. Returns whether the layer changed. */
 bool raster_stroke_paint_mirrored(RasterStroke &stroke, Layer &layer,
                                   const std::function<bool(RasterStroke &, Layer &)> &paint);
+/* The pixels looked at for a stroke, a fill or a selection (`to_pixels` from the document): the document's frame and the
+ * camera's, a quarter wider each way; at most `most` across and PAINT_WINDOW_MOST in all, first the camera's alone, then
+ * no wider than it is, then as many as fit round its middle. False where nothing can be seen. */
+struct PaintWindow {
+  int64_t x0 = 0, y0 = 0;
+  int w = 0, h = 0;
+};
+constexpr int64_t PAINT_WINDOW_MOST = int64_t(8192) * 4608;
+bool paint_window(const Document &doc, const Transform2D &to_pixels, int64_t most, PaintWindow *r_window);
+
 /* What the document's shown layers show, on `painted`'s pixels (its picture `own` in its place) over the camera's frame
- * a quarter wider each way, and `own` beyond it: rendered on the GPU (with `gpu`, when it renders), or else its raster
+ * (paint_window), and `own` beyond it: rendered on the GPU (with `gpu`, when it renders), or else its raster
  * layers laid over each other at their opacities. */
 std::shared_ptr<const RasterImage> raster_layers_seen(const Document &doc, const Layer &painted, const RasterImage &own,
                                                       bool gpu);
@@ -199,9 +209,10 @@ struct TracedStream {
 };
 
 /* All of that as a stroke with `brush` begins, for a brush's paper placed on the document's frame (`inside_line_art`: Stay
- * Inside Line Art). */
+ * Inside Line Art). `shown`: the document as it shows on the frame it is drawn for, where that isn't `doc`: its line art
+ * and what the brush samples are read there. */
 void raster_stroke_start(RasterStroke &stroke, const Document &doc, const Layer &layer, const BrushSettings &brush,
-                         bool erase, bool inside_line_art, bool gpu);
+                         bool erase, bool inside_line_art, bool gpu, const Document *shown = nullptr);
 /* Paints the stroke so far (`lifted`: all of it, as it ends) on `layer`: the pen's samples through the brush's wobble
  * filter and stabilizer, fed as they come, then raster_stroke_paint_traced. Returns whether anything changed. */
 bool raster_stroke_paint(RasterStroke &stroke, const Style &style, const InkStroke &ink, const TimingCurve &pressure_curve,

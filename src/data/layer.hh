@@ -95,6 +95,9 @@ struct ReferenceSwap {
 /* The layer channels a reference took over in an edit not recorded yet (a number being dragged), with what each showed
  * before: given up, back at that, it follows its original again. Runtime, so no difference between two layers. */
 struct ReferenceTaken {
+  /* The channels that showed the original's as last built, with what they showed: one keyed since was given that on frame 0
+   * too, where the original shows its own frame 0 (references_first_keys). */
+  std::map<std::string, float2> following;
   std::map<std::string, float2> channels;
   bool operator==(const ReferenceTaken &) const { return true; }
 };
@@ -385,6 +388,11 @@ struct LayerMask {
    * there. Animatable (keyed by hand, as settings are). */
   float line_reach = 0.0f;
   Channel<float> line_reach_keys = Channel<float>::by_hand();
+  /* Clip to Layers: the masked layer isn't drawn in one place but in pieces, one straight after each masking layer
+   * and only on it (draw_order_steps), so a piece goes in front or behind with the layer it is on. Only a card that starts
+   * from nothing and adds layers can (mask_card_can_follow), and a layer's first such card alone does. Such a card has settings of its own, a list
+   * of layers and one Line for them all (mask_card_is_clip). */
+  bool follow_order = false;
   /* Shown open in the Masking tab. */
   bool show_expanded = true;
   /* Not saved: the card Clip to Below makes (layer_mask_cards). */
@@ -396,12 +404,24 @@ struct LayerMask {
     return name == o.name && kind == o.kind && start_shown == o.start_shown && steps == o.steps && enabled == o.enabled &&
            render == o.render &&
            cuts == o.cuts && end_lines == o.end_lines && end_lines_flat == o.end_lines_flat &&
-           line_reach == o.line_reach &&
+           line_reach == o.line_reach && follow_order == o.follow_order &&
            /* Its keys (undo and Move Keys see a change by them), not the channel's bookkeeping, which a card just made
             * hasn't (Add Mask finds the same mask by this). */
            line_reach_keys.keys == o.line_reach_keys.keys && line_reach_keys.actions == o.line_reach_keys.actions &&
            line_reach_keys.action_setup == o.line_reach_keys.action_setup;
   }
+};
+
+/* A Joint Patch's settings that can be keyed (JointPatch, on its first layer): how long its creases are, 0 to 1 of the most
+ * they can be, and which of the front piece's two corners has the longer one: 0 the left (or lower) alone, 1 the other
+ * alone, 0.5 both the same. */
+struct JointSettings {
+  uint64_t patch = 0;
+  float length = 1.0f;
+  float side = 0.5f;
+  Channel<float> length_keys = Channel<float>::by_hand();
+  Channel<float> side_keys = Channel<float>::by_hand();
+  bool operator==(const JointSettings &) const = default;
 };
 
 /* Bone constraints, a stack: run top to bottom on posed frames (never
@@ -520,7 +540,7 @@ struct BoneConstraint {
   /* MaintainVolume: how much the width follows the length (1: keeps its area, in place of its
    * own X scale). */
   float amount = 1.0f;
-  /* Copy*, TrackTo, StretchTo, IK: the other bone's id. */
+  /* Copy*, TrackTo, StretchTo, IK, Dynamics (its Push Bone): the other bone's id. */
   uint64_t target = 0;
   /* Copy Location with Offset, Copy Rotation with Mix Add: how much of the target's value it adds (2 a gear turning
    * twice as far, -1 the other way). */
@@ -667,6 +687,10 @@ struct BoneConstraint {
    * Weight: it pushes on a bone's surface, not its mass. */
   float weight = 1.0f;
   float wind_catch = 1.0f;
+  /* Dynamics: `target` is its Push Bone, whose own movement (against what it hangs from; a controller's knob's) the
+   * bone feels as though its own base had moved so, `push_position` times, and turned so, `push_rotation` times. */
+  float push_position = 1.0f;
+  float push_rotation = 1.0f;
   /* Dynamics: this bone's own gravity, and its own wind, each in place of the document's (radians
    * for the wind's direction). */
   bool own_gravity = false;
@@ -685,9 +709,10 @@ struct BoneConstraint {
   /* Not saved: a number of its own for drivers to follow it by when the stack changes (0 until one
    * does). */
   FollowUid uid;
-  /* Keys for Weight, Wind Catch and the six above, as the document's are keyed (by hand, as
+  /* Keys for Weight, Wind Catch, the push and the six above, as the document's are keyed (by hand, as
    * settings are). */
   Channel<float> weight_keys = Channel<float>::by_hand(), wind_catch_keys = Channel<float>::by_hand();
+  Channel<float> push_position_keys = Channel<float>::by_hand(), push_rotation_keys = Channel<float>::by_hand();
   Channel<float> gravity_keys = Channel<float>::by_hand(), wind_keys = Channel<float>::by_hand(),
                  wind_direction_keys = Channel<float>::by_hand(), wind_gusts_keys = Channel<float>::by_hand(),
                  wind_gust_speed_keys = Channel<float>::by_hand(), wind_turbulence_keys = Channel<float>::by_hand();
@@ -757,9 +782,10 @@ enum class ControllerBoxShow { Always, Selected, Never };
 inline constexpr int BONE_COLOR_THEME_SETS = 15;
 inline constexpr int BONE_COLOR_CUSTOM = BONE_COLOR_THEME_SETS + 1;
 
-/* Inherit Scale, cut to what a 2D rig needs: the parent's change in size as it is (its squash
- * and stretch too), only its overall size (Uniform), or none of it. */
-enum class InheritScale { Full, Uniform, None };
+/* Inherit Scale, cut to what a 2D rig needs: the parent's change in size, its width's scale evenly (Full: a stretch stays
+ * with its bone); its squash and stretch too, along and across as the parent has them, place and shape (Stretch: a face's
+ * features on a head); only its overall size (Uniform), or none of it. */
+enum class InheritScale { Full, Stretch, Uniform, None };
 
 /* A named place for a 2 Axis Controller's knob (its frames, right and up positive): a pose to go back to, part of the
  * rig, never keyed. */
@@ -788,7 +814,14 @@ constexpr int BONE_DRIVES = 4;
 struct BoneOuterAt {
   Transform2D pose, carry, flip;
   float stretch = 1.0f;
+  Transform2D kept;
   bool operator==(const BoneOuterAt &) const = default;
+};
+
+/* That on a frame of its keys, as they hold it; `shown`: where they play again from there, as it shows on that frame. */
+struct BoneOuterKeyed : BoneOuterAt {
+  std::optional<BoneOuterAt> shown;
+  bool operator==(const BoneOuterKeyed &) const = default;
 };
 
 /* A turn noted along the way (Bone::ik_turned): no part of what a bone is, so never a difference between two. */
@@ -812,6 +845,9 @@ struct Bone {
   /* That bone's frame now without its stretch (BonePose::carry), which this bone's axes hang from, how far it is
    * stretched along its length (1 for a controller) and its length, for Keep End Distance; worked out with the rest. */
   Transform2D outer_carry;
+  /* What that bone's Keep Angle has turned it back by there (BonePose::kept): this bone's own constraints work on it turned back so,
+   * not on axes that were. */
+  Transform2D outer_kept;
   /* The flip in it (BonePose::flip), in this bone layer's space. */
   Transform2D outer_flip;
   float outer_stretch = 1.0f;
@@ -819,7 +855,7 @@ struct Bone {
   /* That bone's frame as its keys alone put it on the frames this bone layer's IK works keyed poses out on (its pins'
    * and its bones' keys), so a keyed pose has it as it was then, not as it is on the frame shown; worked out with the
    * rest, only in a bone layer with IK. */
-  std::map<int, BoneOuterAt> outer_keyed;
+  std::map<int, BoneOuterKeyed> outer_keyed;
   /* That bone's frame now as it would be with no springs, where any sway it; worked out with the rest. */
   std::optional<BoneOuterAt> outer_still;
   /* Set as a move starts (bones_mark_carried), never saved: it comes along with a bone moving in a bone layer around
@@ -1220,6 +1256,10 @@ struct Modifier {
   float deform_post_blend = 0.0f;
   /* Curve Deform's Method. */
   CurveMethod deform_curve_method = CurveMethod::Smooth;
+  /* Its Envelope's Even Spacing: between two of the curve's points, what follows it is spread by distance along the
+   * curve, at rest and now, so how long a handle is moves it only as far as the curve's shape changes. Off, by the
+   * handles' own timing (a Bezier's t): what lies along it slides toward or away from a point as its handle grows. */
+  bool deform_even_spacing = false;
   /* Follow Deform: the place on the shape that carries the drawing, in this layer's space at rest, shown light blue when
    * `deform_show_point`; with `deform_two` a second one, whose way from the first turns the drawing (`deform_rotation`)
    * and whose distance from it scales it (`deform_scale`). Each can be keyed along the shape (`deform_shift`, the change
@@ -1357,6 +1397,8 @@ struct Layer {
   /* Drawn in renders (the camera toggle). Off, the layer is a guide: shown in the viewport while
    * its overlays are (and Overlays > Guides is on), never rendered, so overlays off shows the render. */
   bool render_visible = true;
+  /* The shape of a Joint Patch (JointPatch::shape): edited as any layer is, never part of the drawing. */
+  bool patch_shape = false;
   bool locked = false;
   /* Picked by clicks in the viewport (Alt-click, the Select Layer tool, a bone of it Alt-clicked). Off, clicks go
    * through it to the layers below; the Layers editor still picks it. A group's passes to what is inside it
@@ -1442,6 +1484,8 @@ struct Layer {
 
   /* Its masks, as cards (see LayerMask). */
   std::vector<LayerMask> masks;
+  /* The Joint Patches it is the first layer of. */
+  std::vector<JointSettings> joint_settings;
   /* Clipping: shown only where the layer below it (in its group, as the
    * Layers editor lists them; the first one down that isn't clipped itself, so several can clip to
    * one) has its shapes, as drawn. Alt-click between two rows in the Layers editor. */
@@ -1500,21 +1544,22 @@ struct Layer {
   /* Layer binding: a layer inside a bone layer can follow one bone as a whole. */
   uint64_t parent_bone = 0;
   /* What Parent Bone moves (Deform): false, the layer as a whole (Layer: a bone's squash and
-   * stretch squashes its lines and brush stamps too); true, its points, as if each were weighted
-   * all to that bone (Points: lines keep their width and stamps their shape). Points for new
-   * drawings, Layer for a group given a Parent Bone. On a group, every drawing inside: Points and Curve bend each
-   * one's points, the group itself left where it is. */
+   * stretch squashes its lines and brush stamps too); true, its points (Curve: lines keep their width and stamps
+   * their shape), bending along the bone's curve where it is bendy (anim/bone_curve.hh). Curve for new drawings,
+   * Layer for a group given a Parent Bone. On a group, every drawing inside: Curve bends each one's points, the group
+   * itself left where it is. */
   bool parent_bone_points = true;
-  /* Deform: Curve (with parent_bone_points): the points bend along the bones' curve (bendy bones, anim/bone_curve.hh)
-   * rather than moving all with the one bone. `parent_bone_chain_end`: the chain runs on from the Parent Bone through
-   * its connected children to this bone (0: the Parent Bone alone), the points bending along all of it. */
-  bool parent_bone_curve = false;
+  /* Deform: Curve: the chain runs on from the Parent Bone through its connected children to this bone (0: the Parent
+   * Bone alone), the points bending along all of it. */
   uint64_t parent_bone_chain_end = 0;
-  /* Attached To (a regular Parent Bone): Body, the bone's whole move (its squash and stretch too, as Deform says);
+  /* Deform: Curve: how much of the bone's (or chain's) length, from its head and from its tail, keeps the drawing's
+   * size as the bone stretches (0..1); what is between takes all the stretch (BoneCurveFit). 0 and 0: the bone
+   * stretches all of it; one of them 1: nothing stretches, the drawing staying at that end. */
+  float parent_bone_head = 0.0f, parent_bone_tail = 0.0f;
+  /* Attached To (a regular Parent Bone, Deform: Layer): Body, the bone's whole move (its squash and stretch too);
    * Head or Tail, only where that end goes, the layer moving as a whole there and never squashed or skewed (a joint's
-   * round cap); `parent_bone_turn` how it turns there: with the bone, halfway with the bone that meets it at that end
-   * (connected), or not at all. Attached to an end with Deform Curve (parent_bone_curve), it bends along the curve
-   * instead, each point as far along it from that end as it was, so it never stretches (anim/bone_curve.hh). */
+   * round cap), whatever parent_bone_points says; `parent_bone_turn` how it turns there: with the bone, halfway with
+   * the bone that meets it at that end (connected), or not at all. */
   BoneAttach parent_bone_attach = BoneAttach::Body;
   BoneAttachTurn parent_bone_turn = BoneAttachTurn::Bone;
   /* Its Armature modifier was taken off with weights on its points: they are kept, and the modifier isn't put back for
@@ -1628,16 +1673,24 @@ struct Layer {
   {
     return (is_reference() && reference.match_original) || points_follow_bone() ? 0 : bound_bone();
   }
-  /* Attached to the Parent Bone's head or tail: moving as a whole there (Rigid), or bending along the curve from it. */
+  /* Attached to the Parent Bone's head or tail, moving as a whole there. */
   bool attached_to_end() const { return parent_bone != 0 && parent_bone_attach != BoneAttach::Body; }
-  /* Attached to an end and bending along the curve from it (Deform: Curve); otherwise an end moves it rigidly. */
-  bool end_curve() const { return attached_to_end() && parent_bone_points && parent_bone_curve; }
+  /* The end it stays at, moved as a whole instead of bent (Deform: Curve made Layer): the one keeping most of it. */
+  BoneAttach attach_as_whole(float most = 0.5f) const
+  {
+    return parent_bone_head >= most   ? BoneAttach::Head
+           : parent_bone_tail >= most ? BoneAttach::Tail
+                                      : parent_bone_attach;
+  }
+  /* The end it is at where it moves something whole: as set, or on a group bending what is inside the end that keeps its
+   * size (what has no points to bend there, a picture or a text, rides the bone whole). */
+  BoneAttach attach_moving() const { return points_follow_bone() ? attach_as_whole() : parent_bone_attach; }
   /* Parent Bone moving its points rather than the layer (parent_bone_points; on a group, the points of every drawing
    * inside). What has no points to bend (a picture, a video, a text) rides the bone whole, whatever it says. */
   bool points_follow_bone() const
   {
     return bound_bone() != 0 && parent_bone_points && (has_drawing() || is_group()) &&
-           (!attached_to_end() || parent_bone_curve) &&
+           !attached_to_end() &&
            !(is_reference() && reference.match_original);
   }
   /* Translate * Rotate * Shear * Scale: the X axis turned by its rotation plus shear.x, the Y axis by its

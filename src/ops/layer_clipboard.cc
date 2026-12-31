@@ -16,6 +16,8 @@
 #include <nlohmann/json.hpp>
 
 #include "anim/animation.hh"
+#include "anim/bone_curve.hh"
+#include "anim/joint_patch.hh"
 #include "anim/reference.hh"
 #include "anim/frame_by_frame.hh"
 #include "anim/frame_convert.hh"
@@ -179,6 +181,8 @@ static json layers_copy_json(Document &doc, const std::vector<uint64_t> &ids,
     }
     if (!left.empty()) {
       references_break(doc, left);
+      /* (Which may have given a Joint Patch a shape of its own.) */
+      mini.next_layer_id = doc.next_layer_id;
       animation_strip_action_bones(doc);
       /* (What no bones moved goes as that, as it is once broken in the document: pasted, it would be weighed as new.) */
       document_weight_new_points(doc);
@@ -268,6 +272,12 @@ static json layers_copy_json(Document &doc, const std::vector<uint64_t> &ids,
     }
     if (all) {
       mini.drivers.push_back(d);
+    }
+  }
+  /* So do Joint Patches. */
+  for (const JointPatch &p : doc.joint_patches) {
+    if (inside.count(p.a) && inside.count(p.b)) {
+      mini.joint_patches.push_back(p);
     }
   }
   /* The one active when copied is active when pasted. */
@@ -771,6 +781,27 @@ static std::vector<uint64_t> layers_paste_text(Document &doc, const std::string 
   for (const MaskStep &area : areas_here) {
     mask_area_sync(doc, area);
   }
+  /* Joint Patches that came along join the copies. */
+  std::map<uint64_t, uint64_t> patched;
+  for (JointPatch patch : mini.joint_patches) {
+    const auto a = remap.find(patch.a), b = remap.find(patch.b);
+    if (a != remap.end() && b != remap.end()) {
+      const uint64_t was = patch.id;
+      patch.id = doc.next_joint_patch++;
+      patch.a = a->second;
+      patch.b = b->second;
+      /* (One left behind: its id is none of this document's.) */
+      const auto shape = remap.find(patch.shape);
+      patch.shape = shape != remap.end() ? shape->second : 0;
+      doc.joint_patches.push_back(patch);
+      patched[was] = patch.id;
+    }
+  }
+  for (const auto &[was, now] : remap) {
+    if (Layer *l = layer_find(doc, now)) {
+      joint_settings_renumber(*l, patched);
+    }
+  }
   /* Drivers that came along drive the copies. */
   for (Driver d : mini.drivers) {
     const auto map = [&](DriverRef &ref) {
@@ -780,8 +811,10 @@ static std::vector<uint64_t> layers_paste_text(Document &doc, const std::string 
       return ref.layer != 0;
     };
     bool ok = map(d.target);
+    joint_path_renumber(d.target.path, patched);
     for (DriverVar &v : d.vars) {
       ok &= map(v.source);
+      joint_path_renumber(v.source.path, patched);
     }
     if (ok) {
       doc.drivers.push_back(std::move(d));
@@ -848,7 +881,7 @@ static bool flat(const Transform2D &t)
 static std::optional<Transform2D> moved_whole_by(const Document &doc, const Layer &layer, const VectorDrawing &piece)
 {
   const Layer &by_bone = layer_bone_binder(doc, layer);
-  if (piece.points.empty() || by_bone.parent_bone == 0 || by_bone.parent_bone_curve) {
+  if (piece.points.empty() || by_bone.parent_bone == 0 || layer_bends_along_curve(doc, by_bone)) {
     return std::nullopt;
   }
   Layer holds = layer;
@@ -1349,6 +1382,9 @@ static OpStatus move_to_layer(Context &C)
                                     : "Pick a drawing layer to move the selection into");
     return OpStatus::Cancelled;
   }
+  if (layer_locked_refused(*target)) {
+    return OpStatus::Cancelled;
+  }
   /* What goes, worked out before anything changes. */
   std::vector<std::pair<uint64_t, VectorDrawing>> pieces;
   for (Layer *layer : editable_layers(C)) {
@@ -1564,6 +1600,9 @@ static OpStatus shapes_paste(Context &C, const json &root, FrameZeroEdit &zero)
                                                                  : "Pick a drawing layer to paste shapes into");
     return OpStatus::Cancelled;
   }
+  if (layer_locked_refused(*target)) {
+    return OpStatus::Cancelled;
+  }
   /* A fix being edited on a frame it blends nothing on: its drawings' points stay as they are (as G has it). */
   if (const std::string locked = bone_fix_points_locked(doc);
       !locked.empty() && layer_inside(doc, target->id, doc.action_layer))
@@ -1646,7 +1685,7 @@ static OpStatus shapes_paste(Context &C, const json &root, FrameZeroEdit &zero)
       rested = piece_as_stored(piece, shown[i]);
     }
     Transform2D lines_to;
-    const bool unbend = known && layer_bone_binder(doc, *target).parent_bone_curve;
+    const bool unbend = known && layer_bends_along_curve(doc, layer_bone_binder(doc, *target));
     if (keep_place) {
       const json &w = shown[i][rests ? "rest_world" : "world"];
       Transform2D world;
@@ -1882,7 +1921,7 @@ void layer_clipboard_operators_register()
     ot.poll = [](Context &C) { return C.document && document_active_layer(*C.document); };
     ot.exec = [](Context &C) {
       Document &doc = *C.document;
-      const std::vector<uint64_t> ids = picked_layers(doc);
+      std::vector<uint64_t> ids = picked_layers(doc);
       if (ids.empty()) {
         return OpStatus::Cancelled;
       }
@@ -1897,6 +1936,20 @@ void layer_clipboard_operators_register()
       /* (Said first: what a live copy copied without its original can't keep is said as it is copied, and stays.) */
       report(ReportType::Info, ids.size() == 1 ? "Copied " + layer_find(doc, ids.front())->name
                                                : "Copied " + std::to_string(ids.size()) + " layers");
+      /* A Joint Patch's shape goes with its two layers, each in its place in the stack. */
+      if (const std::vector<uint64_t> shapes = joint_shapes_along(doc, ids); !shapes.empty()) {
+        const std::set<uint64_t> all = [&] {
+          std::set<uint64_t> both(ids.begin(), ids.end());
+          both.insert(shapes.begin(), shapes.end());
+          return both;
+        }();
+        ids.clear();
+        for (const Layer *l : document_layers_flat(doc)) {
+          if (all.contains(l->id)) {
+            ids.push_back(l->id);
+          }
+        }
+      }
       clipboard_set(layers_copy_json(mainline, ids).dump(-1, ' ', false, json::error_handler_t::replace));
       return OpStatus::Finished;
     };

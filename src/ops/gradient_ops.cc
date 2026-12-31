@@ -103,6 +103,17 @@ int gradients_check(Document &doc, const std::function<const Document &()> &was)
   return fixed;
 }
 
+/* The gradient named by layer= (its id or name), else the active layer if it is one. */
+static Layer *gradient_layer(Context &C)
+{
+  if (!C.document) {
+    return nullptr;
+  }
+  Layer *layer = op_has_arg(C, "layer") ? layer_by_name_or_id(*C.document, op_arg(C, "layer"))
+                                        : document_active_layer(*C.document);
+  return layer && layer->is_gradient() ? layer : nullptr;
+}
+
 static void add_operator(const char *idname, const char *name, const char *description,
                          std::function<bool(Context &)> poll, std::function<OpStatus(Context &)> exec,
                          int flag = OPTYPE_REGISTER | OPTYPE_UNDO)
@@ -113,19 +124,14 @@ static void add_operator(const char *idname, const char *name, const char *descr
   ot.description = description;
   ot.flag = flag;
   ot.poll = std::move(poll);
+  /* A locked gradient keeps its colours and stops; picking one is no edit. */
+  if ((flag & OPTYPE_UNDO) && ot.idname.starts_with("gradient.")) {
+    exec = [exec = std::move(exec)](Context &C) {
+      return layer_locked_refused(*gradient_layer(C)) ? OpStatus::Cancelled : exec(C);
+    };
+  }
   ot.exec = std::move(exec);
   operators().add(std::move(ot));
-}
-
-/* The gradient named by layer= (its id or name), else the active layer if it is one. */
-static Layer *gradient_layer(Context &C)
-{
-  if (!C.document) {
-    return nullptr;
-  }
-  Layer *layer = op_has_arg(C, "layer") ? layer_by_name_or_id(*C.document, op_arg(C, "layer"))
-                                        : document_active_layer(*C.document);
-  return layer && layer->is_gradient() ? layer : nullptr;
 }
 
 /* "#rrggbb", "#rrggbbaa" or "r, g, b[, a]" (0-1). */

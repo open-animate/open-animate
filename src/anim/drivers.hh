@@ -8,11 +8,13 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "core/math.hh"
 #include "data/driver.hh"
+#include "data/vector.hh"
 
 namespace oanim {
 
@@ -46,6 +48,13 @@ std::string driver_shape_color_path(uint64_t shape_id, bool fill);
  * from the setup pose (Transform, what their keys hold). Driving it moves the points together,
  * keeping their own motion. */
 std::string driver_shape_position_path(uint64_t shape_id);
+
+/* A shape of `layers` (a layer and its live copies) became part of another: what read it reads that one, and a driver of its
+ * fill or line drives that one's where the look is the one it had and nothing drives it. */
+void drivers_shape_joined(Document &doc, const std::set<uint64_t> &layers, const ShapesJoined::Join &join);
+
+/* Part of a shape of `layers` became a shape of its own: what drove the whole one drives both. Whether anything did. */
+bool drivers_shape_split(Document &doc, const std::set<uint64_t> &layers, const ShapesJoined::Join &split);
 
 /* Layers copied (old id to new): the drivers of the old ones copied onto the new ones, their
  * variables reading the copies where they read a copied layer. */

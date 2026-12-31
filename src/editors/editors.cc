@@ -2366,6 +2366,13 @@ static void status_hints_draw(ImDrawList *dl, const std::vector<StatusHint> &hin
   dl->PopClipRect();
 }
 
+static std::vector<std::string> g_status_parts_shown;
+
+const std::vector<std::string> &ui_status_parts_shown()
+{
+  return g_status_parts_shown;
+}
+
 void ui_status_bar_draw(Context &C, const char *version)
 {
   /* A button and a margin tall, so the banner's boxes fit with room round them. */
@@ -2489,8 +2496,7 @@ void ui_status_bar_draw(Context &C, const char *version)
   /* At the right: "Head_fr  |  Points 12/529  |  ...", the separators fainter. */
   Preferences &prefs = preferences();
   const Statistics stats = document_statistics(C);
-  std::vector<std::string> parts =
-      statistics_parts(stats, prefs.status_statistics, prefs.status_frame, prefs.status_version ? version : nullptr);
+  std::vector<std::string> parts = statistics_parts(stats, prefs.status_statistics, prefs.status_frame, nullptr);
   /* Preferences' Developer > Frame Time: how long a frame of the app takes, eased so it can be read. */
   if (prefs.show_frame_time) {
     static float frame_ms = 0.0f;
@@ -2500,6 +2506,9 @@ void ui_status_bar_draw(Context &C, const char *version)
     std::snprintf(text, sizeof(text), "%.1f ms", frame_ms);
     parts.push_back(text);
   }
+  /* The version always, last: in the corner whatever else shows. */
+  parts.push_back(version);
+  g_status_parts_shown = parts;
   float stats_left = bar_right;
   if (!parts.empty()) {
     const char *separator = STATISTICS_SEPARATOR;
@@ -2542,7 +2551,6 @@ void ui_status_bar_draw(Context &C, const char *version)
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
       ImGui::SetTooltip("The current frame and the last frame of the range");
     }
-    changed |= ImGui::MenuItem("Open Animate Version", nullptr, &prefs.status_version);
     if (changed) {
       preferences_save();
     }
@@ -3157,6 +3165,9 @@ struct LayerEyedropper {
   /* Picking a point of shape `shape` of layer `armature` (ui_point_eyedropper_start). */
   std::function<bool(Context &, uint64_t)> pick_point;
   uint64_t shape = 0;
+  /* Shift picks several layers (`several`): after one picked so it stays out, `held`, till Shift is let go. */
+  bool several = false;
+  bool held = false;
 };
 LayerEyedropper g_layer_eyedropper;
 /* The document the eyedropper's cue names layers from. */
@@ -3284,9 +3295,11 @@ void ui_layer_eyedropper_start(uint64_t armature, uint64_t bone)
   g_layer_eyedropper = {true, armature, bone, {}, {}, {}, {}, {}, {}, false};
 }
 
-void ui_layer_eyedropper_start_with(std::function<bool(Context &, uint64_t)> pick, std::function<std::string()> cue)
+void ui_layer_eyedropper_start_with(std::function<bool(Context &, uint64_t)> pick, std::function<std::string()> cue,
+                                    bool several)
 {
   g_layer_eyedropper = {true, 0, 0, std::move(pick), {}, {}, {}, std::move(cue), {}, false};
+  g_layer_eyedropper.several = several;
 }
 
 void ui_shape_eyedropper_start(std::function<bool(Context &, uint64_t, int)> pick, std::function<std::string()> cue,
@@ -3544,8 +3557,19 @@ void ui_mask_pick_update(Context &C)
           if (!layer) {
             continue;
           }
-          const LayerMask *card =
-              p.index >= 0 && p.index < int(layer->masks.size()) ? &layer->masks[size_t(p.index)] : nullptr;
+          if (p.clip) {
+            operator_call(C, "mask.clip_to_layers", {{"layer", std::to_string(id)}, {"sources", std::to_string(source)}});
+            continue;
+          }
+          int index = p.index;
+          std::string verb = p.verb;
+          /* Another layer picked with Shift: into the card the first one made. */
+          const auto made = std::find_if(p.made.begin(), p.made.end(), [&](const auto &m) { return m.first == id; });
+          if (made != p.made.end()) {
+            index = made->second;
+            verb = p.mode == "SUBTRACT" ? "REMOVE" : "ADD";
+          }
+          const LayerMask *card = index >= 0 && index < int(layer->masks.size()) ? &layer->masks[size_t(index)] : nullptr;
           if (card && p.step >= 0 && p.step < int(card->steps.size())) {
             /* Becomes that step's layer: a masking area is one layer's shape. */
             operator_call(C, "mask.set",
@@ -3561,29 +3585,40 @@ void ui_mask_pick_update(Context &C)
               add["kind"] = p.kind;
             }
             if (card) {
-              add["card"] = std::to_string(p.index);
-              if (!p.verb.empty()) {
-                add["verb"] = p.verb;
+              add["card"] = std::to_string(index);
+              if (!verb.empty()) {
+                add["verb"] = verb;
               }
               if (p.group >= 0) {
                 add["group"] = std::to_string(p.group);
               }
             }
+            const std::vector<LayerMask> before = card ? std::vector<LayerMask>() : layer->masks;
             operator_call(C, "mask.add", add);
+            if (const Layer *now = card ? nullptr : layer_find(doc, id); now && now->masks.size() > before.size()) {
+              size_t at = 0;
+              while (at < before.size() && before[at] == now->masks[at]) {
+                at++;
+              }
+              p.made.emplace_back(id, int(at));
+            }
           }
         }
         return true;
       },
       [wm]() {
         const WindowManager::MaskPick &p = wm->mask_pick;
-        const char *what = p.index >= 0 && p.step >= 0 ? "Click the layer for this masking area"
+        const char *what = p.clip                     ? "Click the layer or group to clip it to"
+                           : p.index >= 0 && p.step >= 0 ? "Click the layer for this masking area"
                            : p.verb == "ADD"         ? "Click the layer to add to the shape"
                            : p.verb == "REMOVE"      ? "Click the layer to take from the shape"
                            : p.verb == "INTERSECT" || p.verb == "KEEP_ONLY" ? "Click the layer to keep only what's inside it"
                            : p.mode == "SUBTRACT"   ? "Click the layer to hide it inside of (Subtract)"
                                                     : "Click the layer to show it inside of (Add)";
         return std::string(what);
-      });
+      },
+      /* (One masking area's own layer is one.) */
+      pick.step < 0);
 }
 
 void ui_clip_menu_item(Context &C, uint64_t layer_id)
@@ -3642,10 +3677,22 @@ void ui_mask_menu_items(Context &C, uint64_t layer_id)
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
     ImGui::SetTooltip("Then click the layer to cut out of it");
   }
+  item("Clip to Layers...", "mask.pick", {{"clip", "1"}});
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+    ImGui::SetTooltip("Then click the first layer or group it shows only on");
+  }
   {
     int picked = 0;
     for (const Layer *l : document_layers_flat(doc)) {
       picked += l->id == doc.active_layer || l->selected ? 1 : 0;
+    }
+    if (ui_menu_item("Joint Patch", nullptr, false, picked >= 2)) {
+      operator_call(C, "mask.joint_add");
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
+      ImGui::SetTooltip(picked == 2 ? "Draw the two picked layers as one shape, with a crease that grows as they bend" :
+                        picked > 2  ? "Draw the picked layers as one shape: a patch for every two that overlap on frame 0" :
+                                      "Pick two or more layers that overlap (an upper and a lower arm)");
     }
     if (ui_menu_item("Join Lines", nullptr, false, picked == 2)) {
       operator_call(C, "mask.join_lines");
@@ -3948,7 +3995,7 @@ void ui_layer_eyedropper_cancel()
   g_layer_eyedropper.active = false;
 }
 
-void ui_layer_eyedropper_pick(Context &C, uint64_t layer_id)
+void ui_layer_eyedropper_pick(Context &C, uint64_t layer_id, bool shift)
 {
   if (!g_layer_eyedropper.active) {
     return;
@@ -3967,7 +4014,9 @@ void ui_layer_eyedropper_pick(Context &C, uint64_t layer_id)
   }
   if (g_layer_eyedropper.pick) {
     if (g_layer_eyedropper.pick(C, layer_id)) {
-      g_layer_eyedropper.active = false;
+      /* Shift: it stays out for the next layer, till Shift is let go. */
+      g_layer_eyedropper.held = shift && g_layer_eyedropper.several;
+      g_layer_eyedropper.active = g_layer_eyedropper.held;
     }
     return;
   }
@@ -3997,7 +4046,7 @@ void ui_layer_eyedropper_overlay()
     return;
   }
   const ImGuiIO &io = ImGui::GetIO();
-  if (ui_drag_let_go() || (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !e.took_click))
+  if (ui_drag_let_go() || (e.held && !io.KeyShift) || (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !e.took_click))
   {
     e.active = false;
     return;
@@ -4013,7 +4062,10 @@ void ui_layer_eyedropper_overlay()
                           : !e.hover.empty()     ? e.hover
                           : e.cue                ? e.cue()
                                                  : std::string("Click a layer (viewport or Layers editor)");
-  ui_status_hint_add("Esc RMB", "Cancel");
+  if (e.several) {
+    ui_status_hint_add("Shift", "Pick Several");
+  }
+  ui_status_hint_add("Esc RMB", e.held ? "Done" : "Cancel");
   e.hover.clear();
   e.hover_shape.clear();
   dl->AddText(ImVec2(m.x + 26.0f, m.y - 22.0f), ui_col(UiColor::CursorInk), cue.c_str());

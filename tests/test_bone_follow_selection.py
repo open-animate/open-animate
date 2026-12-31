@@ -198,4 +198,45 @@ for f in frames:
     assert worst(shown(f), before[f]) < 1e-4, ("the drawing stays", f, worst(shown(f), before[f]))
 assert not rig.keyframes('bones["head"].position'), "no other bone keyed (Auto-Freeze is off for it)"
 
+
+# A selection whose last key is a Cycle that goes some frames back: the bone's loop goes back as far, so the drawing stays on
+# the Cycle's own frame and as it plays on; and on a frame past it the bone had a key on, too.
+for late in (False, True):
+    assert ops.wm.read_homefile(confirmed="1") == {'FINISHED'}
+    doc.frame_current = 0
+    assert ops.layer.new_bone() == {'FINISHED'}
+    layers.active.name = "Reins"
+    ops.armature.bone_add(name="eye", head_x="0.4", head_y="1.2", tail_x="0.7", tail_y="1.2", parent="")
+    ops.layer.new()
+    layers.active.name = "Ring"
+    assert ops.layer.move_to_group(group=str(layers["Reins"].id)) == {'FINISHED'}
+    layers["Ring"].add_curve(ring)
+    layers.active = layers["Ring"]
+    assert ops.layer.parent_bone_set(bone="eye") == {'FINISHED'}
+    doc.auto_key = True
+    eye, rig = layers["Ring"], layers["Reins"]
+    for frame, (dx, dy) in ((5, (0.3, 0.1)), (10, (0.6, -0.2)), (15, (0.1, 0.2))):
+        doc.frame_current = frame
+        for i, (x, y) in enumerate(ring):
+            eye.place_point(i, (x + dx, y + dy))
+        doc.frame_current = frame + 1
+    ops.anim.keys_deselect_all()
+    assert ops.anim.keys_select(layers=str(eye.id), frame_start="15", frame_end="15") == {'FINISHED'}
+    assert ops.anim.keys_interpolation_set(interp="CYCLE", cycle_back="10") == {'FINISHED'}
+    if late:
+        doc.frame_current = 32
+        rig.bone_set("eye", position=(0.5, 1.3))
+        doc.frame_current = 33
+    before = {f: shown(f) for f in ((5, 10, 32) if late else (5, 10, 15, 20, 25))}
+    doc.frame_current = 10
+    layers.active = eye
+    eye.select_points(range(len(ring)), False)
+    assert ops.layer.bone_follow_selection() == {'FINISHED'}
+    off = {f: round(worst(shown(f), before[f]), 4) for f in before}
+    assert max(off.values()) < 1e-3, ("a loop", late, off)
+    if late:
+        now = shown(32)
+        middle = [sum(p[k] for p in now) / len(now) - middle0[k] for k in (0, 1)]
+        assert math.dist(bone("eye")["head"], (0.4 + middle[0], 1.2 + middle[1])) < 1e-3, ("with the selection there", bone("eye")["head"], middle)
+
 print("bone follows selection: ok")

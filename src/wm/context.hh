@@ -690,6 +690,8 @@ struct WindowManager {
     std::string verb;
     /* A new card's kind (SHAPE or ALPHA), or empty for the layer's own default. */
     std::string kind;
+    /* Clip to Layers (mask.clip_to_layers) on the layer clicked, instead of a mask of its own. */
+    bool clip = false;
     /* A new step goes in this group of the card, not on top. */
     int group = -1;
     /* `index` >= 0: a new step of that card; with `step` >= 0 too, that step's layers. */
@@ -697,6 +699,9 @@ struct WindowManager {
     int step = -1;
     std::vector<uint64_t> layers;
     bool started = false;
+    /* With Shift held several layers are picked: the new card each of `layers` got from the first (layer id, the card's
+     * place), which the next ones go into. */
+    std::vector<std::pair<uint64_t, int>> made;
   } mask_pick;
   /* P > Pick Layer (mesh.move_to_layer): waiting for a click on the drawing to move the selection into. */
   struct MovePick {
@@ -803,6 +808,9 @@ struct WindowManager {
   int path_timing_end = 0;
   /* The frame shown when it was picked or stepped to: once the frame changes the panel follows it again. */
   int path_timing_frame = 0;
+  /* Stepped to by the panel's arrows with nothing picked, so shown by itself; a stretch picked on isn't any more once it
+   * is let go of, and the panel shows the playhead's, as the key header and the rows do. */
+  bool path_timing_stepped = false;
   /* The Path Timing graph: the mouse over it (the timeline clears it each redraw, the graph sets it), so its keys come
    * before the timeline's; its Edit mode's picked curve point (-1: none), of the stretch ending on
    * `path_timing_point_end` of `path_timing_point_target`; F's request to size its Sculpt brush. */

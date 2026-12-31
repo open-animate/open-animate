@@ -49,6 +49,11 @@ bool ui_modal_clicked(int button);
  * again from what the field shows would miss by a rounding (and then key). `id`: the field's. */
 void ui_number_keeps(const char *id, float *kept, int n = 1);
 
+/* After a field whose value an operator sets once it is let go of: whether its edit has ended this frame and is kept
+ * (not given up with Esc or a right click, which leaves nothing to set), with `value` as text the operator reads back as
+ * the very same number. */
+bool ui_number_kept(float value, std::string *r_text);
+
 /* Number fields: `soft_min`..`soft_max` is how far a drag goes (from a value already past them it
  * can come back but goes no further out), `hard_min`..`hard_max` how far a typed value may go. Left out, the hard
  * limits are unlimited, but for what can't make sense past its range: a size or count can't go below its least
@@ -401,6 +406,8 @@ void ui_prop_pair(Context &C, const rna::PointerRNA &ptr, const char *label, con
  * ones. At its right the statistics, the frame and `version` (editors/statistics.hh), chosen from its
  * right-click menu. Drawn before the docking space, which then sits above it. */
 void ui_status_bar_draw(Context &C, const char *version);
+/* What the status bar last showed at its right, left to right (for tests). */
+const std::vector<std::string> &ui_status_parts_shown();
 /* One of the status bar's key hints: the keys' and buttons' icons, then
  * what they do. `keys` is a space-separated list: LMB, RMB, MMB, LMBDrag, RMBDrag, MMBDrag, LMB2 (a double click),
  * Wheel, Move, Shift, Ctrl, Alt, Esc, Enter, Tab, Space, Del, or a letter or digit. No keys: the text alone. */
@@ -488,8 +495,9 @@ void ui_color_eyedropper_no_shape(const std::string &why);
 void ui_layer_eyedropper_start(uint64_t armature, uint64_t bone);
 bool ui_layer_eyedropper_active();
 /* The same eyedropper for something else: `pick` gets the layer clicked and returns true when it's
- * done (false keeps it on); `cue` is what the mouse says. */
-void ui_layer_eyedropper_start_with(std::function<bool(Context &, uint64_t)> pick, std::function<std::string()> cue);
+ * done (false keeps it on); `cue` is what the mouse says. `several`: with Shift held it stays on for more layers. */
+void ui_layer_eyedropper_start_with(std::function<bool(Context &, uint64_t)> pick, std::function<std::string()> cue,
+                                    bool several = false);
 /* In Front Of... / Behind... (layer.draw_order_pick): starts the eyedropper for it, and ends it once
  * the eyedropper is done. Called by the editors that take its click, each frame. */
 void ui_draw_order_pick_update(Context &C);
@@ -511,8 +519,8 @@ void ui_switch_menu_items(Context &C, uint64_t sw);
 /* The Link Report window (a linked switches' names by switch): opened on a group, drawn every frame. */
 void ui_switch_link_report_open(uint64_t link);
 void ui_switch_link_report_draw(Context &C);
-/* A click on `layer` while it is on (0: on no layer, which keeps it on). */
-void ui_layer_eyedropper_pick(Context &C, uint64_t layer);
+/* A click on `layer` while it is on (0: on no layer, which keeps it on), `shift` held or not. */
+void ui_layer_eyedropper_pick(Context &C, uint64_t layer, bool shift);
 /* Lets go of any layer, shape, bone or point eyedropper, as Esc does. */
 void ui_layer_eyedropper_cancel();
 /* The shape eyedropper: the same, for a shape clicked in the viewport (the brush eyedropper): `pick`
@@ -545,6 +553,10 @@ void ui_bone_eyedropper_start(uint64_t armature, std::function<bool(Context &, u
                               std::function<std::string()> cue);
 /* The bone layer it picks from while it's on (0: it isn't on). */
 uint64_t ui_bone_eyedropper_armature();
+/* The layer whose Head or Tail amount (the Armature modifier) is being changed now, 0 for none: the viewports show on its bones
+ * what each part does. The row says so every frame it is held. */
+void ui_bone_ends_changing(uint64_t layer);
+uint64_t ui_bone_ends_layer();
 /* A click on `bone` while it is on (0: on no bone, which keeps it on). */
 void ui_bone_eyedropper_pick(Context &C, uint64_t bone);
 /* The bone under the mouse this frame, named at the mouse (the viewport says, each frame). */

@@ -2099,7 +2099,7 @@ class Converter:
         j = {'id': self.new_id(), 'name': name, 'type': kind, 'visible': True, 'render_visible': True,
              'locked': False, 'edit_with_bones': False, 'edit_descendants': True, 'expanded': False,
              'selected': False, 'position': [0.0, 0.0], 'rotation': 0.0,
-             'scale': [1.0, 1.0], 'opacity': 1.0, 'parent_bone_deform': 'POINTS'}
+             'scale': [1.0, 1.0], 'opacity': 1.0, 'parent_bone_deform': 'CURVE'}
         j.update(extra)
         return j
 
@@ -2317,6 +2317,9 @@ class Converter:
                            'filled': False, 'extend': 'NONE', 'show_expanded': False}]}
         if kind:
             card['kind'] = kind
+        if layer['visible'] and layer.get('opacity') == 0.0:
+            # A mask layer of several drawings: those hidden now mask nothing.
+            card['steps'][0]['hidden_masks'] = False
         return card
 
     def gradient_fill(self, fill, m, make):
@@ -2684,7 +2687,7 @@ class Converter:
         clock = self.symbol_clock(page, seen, shows)
         if el.kind == 'CPicSprite' and any(f.sound for l in page.children for f in l.children if f.kind == 'CPicFrame'):
             self.notes.append('movie clip sound')
-        extra, tones = self.placed(seen, shows, m, pivot)
+        extra, tones, still = self.placed(seen, shows, m, pivot)
         blend = getattr(el, 'blend', 0)
         if blend in _BLENDS:
             extra['blend_mode'] = _BLENDS[blend]
@@ -2692,7 +2695,8 @@ class Converter:
             self.notes.append('blend mode')
         outer = self.tone
         if tones is None:
-            self.tone = outer.under(_tone_of(el, None)) if isinstance(outer, Tones) else _tone_of(el, outer)
+            still = None if still is None or still == _PLAIN else still
+            self.tone = outer if still is None else outer.under(still) if isinstance(outer, Tones) else _over(still, outer)
         else:
             self.tone = outer.under(tones) if isinstance(outer, Tones) else tones.on(outer)
         name = el.name or self.symbol_name(el.symbol)
@@ -2739,7 +2743,7 @@ class Converter:
 
     def placed(self, seen, shows, m, pivot):
         """An instance's transform and opacity over the keyframes it is on, as a layer's fields and keys, and its colour
-        effect where that changes (Tones), or None."""
+        effect: where that changes (Tones, or None), and the one it has all along (a tween can be held on its way)."""
         def values(o):
             whole = _mul(m, o.matrix)
             spot = pivot if o.symbol == seen[0][1].symbol else getattr(o, 'pivot', pivot)
@@ -2801,7 +2805,7 @@ class Converter:
                 if whole:
                     put(p, t + n, at(p, 1.0), even)
             turned = then['rotation'] if whole else at('rotation', (e + (n - 1 if on else 0)) / f.duration)
-        out, tones = {}, None
+        out, tones, still = {}, None, None
         for p, track in keys.items():
             first = track[0]['value']
             if p == 'tone':
@@ -2811,6 +2815,8 @@ class Converter:
                                     {a: b for a, b in k.items() if a not in ('frame', 'value', 'by')}, k['by'])
                                    for i, k in enumerate(track) if not i or k['value'] != track[i - 1]['value'] or
                                    k['interp'] != 'STEP' or i + 1 < len(track) and track[i + 1]['interp'] != 'STEP'])
+                else:
+                    still = tuple(zip(first[::2], first[1::2]))
                 continue
             if p == 'shear':
                 out.update(self.shear_of(first))
@@ -2821,7 +2827,10 @@ class Converter:
                 kept = [k for i, k in enumerate(track) if k['value'] != (track[i - 1]['value'] if i else first) or
                         k['interp'] != 'STEP' or i + 1 < len(track) and track[i + 1]['interp'] != 'STEP']
                 out[p + '_keys'] = self.dedupe([self.key(0, first, 'LINEAR')] + kept)
-        return out, tones
+        # A tween goes straight, however it is eased (one along a guide has a key a frame): no key's path bends on to the next.
+        for k in out.get('position_keys', ()):
+            k['use_handles'] = False
+        return out, tones, still
 
     def moved(self, f, o, m, show, now, put):
         """The keys of a motion tween that keeps each property's own (tween 3), `now` as it starts, while `show` shows
@@ -3114,7 +3123,8 @@ class Converter:
         for t, _, _, _, k in shows:
             if not keys or keys[-1]['value'] != ids.get(k, 0):
                 keys.append(self.key(t, ids.get(k, 0), 'STEP'))
-        extra = {'switch': keys[0]['value']}
+        # (Each instance shows its own drawing: switches of one name aren't linked.)
+        extra = {'switch': keys[0]['value'], 'link_same_named': False}
         if len(keys) > 1:
             extra['switch_keys'] = self.dedupe([self.key(0, keys[0]['value'], 'STEP')] + keys)
         return self.layer(name, 'SWITCH', children=children, **extra)
@@ -3252,7 +3262,15 @@ class Converter:
                 self.masking = masking
             return finished(layer, content)
 
+        def changes(j):
+            """Whether layers come and go in `j`, or it does."""
+            return 'visible_keys' in j or 'switch_keys' in j or any(map(changes, j.get('children', ())))
+
         def finished(layer, content):
+            def keep(j):
+                ids[id(layer)] = j
+                return j
+
             if not content:
                 return None
             # An .fla layer's eye hides it only while drawing: published, every layer but the guides
@@ -3267,7 +3285,10 @@ class Converter:
                 if layer.hidden:
                     extra['visible'] = False
             elif layer.mode == 4:
-                # A mask never shows itself, with nothing under it to mask either.
+                # A mask never shows itself, with nothing under it to mask either. One of several drawings masks with
+                # the one that shows (mask_card), so it isn't hidden, only clear.
+                if any(map(changes, content)):
+                    return keep(self.layer(layer.name or 'Layer', 'GROUP', children=content, opacity=0.0))
                 extra['visible'] = False
             if len(content) == 1 and not main and not ('visible_keys' in content[0] and 'visible' in extra):
                 j = content[0]
@@ -3275,8 +3296,7 @@ class Converter:
                 j.update(extra)
             else:
                 j = self.layer(layer.name or 'Layer', 'GROUP', children=content, **extra)
-            ids[id(layer)] = j
-            return j
+            return keep(j)
 
         out = [x for x in (build(layer) for layer in roots) if x]
         # Masks: a mask layer's shapes show what's under them in the layers it masks.

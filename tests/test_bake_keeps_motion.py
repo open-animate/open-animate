@@ -6,6 +6,7 @@ Run with:  OpenAnimate --background --python tests/test_bake_keeps_motion.py
 """
 
 import json
+import math
 
 import oanim
 
@@ -76,6 +77,23 @@ for what, hair_keys in (("not keyed", {}),
         bake()
         baked = hair()
         assert off(live, baked) < 2e-3, (what, start, {f: (live[f], baked[f]) for f in live if off({f: live[f]}, baked) > 2e-3})
+
+# --- An action bone that sizes the bone the springs stretch: its size goes on being added, so the keys leave it out ---------------------
+rig()
+layers["Tuft"].bone_constraint_set("Hair", 0, scale_spring={"enabled": True, "stretch": 1.0})
+layers.active = layers["Tuft"]
+layers["Tuft"].select_bone("Knob")
+assert ops.anim.action_new(name="Knob", action_bone="1") == FIN
+doc.frame_current = 10
+layers["Tuft"].bone_set("Knob", angle=1.0)
+layers["Tuft"].bone_set("Hair", scale=(1.4, 1.5))
+doc.frame_current = 0
+assert ops.anim.action_set(name="") == FIN
+keys("Knob", angle=((20, 1.0),))
+live = hair()
+assert math.dist(live[20][:2], live[20][2:]) > 0.7, "the knob makes it longer"
+bake()
+assert off(live, hair()) < 2e-3, off(live, hair())
 
 # --- Baked in one timeline: the others whose springs stop are named --------------------------------------------------------------
 def timeline(name):
@@ -205,6 +223,43 @@ assert springs("Leg") and springs("Hair") and not springs("Tassel")
 apart, said = beside_leg(False)
 assert apart < 5e-3 and "Leg keeps" not in said and "differently" not in said, (apart, said)
 assert not springs("Leg") and springs("Hair") and not springs("Tassel")
+
+# A driver on a bone without springs in the pinned leg's own chain: IK turned it from where the driver has it, which no key can, so the
+# leg keeps its springs. Only the tassel is baked. One hung from the driven bone still follows it.
+def chain_driven(target, spring):
+    assert ops.wm.read_homefile(confirmed="1") == FIN
+    doc.frame_current, doc.frame_end, doc.auto_key = 0, END, True
+    assert ops.layer.new_bone() == FIN
+    layers.active.name = "Tuft"
+    for name, head, tail, parent in (("Hip", (0, -1), (0, -.5), ""), ("Arm", (0, -.5), (.4, 0), "Hip"), ("Leg", (0, -1), (.3, -1.5), "Hip"),
+                                     ("Shin", (.3, -1.5), (0, -2), "Leg"), ("Toe", (0, -2), (.3, -2), "Shin"),
+                                     ("Post", (-1, 0), (-1, .4), ""), ("Tassel", (-1, .4), (-.6, .4), "Post"), ("Knob", (-2, -2), (-1.5, -2), "")):
+        assert ops.armature.bone_add(name=name, head_x=str(head[0]), head_y=str(head[1]), tail_x=str(tail[0]), tail_y=str(tail[1]),
+                                     parent=parent) == FIN
+        ops.armature.select_none()
+    for name in (spring, "Tassel"):
+        assert ops.armature.constraint_add(type="DYNAMICS", bone=name) == FIN
+    assert ops.armature.ik_end_add(bone="Shin") == FIN
+    assert ops.armature.ik_pin_set(bone="Shin", type="IK_END", to="SCENE") == FIN
+    rest = {b["name"]: b["setup_angle"] for b in layers["Tuft"].bones}
+    for frame, turn in ((4, .6), (9, -.5), (15, .7)):
+        keys("Knob", angle=((frame, rest["Knob"] + turn),))
+        keys("Post", angle=((frame, rest["Post"] + turn),))
+    source = [{"name": "k", "layer": layers["Tuft"].id, "path": 'bones["Knob"].angle', "component": -1}]
+    assert ops.anim.driver_add(layer=str(layers["Tuft"].id), path='bones["%s"].angle' % target, expression="k*.5", vars=json.dumps(source)) == FIN
+    live = {n: hair(n) for n in rest}
+    said = bake()
+    return max(off(live[n], hair(n)) for n in rest), said
+
+
+for target, spring in (("Hip", "Leg"), ("Hip", "Shin"), ("Leg", "Shin")):
+    apart, said = chain_driven(target, spring)
+    assert apart < 5e-3, ("driven in the pinned chain", target, spring, apart, said)
+    assert "%s keeps its springs, as a driver sets %s in the same pinned chain" % (spring, target) in said, (target, spring, said)
+    assert springs(spring) and not springs("Tassel"), (target, spring)
+# (A toe that hangs from the leg shows as its driver has it: the leg is baked.)
+apart, said = chain_driven("Toe", "Leg")
+assert apart < 5e-3 and "keeps its springs" not in said and not springs("Leg"), (apart, said)
 
 # (One on what the bake doesn't key takes nothing away.)
 spring_all = True

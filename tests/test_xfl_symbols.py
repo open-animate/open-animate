@@ -13,6 +13,7 @@ import zipfile
 
 import oanim
 import oanim.io_fla
+from oanim import _oanim
 
 W, H = 640, 480
 NS = 'xmlns="http://ns.adobe.com/xfl/2008/"'
@@ -156,6 +157,67 @@ for f, want in ((1, (0, 0, 1)), (6, (.5, 0, .5)), (11, (1, 0, 0))):
     assert near(dot.shape_style(0)["fill"][:3], want, 0.01), (f, dot.shape_style(0)["fill"])
 assert notes() == [], notes()
 
+
+# --- Held on its way there, a symbol has the colour it has by then, for a frame or for good ------------------------------
+TINTS = layer("L", (10, instance("Dot", inside=TINT % 0), 'tweenType="motion"'), (1, instance("Dot", inside=TINT % 1)))
+
+
+def fill_shown(l):
+    """The fill of the one drawing of the symbol `l` that shows."""
+    of = next(c for c in l.children if c.name == l.switch_active) if l.type == "SWITCH" else l
+    return drawings(of)[0].shape_style(0)["fill"][:3]
+
+
+for how, length in (("single frame", 4), ("loop", 1)):
+    got = opened(layer("Art", (length, instance("Tints", 100, 100, GRAPHIC % (how, 5)))), Tints=TINTS, Dot=layer("L", (1, square())))
+    for f in range(1, length + 1):
+        at(f)
+        assert near(fill_shown(got["Tints"]), (.5, 0, .5), 0.01), (how, f, fill_shown(got["Tints"]))
+got = opened(layer("Art", (2, instance("Tints", 100, 100, GRAPHIC % ("single frame", 5), TINT % .5))), Tints=TINTS, Dot=layer("L", (1, square())))
+assert near(fill_shown(got["Tints"]), (.75, 0, .25), 0.01), "under another tint"
+
+# --- An eased tween goes straight from place to place, whatever comes before and after it ------------------------------
+for ease in (50, -50, 0, 100):
+    got = opened(layer("Art", *((12, instance("Dot", x, y), 'tweenType="motion" acceleration="%d"' % ease) for x, y in ((100, 100), (300, 200))),
+                       (6, instance("Dot", 200, 400))), Dot=layer("L", (1, square())))["Dot"]
+    for f in range(1, 27):
+        at(f)
+        (x0, y0), (x1, y1) = ((100, 100), (300, 200)) if f < 13 else ((300, 200), (200, 400))
+        u = min((f - 1) % 12 / 12, 1) if f < 25 else 1
+        u += ease / 100 * u * (1 - u)
+        here = got.location_x * H / 2 + W / 2, H / 2 - got.location_y * H / 2
+        assert near(here, (x0 + (x1 - x0) * u, y0 + (y1 - y0) * u)), (ease, f, here)
+
+# --- The same symbol in two drawings of a head shows its own picture in each -------------------------------------------
+got = opened(layer("Art", (8, instance("Head", 100, 100))), Mouth=MOUTH,
+             Head=layer("L", *((4, square(90, RED) + instance("Mouth", 50 * i, 0, GRAPHIC % ("single frame", i))) for i in range(2))))
+mouths = [l for l in oanim.data.layers.all() if l.type == "SWITCH" and l.name != "Head"]
+assert got["Head"].type == "SWITCH" and len(mouths) == 2, mouths
+for f in (1, 5, 8):
+    at(f)
+    assert sorted(l.switch_active for l in mouths) == ["Closed", "Open"], (f, [l.switch_active for l in mouths])
+
+# --- A mask of several drawings masks with the one that shows; one that never changes is a hidden layer ----------------
+got = opened(layer("Cut", (4, square(20)), (4, square(20, BLUE, 400)), more='layerType="mask"') +
+             layer("Art", (8, square(600, RED)), more='parentLayerIndex="0"'))
+for f in (1, 4, 5, 8):
+    at(f)
+    assert got["Cut"].opacity == 0 and [c.visible for c in got["Cut"].children].count(True) == 1, f
+BLINK = layer("L", (4, square(20)), (4, square(20, BLUE, 400)))
+MASKS = {"two drawings": ((4, square(20)), (4, square(20, BLUE, 400))), "a drawing, a symbol": ((4, square(20)), (4, instance("Dot", 400))),
+         "a symbol moved": ((4, instance("Dot", 0)), (4, instance("Dot", 400))), "a symbol's two": ((8, instance("Blink", 0)),)}
+for name, frames in MASKS.items():
+    opened(layer("Cut", *frames, more='layerType="mask"') + layer("Art", (8, square(600, RED)), more='parentLayerIndex="0"'),
+           Dot=layer("L", (1, square(20))), Blink=BLINK)
+    for f in (1, 4, 5, 8):
+        at(f)
+        shown = _oanim.render_kept(W, H, H / 2, 0.0, 0.0, fresh=True, touch=True, final=True)
+        if shown is None:
+            break
+        red = [bytes(shown[0][(10 * W + x) * 4:(10 * W + x) * 4 + 3]) == b"\xff\0\0" for x in (10, 200, 410)]
+        assert red == [f < 5, False, f >= 5], (name, f, red)
+got = opened(layer("Cut", (8, square(20)), more='layerType="mask"') + layer("Art", (8, square(600, RED)), more='parentLayerIndex="0"'))
+assert not got["Cut"].visible and got["Cut"].opacity == 1, "still"
 
 # --- A shape tween: points, handles, colours and line widths each go from the first shape's to the next one's ----------
 def outline(points, color, width):

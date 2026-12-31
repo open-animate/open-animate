@@ -113,5 +113,8 @@ void artwork_put_where_shown(const Document &doc, Layer &layer, const std::vecto
 /* `layer`'s drawing as it shows, its points and handles; what each handle still needs for the line beside it as a deform
  * draws it is in CurvePoint::wire_fit_in and wire_fit_out. */
 VectorDrawing drawing_drawn(const Document &doc, const Layer &layer);
+/* What fits `drawn`'s lines to their bend put into the handles of `drawing`, which has the same curves: for what is made from
+ * them where nothing bends it. */
+void drawing_fits_add(VectorDrawing &drawing, const VectorDrawing &drawn);
 
 }  // namespace oanim

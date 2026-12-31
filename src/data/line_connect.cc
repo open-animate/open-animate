@@ -30,7 +30,7 @@ struct LooseEnd {
   bool at_end = false;
   uint64_t point = 0;
   uint64_t parent = 0;
-  float2 pos, shown;
+  float2 pos;
   float width = 0.0f;
   /* The line's length, as shown. */
   float length = 0.0f;
@@ -49,9 +49,11 @@ struct Pair {
 
 }  // namespace
 
-static float2 vector_shown(const LineConnect &how, float2 v)
+/* How long `v` shows. */
+static float length_shown(const LineConnect &how, float2 v)
 {
-  return how.shown.apply_vector(v);
+  const float here = length(how.shown.apply_vector(v));
+  return how.either_side ? std::min(here, length(how.shown.apply_vector({-v.x, v.y}))) : here;
 }
 
 /* Where the tails of two ends cross, the crossing nearest the ends of all; false when they don't. */
@@ -146,7 +148,7 @@ static std::vector<LooseEnd> loose_ends(const VectorDrawing &drawing, const std:
       o.width = std::max(o.width, shape.has_outline ? shape.style.line_width : 0.0f);
     }
   }
-  const float scale = std::sqrt(std::abs(cross(vector_shown(how, {1.0f, 0.0f}), vector_shown(how, {0.0f, 1.0f}))));
+  const float scale = std::sqrt(std::abs(cross(how.shown.apply_vector({1.0f, 0.0f}), how.shown.apply_vector({0.0f, 1.0f}))));
   std::vector<LooseEnd> ends;
   for (int c = 0; c < int(drawing.curves.size()); c++) {
     const Curve &curve = drawing.curves[size_t(c)];
@@ -169,7 +171,7 @@ static std::vector<LooseEnd> loose_ends(const VectorDrawing &drawing, const std:
         TailPlace p;
         p.pos = bezier_eval(ctrl, float(k) / STEPS);
         p.at = s + double(k) / STEPS;
-        p.along = places.empty() ? 0.0f : places.back().along + length(vector_shown(how, p.pos - places.back().pos));
+        p.along = places.empty() ? 0.0f : places.back().along + length_shown(how, p.pos - places.back().pos);
         places.push_back(p);
       }
     }
@@ -186,7 +188,6 @@ static std::vector<LooseEnd> loose_ends(const VectorDrawing &drawing, const std:
       end.point = point.id;
       end.parent = o.parent;
       end.pos = point.pos;
-      end.shown = how.shown.apply(point.pos);
       end.width = o.width * scale;
       end.length = total;
       if (how.trim) {
@@ -328,7 +329,7 @@ LineConnected drawing_lines_connect(VectorDrawing &drawing, const std::vector<ui
       if (a.parent != b.parent) {
         continue;
       }
-      const float gap = distance(a.shown, b.shown);
+      const float gap = length_shown(how, b.pos - a.pos);
       const bool own = a.curve == b.curve;
       if (gap > how.max_gap && (!own || gap <= CLOSE_SHARE * a.length)) {
         result.nearest = result.nearest < 0.0f ? gap : std::min(result.nearest, gap);
@@ -407,7 +408,7 @@ LineConnected drawing_lines_connect(VectorDrawing &drawing, const std::vector<ui
         continue;
       }
       const int a = find(ends[size_t(pair.a)].curve), b = find(ends[size_t(pair.b)].curve);
-      const float gap = distance(ends[size_t(pair.a)].shown, ends[size_t(pair.b)].shown);
+      const float gap = length_shown(how, ends[size_t(pair.b)].pos - ends[size_t(pair.a)].pos);
       if (a != b) {
         const Pair *image = image_of[size_t(k)] >= 0 && free(pairs[size_t(image_of[size_t(k)])]) ?
                                 &pairs[size_t(image_of[size_t(k)])] :
@@ -430,7 +431,7 @@ LineConnected drawing_lines_connect(VectorDrawing &drawing, const std::vector<ui
           const auto [c, d] = run_ends(*image);
           if (c != d) {
             up[size_t(d)] = c;
-            long_as[size_t(c)] += long_as[size_t(d)] + distance(ends[size_t(image->a)].shown, ends[size_t(image->b)].shown);
+            long_as[size_t(c)] += long_as[size_t(d)] + length_shown(how, ends[size_t(image->b)].pos - ends[size_t(image->a)].pos);
             choose(*image);
           }
         }

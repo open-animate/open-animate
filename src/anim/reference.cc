@@ -16,12 +16,14 @@
 #include <vector>
 
 #include "anim/animation.hh"
+#include "anim/bone_curve.hh"
 #include "anim/deform.hh"
 #include "anim/draw_order.hh"
 #include "anim/drivers.hh"
 #include "anim/dynamics.hh"
 #include "anim/edit_pose.hh"
 #include "anim/frame_by_frame.hh"
+#include "anim/joint_patch.hh"
 #include "anim/switch.hh"
 #include "core/log.hh"
 #include "core/parallel.hh"
@@ -278,6 +280,84 @@ static float2 with_driven(const Document &doc, uint64_t layer, const char *name,
   return {driven(doc, layer, name, 0) ? now.x : value.x, driven(doc, layer, name, 1) ? now.y : value.y};
 }
 
+/* A channel's value whichever kind it is, one number as the first of two. */
+static float2 as_pair(float value)
+{
+  return {value, 0.0f};
+}
+static float2 as_pair(float2 value)
+{
+  return value;
+}
+
+/* What a layer's channel shows on frame 0: its setup, and the pose there where it has one apart. */
+template<typename T> struct ShownFirst {
+  T rest{};
+  std::optional<T> pose;
+};
+
+/* Of `source`'s channel `name` (an original's: copies never follow copies). Null where a driver works it out: what that gives
+ * on frame 0 isn't known here. */
+template<typename T> static std::optional<ShownFirst<T>> shown_first(const Document &doc, const Layer &source, const char *name)
+{
+  if (driven(doc, source.id, name, 0) || driven(doc, source.id, name, 1)) {
+    return std::nullopt;
+  }
+  std::optional<ShownFirst<T>> first;
+  /* (Only read.) */
+  for_each_layer_channel(const_cast<Layer &>(source), source, [&](const char *of, auto &ch, auto &value, const auto &, auto &) {
+    if constexpr (std::is_same_v<std::decay_t<decltype(value)>, T>) {
+      if (std::string_view(of) != name) {
+        return;
+      }
+      first = ShownFirst<T>();
+      first->rest = ch.animated() ? ch.evaluate(0) : value - ch.from_action_bones;
+      if (ch.posed()) {
+        first->pose = ch.evaluate(FRAME_POSE);
+      }
+    }
+  });
+  return first;
+}
+
+std::optional<float2> reference_followed_rest(const Document &doc, const Layer &ref, const std::string &name)
+{
+  const Layer *source = ref.is_reference() && !ref.reference.own_channels.count(name) ? layer_find(doc, ref.reference_source) : nullptr;
+  std::optional<float2> rest;
+  if (source) {
+    for_each_layer_channel(const_cast<Layer &>(ref), ref, [&](const char *of, auto &ch, auto &value, const auto &, auto &) {
+      if (of == name && !ch.animated()) {
+        if (const auto first = shown_first<std::decay_t<decltype(value)>>(doc, *source, of)) {
+          rest = as_pair(first->rest);
+        }
+      }
+    });
+  }
+  return rest;
+}
+
+/* `ch` followed the original's channel `name` until its first keys, which it has now: given what it showed on the frame keyed
+ * for frame 0 too (first_setup_key), it gets what it showed there. (Another value there was put there by the edit.) */
+template<typename T>
+static void first_keys_mend(const Document &doc, const Layer &ref, const Layer &source, const char *name, Channel<T> &ch,
+                            float2 shown)
+{
+  if (driven(doc, ref.id, name, 0) || driven(doc, ref.id, name, 1) || ch.keys.front().frame != 0 || (ch.keys.size() < 2 && !ch.posed())) {
+    return;
+  }
+  const float2 put = as_pair(ch.evaluate(0)), was = shown - as_pair(ch.from_action_bones);
+  const std::optional<ShownFirst<T>> first = shown_first<T>(doc, source, name);
+  const auto same = [&](float2 other) { return std::abs(put.x - other.x) <= 1e-5f && std::abs(put.y - other.y) <= 1e-5f; };
+  if (!first || (!same(was) && !same(as_pair(first->rest)))) {
+    return;
+  }
+  const bool posed = ch.posed();
+  ch.set_key(0, first->rest);
+  if (first->pose && !posed) {
+    ch.set_key(FRAME_POSE, *first->pose);
+  }
+}
+
 /* The layer channels it hasn't taken over show the original's (its animation too); keyed on the
  * reference, a channel is its own. */
 static void follow_channels(const Document &doc, Layer &ref, const Layer &source)
@@ -286,12 +366,17 @@ static void follow_channels(const Document &doc, Layer &ref, const Layer &source
   for_each_layer_channel(ref, source, [&](const char *name, auto &ch, auto &value, const auto &original, auto &built) {
     if (ch.animated()) {
       rs.own_channels.insert(name);
+      if (const auto it = rs.taken.following.find(name); it != rs.taken.following.end()) {
+        first_keys_mend(doc, ref, source, name, ch, it->second);
+        rs.taken.following.erase(it);
+      }
     }
     if (!rs.own_channels.count(name)) {
       value = with_driven(doc, ref.id, name, original, value);
       /* Not an edit of its own. */
       ch.last = value;
       ch.has_last = true;
+      rs.taken.following[name] = as_pair(value);
     }
     built = value;
   });
@@ -407,6 +492,7 @@ void references_build(Document &doc)
       return;
     }
     follow_channels(doc, ref, *source);
+    ref.patch_shape = source->patch_shape;
     if (ref.is_group() || source->is_group()) {
       return;
     }
@@ -435,6 +521,71 @@ static bool only_lost_gone_bones(const std::vector<BoneWeight> &now, const std::
 }
 
 /* Edits to one reference's drawing since it was built, into its overrides. */
+/* The looks its shapes were given since it was last built, taken as its own. (Its shapes are the ones it was built with.) */
+static void capture_looks(const Layer &source, Layer &ref)
+{
+  const VectorDrawing &d = ref.drawing;
+  ReferenceSettings &rs = ref.reference;
+  for (size_t i = 0; i < d.shapes.size(); i++) {
+    const Shape &now = d.shapes[i], &was = rs.built_shapes[i];
+    const int si = drawing_shape_index(source.drawing, now.id);
+    if (si < 0) {
+      continue;
+    }
+    const Shape &original = source.drawing.shapes[si];
+    const Style base = shape_colors_keyed(original) ? swapped_look(ref, original) : reference_swapped_style(ref, original.style);
+    ReferenceLook look = rs.looks.count(now.id) ? rs.looks[now.id] : ReferenceLook();
+    bool changed = false;
+    if (!same_color(now.style.fill, was.style.fill)) {
+      look.fill_set = !same_color(now.style.fill, base.fill);
+      look.fill = now.style.fill;
+      changed = true;
+    }
+    if (!same_color(now.style.line, was.style.line)) {
+      look.line_set = !same_color(now.style.line, base.line);
+      look.line = now.style.line;
+      changed = true;
+    }
+    if (now.style.line_width != was.style.line_width) {
+      look.width_set = now.style.line_width != base.line_width;
+      look.line_width = now.style.line_width;
+      changed = true;
+    }
+    if (now.line_align != was.line_align) {
+      look.align_set = now.line_align != original.line_align;
+      look.line_align = now.line_align;
+      changed = true;
+    }
+    if (!(now.style.brush == was.style.brush)) {
+      look.brush_set = !(now.style.brush == base.brush);
+      look.brush = now.style.brush;
+      changed = true;
+    }
+    if (now.has_fill != was.has_fill) {
+      look.has_fill_set = now.has_fill != original.has_fill;
+      look.has_fill = now.has_fill;
+      changed = true;
+    }
+    if (now.has_outline != was.has_outline) {
+      look.has_outline_set = now.has_outline != original.has_outline;
+      look.has_outline = now.has_outline;
+      changed = true;
+    }
+    if (now.hidden != was.hidden) {
+      look.hidden = now.hidden;
+      changed = true;
+    }
+    if (changed) {
+      if (look.empty()) {
+        rs.looks.erase(now.id);
+      }
+      else {
+        rs.looks[now.id] = look;
+      }
+    }
+  }
+}
+
 static void capture_one(const Document &doc, Layer &ref)
 {
   const Layer *source = layer_find(doc, ref.reference_source);
@@ -570,66 +721,11 @@ static void capture_one(const Document &doc, Layer &ref)
       }
     }
     for (size_t i = 0; i < d.shapes.size(); i++) {
-      const Shape &now = d.shapes[i], &was = rs.built_shapes[i];
-      const int si = drawing_shape_index(source->drawing, now.id);
-      if (si < 0) {
-        continue;
-      }
-      const Shape &original = source->drawing.shapes[si];
-      const Style base = shape_colors_keyed(original) ? swapped_look(ref, original) : reference_swapped_style(ref, original.style);
-      ReferenceLook look = rs.looks.count(now.id) ? rs.looks[now.id] : ReferenceLook();
-      bool changed = false;
-      if (!same_color(now.style.fill, was.style.fill)) {
-        look.fill_set = !same_color(now.style.fill, base.fill);
-        look.fill = now.style.fill;
-        changed = true;
-      }
-      if (!same_color(now.style.line, was.style.line)) {
-        look.line_set = !same_color(now.style.line, base.line);
-        look.line = now.style.line;
-        changed = true;
-      }
-      if (now.style.line_width != was.style.line_width) {
-        look.width_set = now.style.line_width != base.line_width;
-        look.line_width = now.style.line_width;
-        changed = true;
-      }
-      if (now.line_align != was.line_align) {
-        look.align_set = now.line_align != original.line_align;
-        look.line_align = now.line_align;
-        changed = true;
-      }
-      if (!(now.style.brush == was.style.brush)) {
-        look.brush_set = !(now.style.brush == base.brush);
-        look.brush = now.style.brush;
-        changed = true;
-      }
-      if (now.has_fill != was.has_fill) {
-        look.has_fill_set = now.has_fill != original.has_fill;
-        look.has_fill = now.has_fill;
-        changed = true;
-      }
-      if (now.has_outline != was.has_outline) {
-        look.has_outline_set = now.has_outline != original.has_outline;
-        look.has_outline = now.has_outline;
-        changed = true;
-      }
-      if (now.hidden != was.hidden) {
-        look.hidden = now.hidden;
-        changed = true;
-      }
-      if (now.name != was.name) {
+      if (drawing_shape_index(source->drawing, d.shapes[i].id) >= 0 && d.shapes[i].name != rs.built_shapes[i].name) {
         refuse("a copy's shapes are named by its original");
       }
-      if (changed) {
-        if (look.empty()) {
-          rs.looks.erase(now.id);
-        }
-        else {
-          rs.looks[now.id] = look;
-        }
-      }
     }
+    capture_looks(*source, ref);
   }
   if (!refused.empty()) {
     /* Beside the cursor too: what was just tried isn't allowed on a copy. Locked points say so in
@@ -644,16 +740,6 @@ static void capture_one(const Document &doc, Layer &ref)
       report_banner(ReportType::Warning, "\"" + ref.name + "\": " + refused, at_mouse);
     }
   }
-}
-
-/* A channel's value whichever kind it is, one number as the first of two. */
-static float2 as_pair(float value)
-{
-  return {value, 0.0f};
-}
-static float2 as_pair(float2 value)
-{
-  return value;
 }
 
 void references_capture(Document &doc)
@@ -684,6 +770,48 @@ void references_capture(Document &doc)
     }
   });
   references_build(doc);
+}
+
+void references_driven_looks(Document &doc)
+{
+  std::set<uint64_t> seen;
+  for (const Driver &driver : doc.drivers) {
+    if (driver.target.path.rfind("shapes[", 0) != 0 || !seen.insert(driver.target.layer).second) {
+      continue;
+    }
+    Layer *ref = layer_find(doc, driver.target.layer);
+    const Layer *source = ref && ref->is_reference() && !ref->is_group() ? layer_find(doc, ref->reference_source) : nullptr;
+    if (!source || !ref->reference.built) {
+      continue;
+    }
+    const std::vector<Shape> &now = ref->drawing.shapes, &was = ref->reference.built_shapes;
+    if (std::equal(now.begin(), now.end(), was.begin(), was.end(),
+                   [](const Shape &a, const Shape &b) { return a.id == b.id; })) {
+      capture_looks(*source, *ref);
+    }
+  }
+}
+
+void references_first_keys(Document &doc)
+{
+  visit_layers(doc.layers, [&](Layer &ref) {
+    ReferenceSettings &rs = ref.reference;
+    const Layer *source = ref.is_reference() && !rs.taken.following.empty() ? layer_find(doc, ref.reference_source) : nullptr;
+    if (!source) {
+      return;
+    }
+    for_each_layer_channel(ref, *source, [&](const char *name, auto &ch, auto & /*value*/, const auto & /*original*/, auto & /*built*/) {
+      const auto it = rs.taken.following.find(name);
+      if (it == rs.taken.following.end() || !(ch.animated() || rs.own_channels.count(name))) {
+        return;
+      }
+      if (ch.animated()) {
+        first_keys_mend(doc, ref, *source, name, ch, it->second);
+      }
+      /* (Its own with no key, Auto Keying off: what it is on every frame.) */
+      rs.taken.following.erase(it);
+    });
+  });
 }
 
 void references_taken_keep(Document &doc)
@@ -2241,8 +2369,9 @@ static void bone_taken(Layer &layer, const Layer &by)
 {
   layer.parent_bone = by.parent_bone;
   layer.parent_bone_points = by.parent_bone_points;
-  layer.parent_bone_curve = by.parent_bone_curve;
   layer.parent_bone_chain_end = by.parent_bone_chain_end;
+  layer.parent_bone_head = by.parent_bone_head;
+  layer.parent_bone_tail = by.parent_bone_tail;
   layer.parent_bone_attach = by.parent_bone_attach;
   layer.parent_bone_turn = by.parent_bone_turn;
 }
@@ -2286,6 +2415,13 @@ static FramePlace place_of(const Transform2D &t, const FramePlace &like, int fra
 static bool flat(const Transform2D &t)
 {
   return std::fabs(t.a * t.d - t.b * t.c) < 1e-9f;
+}
+
+/* Whether something shows as a point, no width nor height left: nothing says where a copy that shows so is to be. One whose
+ * original is flat does, whatever its own size is. */
+static bool to_a_point(const Transform2D &t)
+{
+  return length(float2(t.a, t.b)) < 1e-6f && length(float2(t.c, t.d)) < 1e-6f;
 }
 
 /* Whether a reference took over any of its original's transform. */
@@ -2576,6 +2712,7 @@ static Layer carried_form(const Document &doc, const Layer &ref, const Layer *by
     return form;
   }
   bone_taken(form, *by);
+  form.parent_bone_attach = by->points_follow_bone() ? by->attach_as_whole() : by->parent_bone_attach;
   form.parent_bone_points = false;
   return form;
 }
@@ -2646,8 +2783,6 @@ static std::vector<FramePlace> places_kept(Document &was, Document *now, const L
   int still = 0;
   Layer form = carried_form(was, ref, by);
   const bool in_group = by && layer_inside(was, ref.id, by->id);
-  /* What it is like on the last frame it isn't flat on: keyed so far, it may be between two keys that turn it over. */
-  std::optional<FramePlace> like;
   std::optional<std::pair<Transform2D, Transform2D>> before;
   for (int frame = FRAME_POSE; frame <= last && still < PLACES_STILL; frame++) {
     if (frame == FRAME_POSE && !document_posed(was) && !(now && document_posed(*now))) {
@@ -2665,10 +2800,15 @@ static std::vector<FramePlace> places_kept(Document &was, Document *now, const L
         /* A bone moving the drawing's points moves them all as it would the layer (but along its curve, near enough). */
         Layer &binder = *layer_find(was, by->id);
         const bool points = binder.parent_bone_points;
+        const BoneAttach attach = binder.parent_bone_attach;
         const Transform2D unmoved = layer_world_transform(was, there.reference_source);
+        if (binder.points_follow_bone()) {
+          binder.parent_bone_attach = binder.attach_as_whole();
+        }
         binder.parent_bone_points = false;
         world = world * (unmoved.inverted() * layer_world_transform(was, there.reference_source));
         binder.parent_bone_points = points;
+        binder.parent_bone_attach = attach;
       }
       if (with != 0) {
         const Transform2D in = layer_world_transform(was, with);
@@ -2686,16 +2826,22 @@ static std::vector<FramePlace> places_kept(Document &was, Document *now, const L
     }
     /* (The group it is in moves the points in it as it would it whole, too.) */
     Layer *group = in_group ? layer_find(broken, by->id) : nullptr;
+    const BoneAttach whole = group && group->points_follow_bone() ? group->attach_as_whole() :
+                             group                                ? group->parent_bone_attach :
+                                                                    BoneAttach::Body;
     const bool points = group && std::exchange(group->parent_bone_points, false);
+    const BoneAttach attach = group ? std::exchange(group->parent_bone_attach, whole) : BoneAttach::Body;
     const Transform2D carried = group_goes * layer_world_transform_with(broken, ref.id, Transform2D(), frame == 0);
     if (group) {
       group->parent_bone_points = points;
+      group->parent_bone_attach = attach;
     }
-    if (!like || (std::fabs(shown.scale.x) > 1e-6f && std::fabs(shown.scale.y) > 1e-6f)) {
-      like = {frame, shown.position, shown.shear, shown.scale, shown.rotation};
-    }
+    const FramePlace like = {frame, shown.position, shown.shear, shown.scale, shown.rotation};
     /* (In a group flat then it can be anywhere: where it was.) */
-    FramePlace place = flat(carried) ? (places.empty() ? *like : places.back()) : place_of(carried.inverted() * world, *like, frame);
+    FramePlace place = flat(carried)      ? (places.empty() ? like : places.back()) :
+                       /* (Its own values stay: made as small as it showed, they would be gone.) */
+                       to_a_point(world) ? like :
+                                           place_of(carried.inverted() * world, like, frame);
     place.frame = frame;
     /* A whole turn more or less is the same place: the way it went on from the frame before. */
     const float turn = place.rotation - shown.rotation;
@@ -3094,7 +3240,7 @@ static bool holds_own(const Document &doc, const Layer &group)
   });
 }
 
-/* A bone layer in a group that bends its drawings (Deform: Points or Curve) isn't moved by the group's bone. */
+/* A bone layer in a group that bends its drawings (Deform: Curve) isn't moved by the group's bone. */
 static bool not_moved_by(const Layer &ref, const Layer &by)
 {
   return ref.is_bone_layer() && by.id != ref.reference_source && by.points_follow_bone();
@@ -3138,7 +3284,7 @@ static const Layer *bone_shown_by(const Document &doc, const Layer &ref)
 }
 
 /* The layer whose Parent Bone moves what a reference shows and goes on moving it broken: bone_shown_by's, or the group it
- * is in with its original where that bends its drawings (Deform: Points or Curve). A reference in one turns as its
+ * is in with its original where that bends its drawings (Deform: Curve). A reference in one turns as its
  * original does, about the bone as far aside as it is; broken, its points turn about the bone itself. (Carried whole by
  * the group it does so already.) */
 static const Layer *bone_moved_by(const Document &doc, const Layer &ref)
@@ -3182,7 +3328,7 @@ static bool reference_bends_apart(const Document &doc, const Layer &ref)
     return false;
   }
   const Layer &by = layer_bone_binder(doc, *source);
-  return by.parent_bone != 0 ? by.parent_bone_points && by.parent_bone_curve : layer_weighted(*source);
+  return by.parent_bone != 0 ? layer_bends_along_curve(doc, by) : layer_weighted(*source);
 }
 
 void reference_group_as_made(Document &doc, const Layer &source, Layer &ref)
@@ -4160,7 +4306,7 @@ static bool put_where_they_showed(Film &film, Document &doc, const std::vector<u
                         0;
           const std::optional<Transform2D> goes = moved_whole(d.at, d.shown), went = moved_whole(d.at, was.shown);
           p.can = goes && went;
-          if (!p.can || flat(*goes) || flat(d.local)) {
+          if (!p.can || flat(*goes) || flat(d.local) || to_a_point(*went)) {
             continue;
           }
           if (!p.like || (std::fabs(d.own.scale.x) > 1e-6f && std::fabs(d.own.scale.y) > 1e-6f)) {
@@ -4476,6 +4622,7 @@ void references_break(Document &doc, const std::vector<uint64_t> &ids, const std
       way.boneless.push_back(rig);
     }
   }
+  joint_patches_broken(doc, *before);
   broken_say(doc, way);
 }
 
@@ -4684,12 +4831,39 @@ static int changes_pushed(Document &doc, Layer &ref, ReferenceKind kind, uint64_
   const bool looks = all || kind == ReferenceKind::Looks || kind == ReferenceKind::Look || kind == ReferenceKind::Styles;
   const auto look_goes = [&](uint64_t shape) { return looks && (kind != ReferenceKind::Look || shape == which); };
   const char *settings[] = {"fill", "line", "line_width", "line_align", "brush", "has_fill", "has_outline"};
+  /* The copy shows a colour of its own on every frame, so the original's keys for it go, as those of any other channel do for
+   * the copy's: how many, and of what. */
+  int color_keys = 0;
+  std::set<std::string> colors_of;
+  const auto color_pushed = [&](Shape &shape, bool fill, Color to) {
+    ColorKeys &keys = fill ? shape.fill_color_keys : shape.line_color_keys;
+    if (keys.made()) {
+      std::set<std::pair<std::string, int>> had;
+      for (const Channel<float> &ch : keys) {
+        for (const Key<float> &k : ch.keys) {
+          had.insert({"", k.frame});
+        }
+        for (const auto &[action, list] : ch.actions) {
+          for (const Key<float> &k : list) {
+            had.insert({action.empty() ? "main" : "in " + action, k.frame});
+          }
+        }
+      }
+      color_keys += int(std::count_if(had.begin(), had.end(), [](const auto &k) { return k.second != 0; }));
+      if (!had.empty()) {
+        colors_of.insert(fill ? "Fill Color" : "Line Color");
+      }
+      keys.clear();
+    }
+    (fill ? shape.style.fill : shape.style.line) = to;
+  };
   if (swaps || looks) {
     each_drawing([&](int, VectorDrawing &original) {
       for (Shape &shape : original.shapes) {
         /* Recolors, worked out on the original's colours as they are, as the reference shows them: not one on another's, nor
          * on a colour of its own just put there. */
-        Style recolored = reference_swapped_style(ref, shape.style);
+        Style recolored = shape_colors_keyed(shape) ? swapped_look(ref, shape) : reference_swapped_style(ref, shape.style);
+        const Style own = shape.style;
         const auto look = rs.looks.find(shape.id);
         if (look != rs.looks.end() && kind != ReferenceKind::Swaps) {
           recolored.fill = look->second.fill_set ? look->second.fill : recolored.fill;
@@ -4705,6 +4879,12 @@ static int changes_pushed(Document &doc, Layer &ref, ReferenceKind kind, uint64_
             }
           }
           if (!push.empty()) {
+            if (push.fill_set) {
+              color_pushed(shape, true, push.fill);
+            }
+            if (push.line_set) {
+              color_pushed(shape, false, push.line);
+            }
             apply_look(shape, push);
             shape.hidden = false;
             applied++;
@@ -4712,8 +4892,12 @@ static int changes_pushed(Document &doc, Layer &ref, ReferenceKind kind, uint64_
         }
         /* Recolors change the original's shapes: all of them, or one. */
         if (swaps) {
-          shape.style.fill = recolored.fill;
-          shape.style.line = recolored.line;
+          if (!(recolored.fill == own.fill)) {
+            color_pushed(shape, true, recolored.fill);
+          }
+          if (!(recolored.line == own.line)) {
+            color_pushed(shape, false, recolored.line);
+          }
         }
       }
     });
@@ -4738,16 +4922,24 @@ static int changes_pushed(Document &doc, Layer &ref, ReferenceKind kind, uint64_
     const ReferenceSwap sw = rs.swaps[which];
     each_drawing([&](int, VectorDrawing &original) {
       for (Shape &shape : original.shapes) {
-        if (sw.fill && same_color(shape.style.fill, sw.from)) {
-          shape.style.fill = sw.to;
+        /* (By its setup, where it has keys: swapped_look.) */
+        const bool fill = sw.fill && same_color(shape_setup_color(shape, true), sw.from);
+        const bool line = sw.line && same_color(shape_setup_color(shape, false), sw.from);
+        if (fill) {
+          color_pushed(shape, true, sw.to);
         }
-        if (sw.line && same_color(shape.style.line, sw.from)) {
-          shape.style.line = sw.to;
+        if (line) {
+          color_pushed(shape, false, sw.to);
         }
       }
     });
     rs.swaps.erase(rs.swaps.begin() + std::ptrdiff_t(which));
     applied++;
+  }
+  if (color_keys > 0) {
+    report(ReportType::Info, "\"" + source->name + "\" lost " + std::to_string(color_keys) + (color_keys == 1 ? " key" : " keys") +
+                                 " of its own (" + (colors_of.size() > 1 ? "Fill Color and Line Color" : *colors_of.begin()) +
+                                 "), which the copy didn't have");
   }
   return applied;
 }

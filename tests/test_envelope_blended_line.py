@@ -185,7 +185,7 @@ art.name = "Art"
 art.add_curve(drawing)
 art.set_shape_style(0, line_width=0.0)
 assert ops.object.modifier_add(type="CURVE_DEFORM") == {'FINISHED'}
-art.modifier_set(0, layer=line.name, shape=line.shapes[0][0], precision=0.0, curve_method="ENVELOPE")
+art.modifier_set(0, layer=line.name, shape=line.shapes[0][0], precision=0.0, curve_method="ENVELOPE", even_spacing=False)
 doc.frame_current = 6
 line.set_point(2, bent[1][3])
 line.place_handle(0, 1, "OUT", bent[1][1], keep_other=True)

@@ -123,6 +123,29 @@ struct PoseAsset {
   bool operator==(const PoseAsset &) const = default;
 };
 
+/* What a Joint Patch's crease is: the front piece's line where its overlap on the setup frame ended, growing as the piece
+ * turns (WhenBent), running on from the corners between the two (Always), or what of it is outside a shape drawn for it,
+ * the two joined only inside that (Shape). */
+enum class JointCrease : uint8_t { WhenBent, Always, Shape };
+
+/* Two vector layers drawn as one shape where they overlap (anim/joint_patch.hh). One patch on both: which is in front is
+ * by the order they are drawn in. Its Length and Side, which can be keyed, are layer `a`'s (Layer::joint_settings). */
+struct JointPatch {
+  uint64_t id = 0;
+  uint64_t a = 0, b = 0;
+  JointCrease crease = JointCrease::WhenBent;
+  /* The layer that is its shape (Layer::patch_shape), 0 for none; kept while another crease is picked. */
+  uint64_t shape = 0;
+  /* Its end cut straight, rather than by the front piece's brush (its taper, or round). */
+  bool flat = false;
+  /* On in the viewport, and in renders. */
+  bool enabled = true;
+  bool render = true;
+  /* Shown open in the Masking tab. */
+  bool show_expanded = true;
+  bool operator==(const JointPatch &) const = default;
+};
+
 struct SwitchLink {
   uint64_t id = 0;
   /* The member whose Switch channel holds the group's keys. */
@@ -350,6 +373,9 @@ struct Document {
    * mouth. */
   std::vector<SwitchLink> switch_links;
   uint64_t next_switch_link = 1;
+  /* Layers joined into one shape where they overlap, in the order they were made. */
+  std::vector<JointPatch> joint_patches;
+  uint64_t next_joint_patch = 1;
   /* Poses saved in this file, in the order the shelf shows them (PoseAsset). */
   std::vector<PoseAsset> poses;
   uint64_t next_pose_id = 1;
@@ -508,8 +534,9 @@ bool layer_clip_card(const Document &doc, const Layer &layer, MaskKind kind, Lay
  * layer_draws_hard's. */
 bool layer_clip_soft(const Document &doc, const Layer &layer, bool stamp_alpha);
 /* Whether a layer draws only fully solid or fully clear pixels (solid fills, plain lines, full opacity, no masks of
- * its own unless `own_masks`). `stamp_alpha`: a brushed line's soft stamps over its own fill count too. */
-bool layer_draws_hard(const Layer &layer, bool own_masks, bool stamp_alpha);
+ * its own unless `own_masks`). `stamp_alpha`: a brushed line's soft stamps over its own fill count too. `area`: only the
+ * parts an Alpha Mask's area takes (its Mask With). */
+bool layer_draws_hard(const Layer &layer, bool own_masks, bool stamp_alpha, const MaskStep *area = nullptr);
 /* Whether a shape's line lies wholly over its own fill (Inside, plain stamps), covering nothing the fill doesn't. */
 bool shape_line_covered(const Shape &s);
 /* What each layer with Clip to Below clips to now (0: nothing), by id: taken before layers move. */
@@ -569,6 +596,38 @@ class MasksShownWithin {
 };
 /* Those hidden groups, one within another's picture: for what is kept of a layer's masks, which go by them. */
 const std::vector<uint64_t> &masks_shown_within();
+/* Follow Draw Order (LayerMask::follow_order). Whether a card can be followed: it starts from nothing (Hide All), and
+ * the areas added to it are all what is inside layers. */
+bool mask_card_can_follow(const LayerMask &card);
+/* A Clip to Layers card: one that is followed, or was made to be and has no layers left. */
+bool mask_card_is_clip(const LayerMask &card);
+/* The card whose masking layers `layer` is drawn on piece by piece, or null: its first that is on, asks for it and can. */
+const LayerMask *layer_follow_card(const Layer &layer, bool render);
+/* The drawings such a card adds, none of them in `layer` itself, each once. */
+std::vector<uint64_t> mask_follow_drawings(const Document &doc, const Layer &layer, const LayerMask &card);
+/* A layer drawn only on `onto` of its follow card's masking layers. `rest`: on those that aren't drawn themselves (left
+ * out by Local View, say), in the layer's own place. */
+struct MaskPiece {
+  uint64_t layer = 0;
+  std::vector<uint64_t> onto;
+  bool rest = false;
+  bool operator==(const MaskPiece &) const = default;
+};
+/* While it lives, on this thread, the layers `pieces` name are masked for that piece alone, whoever asks for their cards
+ * (besides the pieces already set, or with `alone` instead of them). */
+class MaskPiecesScope {
+ public:
+  explicit MaskPiecesScope(const std::vector<MaskPiece> &pieces, bool alone = false);
+  ~MaskPiecesScope();
+  MaskPiecesScope(const MaskPiecesScope &) = delete;
+  MaskPiecesScope &operator=(const MaskPiecesScope &) = delete;
+
+ private:
+  std::vector<MaskPiece> was_;
+  bool changed_ = false;
+};
+/* The piece of `layer` being drawn, or null. */
+const MaskPiece *mask_piece_now(uint64_t layer);
 /* A layer's cards and those of each kind shown as they apply (layer_mask_cards' Shape Masks and the Alpha Masks
  * there are), in layer.masks' places, with Clip to Below's card after them: for the summary. */
 std::vector<LayerMask> layer_mask_cards_both(const Document &doc, const Layer &layer);
@@ -613,6 +672,8 @@ Transform2D layer_relative_to_setup(const Document &doc, uint64_t from, uint64_t
 /* The same with the bones at rest (as on the setup frame): where a layer is before any Parent Bone
  * moves it. */
 Transform2D layer_setup_world_transform(const Document &doc, uint64_t id);
+/* Where a layer is on the setup frame altogether: bones at rest, and it and its groups placed by their frame 0 keys. */
+Transform2D layer_first_world_transform(const Document &doc, uint64_t id);
 /* The drawing a layer shows: its own, or its reference source's. */
 const VectorDrawing &layer_drawing(const Document &doc, const Layer &layer);
 /* Every layer in Layers-editor order (top first), depth-first. */
@@ -644,6 +705,8 @@ void layer_masks_remap(Layer &layer, const std::map<uint64_t, uint64_t> &remap);
 void layer_links_map(Layer &layer, const std::function<uint64_t(uint64_t)> &map);
 /* Removes a layer and makes a neighbour active. References to it become ordinary layers. */
 bool document_remove_layer(Document &doc, uint64_t id);
+/* Removes the layer `id` where it is a Joint Patch's shape that no patch uses any more. */
+void document_remove_patch_shape(Document &doc, uint64_t id);
 /* Moves a layer up (-1) or down (+1) among its siblings. */
 bool document_move_layer(Document &doc, uint64_t id, int direction);
 /* Moves a layer into a group (at the top), or out to its parent's level when target is 0. */

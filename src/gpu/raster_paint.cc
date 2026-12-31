@@ -13,6 +13,7 @@
 #include "gpu/scene_renderer.hh"
 #include "gpu/traced_line.hh"
 #include "gpu/traced_stroke.hh"
+#include "data/camera.hh"
 #include "data/document.hh"
 #include "data/layer.hh"
 #include "data/raster_mask.hh"
@@ -33,18 +34,10 @@ void raster_stroke_begin(RasterStroke &stroke, const Layer &layer, bool erase)
 }
 
 /* A picture's pixels, tile by tile as floats, written into and made tiles at the end. */
-struct TileFloats {
-  std::map<int64_t, std::vector<float>> tiles;
-  float *at(int64_t x, int64_t y)
-  {
-    const int tx = int(x >= 0 ? x / T : (x - T + 1) / T), ty = int(y >= 0 ? y / T : (y - T + 1) / T);
-    std::vector<float> &t = tiles[raster_tile_key(tx, ty)];
-    if (t.empty()) {
-      t.assign(size_t(T * T * 4), 0.0f);
-    }
-    return &t[(size_t(y - int64_t(ty) * T) * size_t(T) + size_t(x - int64_t(tx) * T)) * 4];
-  }
-};
+static int raster_tile_of(int64_t pixel)
+{
+  return int(pixel >= 0 ? pixel / T : (pixel - T + 1) / T);
+}
 
 bool layer_seen(const Document &doc, const Layer &layer, float *r_opacity)
 {
@@ -64,45 +57,68 @@ bool layer_seen(const Document &doc, const Layer &layer, float *r_opacity)
   return true;
 }
 
+bool paint_window(const Document &doc, const Transform2D &to_pixels, int64_t most, PaintWindow *r_window)
+{
+  const float half_w = float(std::max(doc.width, 1)) / float(std::max(doc.height, 1));
+  float2 camera[4];
+  camera_frame_corners(doc, camera);
+  const float2 middle = (camera[0] + camera[2]) * 0.5f;
+  /* The camera's frame so many times its size, and with `middle_too` the document's own. */
+  const auto fit = [&](float size, bool middle_too, float2 *r_lo, float2 *r_hi) {
+    float2 lo(1e30f, 1e30f), hi(-1e30f, -1e30f);
+    for (int k = 0; k < (middle_too ? 8 : 4); k++) {
+      const float2 corner = k < 4 ? middle + (camera[k] - middle) * size :
+                                    float2(k == 4 || k == 7 ? -half_w : half_w, k < 6 ? -1.0f : 1.0f) * size;
+      const float2 p = to_pixels.apply(corner);
+      if (!(std::abs(p.x) < 1e9f && std::abs(p.y) < 1e9f)) {
+        return false;
+      }
+      lo = float2(std::min(lo.x, p.x), std::min(lo.y, p.y));
+      hi = float2(std::max(hi.x, p.x), std::max(hi.y, p.y));
+    }
+    *r_lo = lo;
+    *r_hi = hi;
+    return lo.x < hi.x && lo.y < hi.y;
+  };
+  float2 lo, hi;
+  int64_t w = 0, h = 0;
+  /* The first that isn't too many pixels, or what of the camera's frame lies nearest its middle. */
+  for (const auto &[size, middle_too] : {std::pair(1.5f, true), std::pair(1.5f, false), std::pair(1.0f, false)}) {
+    if (!fit(size, middle_too, &lo, &hi)) {
+      if (middle_too) {
+        continue;
+      }
+      return false;
+    }
+    r_window->x0 = int64_t(std::floor(lo.x));
+    r_window->y0 = int64_t(std::floor(lo.y));
+    w = int64_t(std::ceil(hi.x)) - r_window->x0;
+    h = int64_t(std::ceil(hi.y)) - r_window->y0;
+    if (w <= most && h <= most && w * h <= PAINT_WINDOW_MOST) {
+      break;
+    }
+  }
+  const int64_t cut_w = std::min(w, most), cut_h = std::min({h, most, PAINT_WINDOW_MOST / cut_w});
+  r_window->x0 += (w - cut_w) / 2;
+  r_window->y0 += (h - cut_h) / 2;
+  r_window->w = int(cut_w);
+  r_window->h = int(cut_h);
+  return true;
+}
+
 std::shared_ptr<const RasterImage> raster_layers_seen(const Document &doc, const Layer &painted, const RasterImage &own,
                                                       bool gpu)
 {
   OANIM_PROFILE("raster_layers_seen");
   const float ps = std::max(own.pixel_size, 1e-9f);
-  /* The window: the camera's frame, a quarter wider each way, in the layer's pixels (as Line Art's walls). */
-  const float half_w = float(std::max(doc.width, 1)) / float(std::max(doc.height, 1));
   const Transform2D to_pixels = Transform2D::scaling({1.0f / ps, 1.0f / ps}) *
                                 layer_world_transform(doc, painted.id).inverted();
-  float2 lo(1e30f, 1e30f), hi(-1e30f, -1e30f);
-  for (const float2 c : {float2(-half_w, -1.0f), float2(half_w, -1.0f), float2(half_w, 1.0f), float2(-half_w, 1.0f)}) {
-    const float2 p = to_pixels.apply(c * 1.5f);
-    lo = float2(std::min(lo.x, p.x), std::min(lo.y, p.y));
-    hi = float2(std::max(hi.x, p.x), std::max(hi.y, p.y));
-  }
-  if (!(lo.x < hi.x && lo.y < hi.y) || !std::isfinite(lo.x) || !std::isfinite(hi.y)) {
+  PaintWindow window;
+  if (!paint_window(doc, to_pixels, 8192, &window)) {
     return nullptr;
   }
-  const int64_t x0 = int64_t(std::floor(lo.x)), y0 = int64_t(std::floor(lo.y));
-  const int w = int(std::clamp<int64_t>(int64_t(std::ceil(hi.x)) - x0, 1, 4096));
-  const int h = int(std::clamp<int64_t>(int64_t(std::ceil(hi.y)) - y0, 1, 4096));
-
-  /* Its own pixels everywhere first: past the window it takes up only its own. */
-  TileFloats out;
-  {
-    std::vector<float> px(size_t(RASTER_TILE) * RASTER_TILE * 4);
-    for (const auto &[key, tile] : own.tiles) {
-      raster_tile_floats(*tile, px.data());
-      out.tiles[key] = px;
-    }
-  }
-  const auto clear_window = [&]() {
-    for (int j = 0; j < h; j++) {
-      for (int i = 0; i < w; i++) {
-        float *o = out.at(x0 + i, y0 + j);
-        o[0] = o[1] = o[2] = o[3] = 0.0f;
-      }
-    }
-  };
+  const int64_t x0 = window.x0, y0 = window.y0;
+  const int w = window.w, h = window.h;
 
   /* On the GPU: the document rendered as the viewport shows it (no guides), the layer's pixel (i, j) on the render's
    * (i - x0, j - y0) from its bottom left. */
@@ -111,28 +127,14 @@ std::shared_ptr<const RasterImage> raster_layers_seen(const Document &doc, const
   const Transform2D to_render = Transform2D{1.0f, 0.0f, 0.0f, 1.0f, -float(x0), -float(y0)} * to_pixels;
   std::vector<uint8_t> rgba;
   int rw = 0, rh = 0;
-  if (gpu && renderer->render(doc, w, h, to_render, 8, 4) != 0 && renderer->read_pixels(rgba, &rw, &rh) && rw == w &&
-      rh == h)
+  std::vector<float> laid;
+  if (!(gpu && renderer->render(doc, w, h, to_render, 8, 4) != 0 && renderer->read_pixels(rgba, &rw, &rh) && rw == w &&
+        rh == h))
   {
-    clear_window();
-    for (int r = 0; r < h; r++) {
-      const int j = h - 1 - r;
-      for (int i = 0; i < w; i++) {
-        const uint8_t *q = &rgba[(size_t(r) * size_t(w) + size_t(i)) * 4];
-        if (q[3] == 0) {
-          continue;
-        }
-        float *o = out.at(x0 + i, y0 + j);
-        for (int c = 0; c < 4; c++) {
-          o[c] = float(q[c]) / 255.0f;
-        }
-      }
-    }
-  }
-  else {
     /* Without one: the shown raster layers laid over each other at their opacities, bottom first, each read at the
      * pixel under this one's middle. */
-    clear_window();
+    rgba.clear();
+    laid.assign(size_t(w) * size_t(h) * 4, 0.0f);
     const std::vector<const Layer *> flat = document_layers_flat(doc);
     for (auto it = flat.rbegin(); it != flat.rend(); ++it) {
       const Layer &l = **it;
@@ -172,7 +174,7 @@ std::shared_ptr<const RasterImage> raster_layers_seen(const Document &doc, const
           if (a <= 0.0f) {
             continue;
           }
-          float *o = out.at(x0 + i, y0 + j);
+          float *o = &laid[(size_t(j) * size_t(w) + size_t(i)) * 4];
           for (int c = 0; c < 4; c++) {
             o[c] = q[c] * opacity + o[c] * (1.0f - a);
           }
@@ -180,11 +182,51 @@ std::shared_ptr<const RasterImage> raster_layers_seen(const Document &doc, const
       }
     }
   }
+  /* Its own pixels past the window: there it takes up only its own. */
   auto image = std::make_shared<RasterImage>();
   image->pixel_size = own.pixel_size;
-  for (auto &[key, px] : out.tiles) {
-    if (RasterTilePtr tile = raster_tile_make(px.data())) {
-      image->tiles[key] = std::move(tile);
+  std::vector<int64_t> keys;
+  for (int ty = raster_tile_of(y0); ty <= raster_tile_of(y0 + h - 1); ty++) {
+    for (int tx = raster_tile_of(x0); tx <= raster_tile_of(x0 + w - 1); tx++) {
+      keys.push_back(raster_tile_key(tx, ty));
+    }
+  }
+  std::vector<RasterTilePtr> made(keys.size());
+  parallel_for(keys.size(), 4, [&](size_t begin, size_t end) {
+    std::vector<float> px(size_t(T) * T * 4);
+    for (size_t k = begin; k < end; k++) {
+      const int64_t left = int64_t(raster_tile_x(keys[k])) * T - x0, bottom = int64_t(raster_tile_y(keys[k])) * T - y0;
+      const auto found = own.tiles.find(keys[k]);
+      const bool whole = left >= 0 && bottom >= 0 && left + T <= w && bottom + T <= h;
+      if (!whole && found != own.tiles.end()) {
+        raster_tile_floats(*found->second, px.data());
+      }
+      else {
+        std::fill(px.begin(), px.end(), 0.0f);
+      }
+      for (int64_t j = std::max<int64_t>(bottom, 0); j < std::min<int64_t>(bottom + T, h); j++) {
+        for (int64_t i = std::max<int64_t>(left, 0); i < std::min<int64_t>(left + T, w); i++) {
+          float *o = &px[(size_t(j - bottom) * T + size_t(i - left)) * 4];
+          if (!laid.empty()) {
+            std::copy_n(&laid[(size_t(j) * size_t(w) + size_t(i)) * 4], 4, o);
+            continue;
+          }
+          const uint8_t *q = &rgba[(size_t(h - 1 - j) * size_t(w) + size_t(i)) * 4];
+          for (int c = 0; c < 4; c++) {
+            o[c] = q[3] ? float(q[c]) / 255.0f : 0.0f;
+          }
+        }
+      }
+      made[k] = raster_tile_make(px.data());
+    }
+  });
+  image->tiles = own.tiles;
+  for (size_t k = 0; k < keys.size(); k++) {
+    if (made[k]) {
+      image->tiles[keys[k]] = std::move(made[k]);
+    }
+    else {
+      image->tiles.erase(keys[k]);
     }
   }
   return image;
@@ -200,7 +242,8 @@ void raster_stroke_sample(RasterStroke &stroke, const Document &doc, const Layer
 
 void raster_stroke_line_art(RasterStroke &stroke, const Document &doc, const Layer &layer, bool inside)
 {
-  stroke.line_art = inside ? line_art_walls(doc, layer, stroke.before, stroke.before.pixel_size) : nullptr;
+  stroke.line_art = inside ? line_art_walls(doc, layer, stroke.before, stroke.before.pixel_size, doc.camera.position) :
+                             nullptr;
 }
 
 void raster_stroke_selection(RasterStroke &stroke, const Document &doc, const Layer &layer)
@@ -404,13 +447,15 @@ void raster_stroke_end(RasterStroke &stroke, Layer &layer)
 }
 
 void raster_stroke_start(RasterStroke &stroke, const Document &doc, const Layer &layer, const BrushSettings &brush,
-                         bool erase, bool inside_line_art, bool gpu)
+                         bool erase, bool inside_line_art, bool gpu, const Document *shown)
 {
   traced_paper_frame_set(float(doc.width) / float(std::max(doc.height, 1)), 2.0f / float(std::max(doc.height, 1)));
   raster_stroke_begin(stroke, layer, erase);
   raster_stroke_selection(stroke, doc, layer);
-  raster_stroke_line_art(stroke, doc, layer, inside_line_art);
-  raster_stroke_sample(stroke, doc, layer, brush, gpu);
+  const Layer *shown_layer = shown ? layer_find(*shown, layer.id) : nullptr;
+  const Document &there = shown_layer ? *shown : doc;
+  raster_stroke_line_art(stroke, there, shown_layer ? *shown_layer : layer, inside_line_art);
+  raster_stroke_sample(stroke, there, shown_layer ? *shown_layer : layer, brush, gpu);
   raster_stroke_mirror(stroke, layer);
 }
 

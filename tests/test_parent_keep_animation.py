@@ -9,6 +9,7 @@ Run with:  OpenAnimate --background --python tests/test_parent_keep_animation.py
 
 import math
 
+import _oanim
 import oanim
 
 layers = oanim.data.layers
@@ -70,6 +71,11 @@ now = placed()
 for f in was:
     assert all(close(a, b) for a, b in zip(now[f], was[f])), ("frame %d stays" % f, now[f], was[f])
 assert all(close(a, b) for a, b in zip([prop.to_document(p[:2]) for p in prop.points], setup)), "the setup too"
+# Again, already on it: nothing to do, and each layer is left where it was in memory (the list clicked goes on with them).
+layers.active = prop
+held = [(l.id, _oanim.layer_address(l.id)) for l in layers.all()]
+assert ops.layer.parent_bone_set(bone="leg", keep_animation="1") == {'CANCELLED'}
+assert [(l.id, _oanim.layer_address(l.id)) for l in layers.all()] == held
 layers.active = prop
 assert ops.layer.parent_bone_set(bone="", keep_animation="1") == {'FINISHED'}
 now = placed()
@@ -98,7 +104,7 @@ assert ops.layer.move_to_group(group=str(rig.id)) == {'FINISHED'}
 dots = next(l for l in layers.all() if l.name == "dots")
 layers.active = dots
 assert ops.layer.parent_bone_set(bone="arm") == {'FINISHED'}
-assert dots.parent_bone_deform == "POINTS"
+assert dots.parent_bone_deform == "CURVE"
 
 
 def shown_dots():

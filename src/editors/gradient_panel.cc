@@ -464,6 +464,10 @@ void properties_gradient_tab(Context &C)
   if (g.stops.size() < 2) {
     return;
   }
+  if (layer.locked) {
+    ImGui::TextDisabled("The layer is locked.");
+    return;
+  }
   active_stop_follow_selection(layer);
   const rna::PointerRNA ptr{&layer, &Layer::rna()};
   const char *path = "oanim.data.layers.active";

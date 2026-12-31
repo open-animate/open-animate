@@ -5,6 +5,7 @@ the other takes them.
 Run with:  OpenAnimate --background --python tests/test_boolean_cutter_stays.py
 """
 
+import _oanim
 import oanim
 
 doc, layers, ops, wm = oanim.data.document, oanim.data.layers, oanim.ops, oanim.wm
@@ -115,5 +116,24 @@ for others in (0, 1):
     told = apply("One")
     assert told.startswith("Applied as on frame 0: the frames where the layers move may look different now"), told
     assert told.endswith('. "Cutter" stays: the Boolean on "Two" uses it too') == bool(others), told
+
+# --- Of two targets the second can't be applied (its own cutter is locked): all as it was, each layer where it was in memory ---
+scene()
+boolean("Two")
+box("Locked", 0.6, 0.0, 1.0, 0.4)
+layers.active = layers["Two"]
+assert ops.object.modifier_add(type="BOOLEAN", targets="Locked", operation="SUBTRACT") == FIN
+box("Three", -0.6, -0.4, 0.0, 0.0)
+boolean("Three")
+box("Whole", -1.0, -1.0, 1.0, 1.0)
+layers.active = layers["Whole"]
+assert ops.object.modifier_add(type="BOOLEAN", targets="Three|Two", operation="SUBTRACT") == FIN
+layers["Locked"].locked = True
+layers.active = layers["Whole"]
+held = [(l.id, _oanim.layer_address(l.id)) for l in layers.all()]
+was = [(l.name, len(l.points), len(l.modifiers)) for l in layers.all()]
+assert ops.object.modifier_apply(index="0") == {"CANCELLED"}
+assert [(l.name, len(l.points), len(l.modifiers)) for l in layers.all()] == was
+assert [(l.id, _oanim.layer_address(l.id)) for l in layers.all()] == held
 
 print("boolean cutter stays tests passed")

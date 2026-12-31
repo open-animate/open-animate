@@ -850,6 +850,9 @@ def predict_check(name, preset, eraser=False, **draw):
     ops.layer.new()
     layer = oanim.data.layers.active
     lines_and_fill(layer)
+    # (A step, as every edit in the app makes: the lines get their stamps' seeds.)
+    ops.layer.mirror_x_set(on="1")
+    ops.layer.mirror_x_set(on="0")
     ops.draw.preset_reset(name="Ink")
     ops.draw.preset_load(name="Ink")
     ops.wm.tool_draw(mode="FREEHAND")

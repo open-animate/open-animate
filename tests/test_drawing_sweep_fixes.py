@@ -234,7 +234,7 @@ assert ops.draw.stroke(samples=rows(ink), pixel=2.0 / doc.height) == {"FINISHED"
 other = cut_points(disc)
 assert own == other, f"scaled {S}: {own} points cut active, {other} cut picked beside the active"
 
-# --- 7. An Alpha Mask refuses a Shape Mask's settings
+# --- 7. An Alpha Mask refuses the settings that are a Shape Mask's alone (it has Grow and its parts: test_alpha_mask_parts)
 home()
 for name, x0, x1 in (("soft", -1.0, 1.0), ("art", -3.0, 3.0)):
     layer = fresh()
@@ -244,16 +244,15 @@ art = L.active
 assert ops.mask.add(sources="soft", mode="ADD", kind="ALPHA") == {"FINISHED"}
 assert art.masks[0]["kind"] == "ALPHA"
 before, step = json.dumps(art.masks, sort_keys=True), steps()
-shape_only = ({"grow": "3"}, {"expand": "1"}, {"line": "UNDER"}, {"inside_stroke": "1"}, {"fills_only": "1"},
-              {"strokes_only": "1"}, {"filled": "1"}, {"shape": "FILLS_ONLY"}, {"extend": "UP"}, {"cuts": "LINES"},
+shape_only = ({"line": "UNDER"}, {"inside_stroke": "1"}, {"extend": "UP"}, {"cuts": "LINES"},
               {"lines_only": "1"}, {"end_lines": "1"}, {"ends": "FLAT"}, {"reach": "1"})
 took = {str(kw): ops.mask.set(index=0, **kw) for kw in shape_only}
 wrong = {k: v for k, v in took.items() if v != {"CANCELLED"}}
 assert not wrong, f"an Alpha Mask took Shape-only settings: {wrong}"
 assert json.dumps(art.masks, sort_keys=True) == before and steps() == step
 # Adding to it, or adding a new Alpha Mask, with one is refused too; its own settings are still taken.
-assert ops.mask.add(card=0, sources="soft", mode="SUBTRACT", grow="2") == {"CANCELLED"}
-assert ops.mask.add(sources="soft", mode="ADD", kind="ALPHA", fills_only="1") == {"CANCELLED"}
+assert ops.mask.add(card=0, sources="soft", mode="SUBTRACT", extend="UP") == {"CANCELLED"}
+assert ops.mask.add(sources="soft", mode="ADD", kind="ALPHA", inside_stroke="1") == {"CANCELLED"}
 assert json.dumps(art.masks, sort_keys=True) == before and steps() == step
 assert ops.mask.set(index=0, invert="1", name="Soft") == {"FINISHED"}
 assert art.masks[0]["steps"][0]["invert"] and art.masks[0]["name"] == "Soft"

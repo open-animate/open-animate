@@ -340,8 +340,9 @@ static bool settings_join(Layer &to, const Layer &sw, std::string &r_both)
               [&] {
                 to.parent_bone = sw.parent_bone;
                 to.parent_bone_points = sw.parent_bone_points;
-                to.parent_bone_curve = sw.parent_bone_curve;
                 to.parent_bone_chain_end = sw.parent_bone_chain_end;
+                to.parent_bone_head = sw.parent_bone_head;
+                to.parent_bone_tail = sw.parent_bone_tail;
                 to.parent_bone_attach = sw.parent_bone_attach;
                 to.parent_bone_turn = sw.parent_bone_turn;
                 to.modifiers = sw.modifiers;

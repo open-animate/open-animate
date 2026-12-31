@@ -89,7 +89,7 @@ struct StackPlace {
 };
 /* Where the stack shows places (layer space). */
 std::vector<float2> layer_places_shown(const Document &doc, const Layer &layer, const std::vector<StackPlace> &places);
-/* Where one bone alone moves the whole drawing (Parent Bone, Deform: Points) and nothing else bends it: that move, from
+/* Where one bone alone moves the whole drawing (Parent Bone, Deform: Curve on a straight bone) and nothing else bends it: that move, from
  * where it is stored to where it shows (layer space). On an Edit Frame 0's document, as it is on the frame edited. `r_rigid`:
  * whether it only turns, flips and moves it, the drawing then drawn as it is and the picture moved. */
 bool layer_bone_move(const Document &doc, const Layer &layer, Transform2D &r_move, bool *r_rigid = nullptr);
@@ -136,6 +136,21 @@ struct HandleTarget {
   float moved = 0.0f;
 };
 void layer_handles_settle(const Document &doc, Layer &layer, const std::vector<HandleTarget> &targets);
+/* How the line between two points of a curve that follow each other shows (layer space): places evenly along it. */
+struct SegmentShown {
+  int curve = 0;
+  /* The point it starts from, as its place in the curve. */
+  int index = 0;
+  float length = 0.0f;
+  std::vector<float2> at;
+};
+/* Each segment of the layer's curves as the stack shows it, whatever points the stack adds along it. A curve whose points
+ * the stack doesn't keep has none. (The layer is as it was after.) */
+std::vector<SegmentShown> layer_segments_shown(const Document &doc, Layer &layer);
+/* The points settled and their handles undone by the bend there, a line stored somewhere else in a deform still bends
+ * differently between them. This changes its handles until each segment shows as in `targets`, as near as they can bring
+ * it: only their lengths at a smooth point (turned too where that leaves the line off), their ends anywhere at a corner. */
+void layer_segments_settle(const Document &doc, Layer &layer, const std::vector<SegmentShown> &targets);
 /* While alive (on this thread), `layer`'s own Resample modifiers are left out of its stack: its own points and handles
  * bent as they are, with no points between them, so a handle is shown and dragged as the deform bends it at its point
  * when a Resample before the deform adds points (whose handles would be the Resample's, not the drawing's). */

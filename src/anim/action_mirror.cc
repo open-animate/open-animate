@@ -11,6 +11,7 @@
 #include "anim/channel.hh"
 #include "anim/controller.hh"
 #include "anim/draw_order.hh"
+#include "anim/joint_patch.hh"
 #include "anim/symmetrize_keys.hh"
 #include "data/bones.hh"
 #include "data/layer_mirror.hh"
@@ -271,6 +272,7 @@ void key_on_line(Link &link, const LineSpot &spot, const std::string &from, cons
     keys.push_back(k);
   };
   float2 last_in, last_out, last_a, last_b;
+  const CycleKeysOwnValues own_values;
   for (const int f : frames) {
     const Split s = split_at(f);
     add(pos, f, s.pos - at_rest.pos);
@@ -403,11 +405,18 @@ void mirror_drawing_keys(Link &link, const std::string &from, const std::string 
       mirror_keys(from_handle.curve_point->curvature_keys, mine[m].curve_point->curvature_keys, from, to,
                   [](float v) { return v; });
     }
-    /* An aligned point's handles stay in line: a free partner's turn them apart, each taken across on its own. */
+    /* An aligned point's handles stay in line: a free partner's turn them apart, each taken across on its own. One that
+     * nothing came across to (past an open line's end) follows the other instead of turning it halfway back. */
     for (Curve &curve : target.curves) {
       for (CurvePoint &cp : curve.points) {
         if (cp.point == t && cp.aligned) {
-          curve_point_align_action_keys(cp, to, AlignFollow::Both);
+          bool in = false, out = false;
+          for (size_t m = 0; m < mine.size(); m++) {
+            if (mine[m].curve_point == &cp && pick[m] >= 0) {
+              (mine[m].out ? out : in) = true;
+            }
+          }
+          curve_point_align_action_keys(cp, to, in == out ? AlignFollow::Both : in ? AlignFollow::Out : AlignFollow::In);
         }
       }
     }
@@ -480,7 +489,8 @@ std::vector<Channel<float> *> constraint_channels(BoneConstraint &c)
 {
   std::vector<Channel<float> *> channels = {&c.influence_keys, &c.weight_keys, &c.wind_catch_keys, &c.gravity_keys,
                                             &c.wind_keys, &c.wind_direction_keys, &c.wind_gusts_keys,
-                                            &c.wind_gust_speed_keys, &c.wind_turbulence_keys};
+                                            &c.wind_gust_speed_keys, &c.wind_turbulence_keys,
+                                            &c.push_position_keys, &c.push_rotation_keys};
   for (BoneSpring *s : {&c.angle_spring, &c.position_spring, &c.scale_spring}) {
     for (Channel<float> *ch : {&s->settle_speed_keys, &s->bounce_keys, &s->inertia_keys, &s->stretch_keys, &s->limit_keys,
                                &s->squash_limit_keys})
@@ -565,6 +575,47 @@ void mirror_bone_keys(Layer &target, const Layer &source_layer, const Transform2
   }
 }
 
+/* The Joint Patches' Length and Side go to the patch of the two layers' other sides (one in the middle is its own). */
+void mirror_patch_keys(Document &doc, const std::map<uint64_t, uint64_t> &partner, const std::string &from, const std::string &to,
+                       std::vector<std::string> &notes)
+{
+  /* Whether `other` is the other side of layer `id`, which may be outside the bone layer. */
+  const auto across = [&](uint64_t id, uint64_t other) {
+    const auto it = partner.find(id);
+    return it != partner.end() ? it->second == other : layer_other_side(doc, id).partner == other;
+  };
+  struct Going {
+    uint64_t patch = 0;
+    JointSettings from;
+    bool turned = false;
+  };
+  std::vector<Going> going;
+  for (const JointPatch &p : doc.joint_patches) {
+    const JointSettings s = joint_settings(doc, p);
+    if (!partner.count(p.a) || (!s.length_keys.actions.count(from) && !s.side_keys.actions.count(from))) {
+      continue;
+    }
+    const auto other = std::find_if(doc.joint_patches.begin(), doc.joint_patches.end(), [&](const JointPatch &o) {
+      return (across(p.a, o.a) && across(p.b, o.b)) || (across(p.a, o.b) && across(p.b, o.a));
+    });
+    if (other == doc.joint_patches.end()) {
+      const Layer *b = layer_find(doc, p.b);
+      notes.push_back("The Joint Patch of \"" + layer_find(doc, p.a)->name + "\" and \"" + (b ? b->name : std::string()) +
+                      "\" has no other side to go to");
+      continue;
+    }
+    const uint64_t there = partner.at(p.a);
+    const Transform2D way = layer_first_world_transform(doc, there) * layer_mirror_to_partner(doc, p.a, there) *
+                            layer_first_world_transform(doc, p.a).inverted();
+    going.push_back({other->id, s, joint_side_turns(doc, p, way)});
+  }
+  for (const Going &g : going) {
+    JointSettings &s = *joint_settings_of(doc, *joint_patch_find(doc, g.patch));
+    mirror_keys(g.from.length_keys, s.length_keys, from, to, [](float v) { return v; });
+    mirror_keys(g.from.side_keys, s.side_keys, from, to, [&](float v) { return g.turned ? 1.0f - v : v; });
+  }
+}
+
 /* The flipped copy of a drawing in a switch, beside it: its setup is `layer`'s mirror image, point for point. Remade if
  * it is there, keeping its id so what names it still does. Returns its id. */
 uint64_t flipped_twin(Document &doc, uint64_t owner, uint64_t layer_id)
@@ -617,33 +668,64 @@ std::vector<uint64_t> layers_inside(const Document &doc, uint64_t owner)
   return ids;
 }
 
-/* A layer's partner: its other side's name and kind, under its parent's partner if it can be. Layers with no side are
- * their own. */
-std::map<uint64_t, uint64_t> layer_partners(Document &doc, const std::vector<uint64_t> &ids, std::vector<std::string> &notes)
+/* A layer's partner: its other side by the groups it is in (layer_other_side), else one of that name and kind, under its
+ * parent's partner if it can be. Layers with no side are their own. `source_of`: the one layer each takes its keys from.
+ * Several of one name pair in order, the first with the first, so one that does nothing in the action can't clear another's
+ * keys. */
+std::map<uint64_t, uint64_t> layer_partners(Document &doc, const std::vector<uint64_t> &ids, std::vector<std::string> &notes,
+                                            std::map<uint64_t, uint64_t> &source_of)
 {
   std::map<uint64_t, uint64_t> partner;
+  /* Taken by a layer under its parent's partner: one from elsewhere gives way to that. */
+  std::set<uint64_t> taken_beside;
   for (const uint64_t id : ids) {
+    const uint64_t other = layer_other_side(doc, id).partner;
+    if (other != 0 && !source_of.count(other) && std::find(ids.begin(), ids.end(), other) != ids.end() &&
+        layer_find(doc, other)->type == layer_find(doc, id)->type)
+    {
+      partner[id] = other;
+      source_of[other] = id;
+      taken_beside.insert(other);
+    }
+  }
+  for (const uint64_t id : ids) {
+    if (partner.count(id)) {
+      continue;
+    }
     const Layer *layer = layer_find(doc, id);
-    const std::string other = bone_mirror_name(layer->name);
+    const std::string other = layer_other_side_name(*layer);
     if (other == layer->name) {
       partner[id] = id;
+      source_of.insert({id, id});
       continue;
     }
     const Layer *parent = layer_parent(doc, id);
     const auto parent_partner = parent ? partner.find(parent->id) : partner.end();
     uint64_t best = 0;
+    int best_rank = -1;
     for (const uint64_t candidate : ids) {
       const Layer *c = layer_find(doc, candidate);
       if (c->name != other || c->type != layer->type) {
         continue;
       }
       const Layer *cp = layer_parent(doc, candidate);
-      if (best == 0 || (cp && parent_partner != partner.end() && cp->id == parent_partner->second)) {
+      const bool beside = cp && parent_partner != partner.end() && cp->id == parent_partner->second;
+      const bool free = !source_of.count(candidate) || (beside && !taken_beside.count(candidate));
+      const int rank = (free ? 2 : 0) + (beside ? 1 : 0);
+      if (rank > best_rank) {
         best = candidate;
+        best_rank = rank;
       }
     }
     if (best) {
+      /* With none left, still what Draw Order and switch keys take it for on the other side. */
       partner[id] = best;
+      if (best_rank >= 2) {
+        source_of[best] = id;
+        if (best_rank == 3) {
+          taken_beside.insert(best);
+        }
+      }
     }
     else {
       notes.push_back("\"" + layer->name + "\" has no \"" + other + "\" to go to");
@@ -701,7 +783,8 @@ std::vector<std::string> document_action_mirror(Document &doc, uint64_t owner_id
   }
 
   const std::vector<uint64_t> ids = layers_inside(doc, owner_id);
-  std::map<uint64_t, uint64_t> partner = layer_partners(doc, ids, notes);
+  std::map<uint64_t, uint64_t> source_of;
+  std::map<uint64_t, uint64_t> partner = layer_partners(doc, ids, notes, source_of);
   std::set<uint64_t> no_keys;
   for (const auto &[id, twin] : twin_of) {
     partner[id] = twin;
@@ -722,11 +805,11 @@ std::vector<std::string> document_action_mirror(Document &doc, uint64_t owner_id
       }
     }
     if (!same_points) {
-      const auto it = std::find_if(partner.begin(), partner.end(), [&](const auto &p) { return p.second == id; });
-      if (it == partner.end()) {
+      const auto it = source_of.find(id);
+      if (it == source_of.end()) {
         continue;
       }
-      source_id = it->first;
+      source_id = it->second;
     }
     Layer &source = *layer_find(doc, source_id);
     mirror_layer_keys(source, target, partner, from, to);
@@ -745,6 +828,7 @@ std::vector<std::string> document_action_mirror(Document &doc, uint64_t owner_id
       }
     }
   }
+  mirror_patch_keys(doc, partner, from, to, notes);
   Layer &mirrored = *layer_find(doc, owner_id);
   mirror_bone_keys(mirrored, mirrored, Transform2D{-1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}, from, to);
   animation_evaluate(doc, doc.frame_current);

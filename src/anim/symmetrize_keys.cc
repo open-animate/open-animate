@@ -194,6 +194,8 @@ void constraint_keys_taken(BoneConstraint &now, const BoneConstraint &old)
   now.follow_shift3_keys = old.follow_shift3_keys;
   now.weight_keys = old.weight_keys;
   now.wind_catch_keys = old.wind_catch_keys;
+  now.push_position_keys = old.push_position_keys;
+  now.push_rotation_keys = old.push_rotation_keys;
   now.gravity_keys = old.gravity_keys;
   now.wind_keys = old.wind_keys;
   now.wind_direction_keys = old.wind_direction_keys;
@@ -549,7 +551,7 @@ std::string SymmetrizeNames::rename(const std::string &name, bool *r_dropped) co
   return *it->second;
 }
 
-SymmetrizeNames symmetrize_action_names(Document &doc, const Layer &source)
+SymmetrizeNames symmetrize_action_names(Document &doc, const Layer &source, const std::map<uint64_t, const Layer *> &across)
 {
   SymmetrizeNames names;
   /* The actions of the bone layers around it: no action inside may take one's name (an outer action's keys reach the
@@ -581,9 +583,22 @@ SymmetrizeNames symmetrize_action_names(Document &doc, const Layer &source)
   });
   /* The bone layers around it, nearest first: their actions stay, the keys go to their mirror's. */
   for (const Layer *owner : action_owners(doc, source.id)) {
+    const auto other = across.find(owner->id);
     for (const std::string &a : owner->actions) {
-      if (!names.to.count(a)) {
+      if (names.to.count(a)) {
+        continue;
+      }
+      if (other == across.end()) {
         names.to[a] = around_name(*owner, a);
+        continue;
+      }
+      /* The bone layer in its place has them under the names a mirrored group's take, or the same ones. */
+      const std::string mirrored = inside_name(*owner, a);
+      std::optional<std::string> &to = names.to[a];
+      if (other->second) {
+        to = has_action(*other->second, mirrored) ? std::optional(mirrored) :
+             has_action(*other->second, a)        ? std::optional(a) :
+                                                    std::nullopt;
       }
     }
   }

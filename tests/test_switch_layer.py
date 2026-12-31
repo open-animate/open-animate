@@ -328,6 +328,13 @@ assert oanim.ops.mesh.subdivide() == {'FINISHED'} and hidden.point_count > count
 sync()
 assert oanim.wm.edit_mode() == "EDIT_FRAME_0" and doc.frame_current == 30
 assert drawn() == [hidden.name], ("after an edit in Edit Frame 0", drawn())
+# (Subdivide has no need to go there; a deleted point's drawing does.)
+oanim.ops.mesh.select_none()
+hidden.select_points([0])
+count = hidden.point_count
+assert oanim.ops.mesh.delete() == {'FINISHED'} and hidden.point_count == count - 1
+sync()
+assert drawn() == [hidden.name], ("after one that goes to frame 0 and back", drawn())
 oanim.wm.set_edit_mode("POSE")
 # Scrubbing still ends it.
 goto(31)

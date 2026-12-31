@@ -3,7 +3,7 @@
 A Shape Mask is what every mask card was: a stencil of the masking layers' shapes, between vector layers only. An
 Alpha Mask uses its masking layers' alpha as they are drawn (opacity, soft edges, raster pixels), applied after every
 Shape Mask: a raster or media layer takes Alpha Masks only, and masks only in them. Cards keep their kinds apart in
-the list (Shape Masks above), Convert To moves one to its kind's place and drops what only shapes have, Copy and
+the list (Shape Masks above), Convert To moves one to its kind's place and drops what only a Shape Mask has (Line, Extend, Cut), Copy and
 Paste carry one to another layer, and the kind and Line are saved with the file.
 
 The pixel checks need GL: background runs only say they were skipped there. Run it in a window (a private copy, over
@@ -110,15 +110,17 @@ assert ops.mask.add(sources="head", mode="ADD", grow="3", fills_only="1", line="
 assert ops.mask.add(sources="soft", mode="SUBTRACT", kind="ALPHA") == {"FINISHED"}
 assert art.masks[0]["line"] == "UNDER" and art.masks[0]["under"], art.masks[0]
 assert ops.mask.convert(index=0, kind="ALPHA") == {"FINISHED"}
-# Moved to the Alpha Masks' place (the bottom), what only shapes have dropped.
+# Moved to the Alpha Masks' place (the bottom): Mask With and Grow kept, what only a Shape Mask has dropped.
 assert kinds(art) == ["ALPHA", "ALPHA"]
 converted = art.masks[1]
 assert converted["steps"][0]["layers"] == ["head"]
-assert converted["grow"] == 0 and converted["shape"] == "AS_DRAWN" and converted["line"] == "MIDDLE", converted
+assert converted["grow"] == 3 and converted["shape"] == "FILLS_ONLY" and converted["line"] == "MIDDLE", converted
 assert converted["cuts"] == "ALL" and not converted["end_lines"], converted
 assert ops.mask.convert(index=1, kind="ALPHA") == {"CANCELLED"}
 assert ops.mask.convert(index=1) == {"FINISHED"}
 assert kinds(art) == ["SHAPE", "ALPHA"] and art.masks[0]["steps"][0]["layers"] == ["head"]
+# (Its Fills end where they did as an Alpha Mask.)
+assert art.masks[0]["shape"] == "FILLS_ONLY" and art.masks[0]["line"] == "INSIDE", art.masks[0]
 ops.ed.undo()
 assert kinds(art) == ["ALPHA", "ALPHA"]
 # An Alpha Mask naming a raster layer stays one.

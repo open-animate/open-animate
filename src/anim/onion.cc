@@ -20,7 +20,7 @@ namespace {
  * such as bones' custom shapes and camera boxes, aren't part of the drawing). */
 bool shown_through_parents(const Document &doc, const Layer &layer)
 {
-  if (!layer.visible || !layer.render_visible) {
+  if (!layer.visible || !layer.render_visible || layer.patch_shape) {
     return false;
   }
   for (const Layer *p = layer_parent(const_cast<Document &>(doc), layer.id); p;
@@ -73,7 +73,7 @@ std::vector<uint64_t> onion_layers(const Document &doc, const std::vector<Layer 
   for (const uint64_t id : std::vector<uint64_t>(ids)) {
     if (const Layer *group = frames_owner(doc, id); group && group->is_group() && shown_through_parents(doc, *group)) {
       for (const Layer &child : group->children) {
-        if (child.visible && child.render_visible) {
+        if (child.visible && child.render_visible && !child.patch_shape) {
           add(child);
         }
       }
@@ -82,7 +82,7 @@ std::vector<uint64_t> onion_layers(const Document &doc, const std::vector<Layer 
   /* A bone layer or group picked (posing with the bones, say): the drawings inside it. */
   const std::function<void(const Layer &)> inside = [&](const Layer &group) {
     for (const Layer &child : group.children) {
-      if (child.visible && child.render_visible) {
+      if (child.visible && child.render_visible && !child.patch_shape) {
         add(child);
         inside(child);
       }

@@ -6,6 +6,7 @@
 
 #include "anim/deform.hh"
 #include "anim/draw_order.hh"
+#include "anim/joint_patch.hh"
 #include "data/document.hh"
 #include "data/fill_area.hh"
 #include "data/line_end_clear.hh"
@@ -194,10 +195,10 @@ static bool clip_base_shows(const Document &doc, const Layer &base, float2 at, b
 
 /* An Alpha Mask's masking layer at `at`, as its picture has it (the renderer's draw_alpha_source): its layers shown or hidden,
  * but for those left out, each under its own masks, the masking layer itself not under its own Clip to Below. */
-static bool alpha_source_shows(const Document &doc, const Layer &source, float2 at, const std::vector<uint64_t> &left_out,
+static bool alpha_source_shows(const Document &doc, const Layer &source, float2 at, const MaskStep &step,
                                int depth, bool top = true)
 {
-  if (source.edit_out || source.opacity <= 0.0f || std::find(left_out.begin(), left_out.end(), source.id) != left_out.end()) {
+  if (source.edit_out || source.opacity <= 0.0f || std::find(step.left_out.begin(), step.left_out.end(), source.id) != step.left_out.end()) {
     return false;
   }
   if (depth < 2) {
@@ -211,13 +212,14 @@ static bool alpha_source_shows(const Document &doc, const Layer &source, float2 
   }
   if (source.is_group()) {
     return std::any_of(source.children.begin(), source.children.end(), [&](const Layer &child) {
-      return alpha_source_shows(doc, child, at, left_out, depth, false);
+      return alpha_source_shows(doc, child, at, step, depth, false);
     });
   }
   if (source.is_raster()) {
     return raster_pixel(source.raster, layer_world_transform(doc, source.id).inverted().apply(at)).a > 0.01f;
   }
-  return layer_covers(doc, source, at, 0.0f, false, false, false);
+  /* (Its fills end at their lines' inner edge.) */
+  return layer_covers(doc, source, at, 0.0f, step.fills_only, step.filled, false, step.strokes_only, step.fills_only);
 }
 
 /* Steps painted on `start`, top to bottom: whether `at` ends up white. (`alpha`: an Alpha Mask's.) */
@@ -243,7 +245,7 @@ static bool step_covers_at(const Document &doc, const MaskStep &step, float2 at,
       here = clip_base_shows(doc, *source, at, step.fills_only, depth);
     }
     else if (alpha) {
-      here = alpha_source_shows(doc, *source, at, step.left_out, depth);
+      here = alpha_source_shows(doc, *source, at, step, depth);
     }
     else {
       here = layer_covers(doc, *source, at, 0.0f, step.fills_only, step.filled, false, step.strokes_only,
@@ -296,10 +298,12 @@ static bool rows_show_at(const Document &doc, const Layer & /*owner*/, const std
   return true;
 }
 
-LineCutter line_cutter(const Document &doc, const Layer &layer, bool render)
+LineCutter line_cutter(const Document &doc, const Layer &layer, bool render, uint64_t over, const std::set<uint64_t> *only)
 {
   LineCutter cutter;
   bool any_brush = false;
+  /* A layer drawn in pieces (Follow Draw Order) has its lines cut once, by the whole mask. */
+  const MaskPiecesScope whole({}, true);
   for (const Layer *l = &layer; l; l = layer_parent(const_cast<Document &>(doc), l->id)) {
     /* Each card that ends lines is a level of its own: the lines show where every one of them shows.
      * (As layer_mask_cards gives them: two layers merged into one outline don't cut each other.) */
@@ -395,6 +399,16 @@ LineCutter line_cutter(const Document &doc, const Layer &layer, bool render)
     }
   }
   cutter.flat = !cutter.levels.empty() && !any_brush;
+  if (!doc.joint_patches.empty()) {
+    cutter.joint = joint_line_cuts(doc, layer, render, only);
+    if (over != 0) {
+      cutter.only_in = joint_lines_over_in(doc, layer, over, render);
+    }
+    /* Lines that only patches cut end with their middles on the other piece's edge, where its own line goes on. */
+    if (cutter.levels.empty() && cutter.joint.on) {
+      cutter.reach = 0.5f;
+    }
+  }
   return cutter;
 }
 
@@ -454,7 +468,176 @@ static bool cutter_row_covers(const LineCutter::Row &row, float2 p)
   return true;
 }
 
+bool line_piece_fills(const LineCutter::Piece &piece, float2 at)
+{
+  return piece.area && (piece.fill_loops.empty() ? inside_polygon(piece.outline, at)
+                                                 : fill_contains(piece.fill_loops, piece.fill_rule, at));
+}
+
+bool line_joint_covers(const LineCutter::Joint::Cover &cover, float2 at)
+{
+  const auto fills = [&](const LineCutter::Piece &piece) { return line_piece_fills(piece, at); };
+  return (!cover.zoned || std::any_of(cover.zone.begin(), cover.zone.end(), fills)) &&
+         std::any_of(cover.pieces.begin(), cover.pieces.end(), fills);
+}
+
+float line_joint_width(const LineCutter::Joint &joint, float2 at)
+{
+  float most = -1.0f;
+  for (const LineCutter::Joint::Crease &crease : joint.creases) {
+    for (size_t i = 0; i + 1 < crease.points.size(); i++) {
+      const float2 a = crease.points[i], go = crease.points[i + 1] - a;
+      const float along = dot(at - a, go) / std::max(dot(go, go), 1e-20f), t = std::clamp(along, 0.0f, 1.0f);
+      /* (Not on past its end.) */
+      if (distance(at, a + go * t) <= crease.within && !(crease.ends && i + 2 == crease.points.size() && along > 1.0f)) {
+        most = std::max(most, crease.widths[i] + (crease.widths[i + 1] - crease.widths[i]) * t);
+      }
+    }
+  }
+  if (most < 0.0f) {
+    most = std::any_of(joint.covers.begin(), joint.covers.end(),
+                       [&](const LineCutter::Joint::Cover &cover) { return line_joint_covers(cover, at); }) ?
+               0.0f :
+               1.0f;
+  }
+  for (const LineCutter::Joint::Corner &corner : joint.corners) {
+    if (most <= 0.0f || distance(at, corner.at) > corner.half * 2.0f) {
+      continue;
+    }
+    float least = 1e30f, wide = 0.0f;
+    for (size_t i = 0; i + 1 < corner.points.size(); i++) {
+      const float2 a = corner.points[i], go = corner.points[i + 1] - a;
+      const float t = std::clamp(dot(at - a, go) / std::max(dot(go, go), 1e-20f), 0.0f, 1.0f);
+      if (const float d = distance(at, a + go * t); d < least) {
+        least = d;
+        wide = corner.widths[i] + (corner.widths[i + 1] - corner.widths[i]) * t;
+      }
+    }
+    most = std::min(most, (least + wide) / corner.half);
+  }
+  return most;
+}
+
+float line_cutter_width(const LineCutter &cutter, float2 at)
+{
+  return cutter.joint.on ? line_joint_width(cutter.joint, at) : 1.0f;
+}
+
 bool line_cutter_shows(const LineCutter &cutter, float2 at)
+{
+  return line_cutter_levels_show(cutter, at) && line_cutter_width(cutter, at) > 0.0f &&
+         (cutter.only_in.empty() || std::any_of(cutter.only_in.begin(), cutter.only_in.end(), [&](const LineCutter::Piece &p) {
+            return line_piece_fills(p, at);
+          }));
+}
+
+void line_joint_widths(const LineCutter &cutter, const Transform2D &to_document, std::vector<float2> &outline,
+                       std::vector<float> &radii, std::vector<bool> &visible, std::vector<StrokeJoin> &joins, bool closed,
+                       std::vector<float> *opacity)
+{
+  if (!cutter.joint.on || outline.size() < 2) {
+    return;
+  }
+  /* The creases' points where they narrow, each on the line's piece it is nearest. */
+  std::vector<std::pair<size_t, float>> more;
+  const Transform2D back = to_document.inverted();
+  const size_t n = outline.size(), pieces = closed ? n : n - 1;
+  for (const LineCutter::Joint::Corner &corner : cutter.joint.corners) {
+    /* Places as close as its narrowing needs, either side of the corner. */
+    constexpr int EACH = 6;
+    for (size_t i = 0; i < pieces; i++) {
+      const float2 a = to_document.apply(outline[i]), go = to_document.apply(outline[(i + 1) % n]) - a;
+      const float size = length(go);
+      if (size <= 1e-7f) {
+        continue;
+      }
+      const float near = dot(corner.at - a, go) / (size * size);
+      if (distance(corner.at, a + go * std::clamp(near, 0.0f, 1.0f)) > corner.half) {
+        continue;
+      }
+      for (int k = -EACH; k <= EACH; k++) {
+        const float t = near + float(k) / float(EACH) * corner.half / size;
+        if (t > 1e-3f && t < 1.0f - 1e-3f) {
+          more.push_back({i, t});
+        }
+      }
+    }
+  }
+  for (const LineCutter::Joint::Crease &crease : cutter.joint.creases) {
+    for (size_t k = 0; k < crease.points.size(); k++) {
+      const float w = crease.widths[k];
+      if (w >= 1.0f && (k == 0 || crease.widths[k - 1] >= 1.0f) &&
+          (k + 1 >= crease.widths.size() || crease.widths[k + 1] >= 1.0f))
+      {
+        continue;
+      }
+      const float2 p = back.apply(crease.points[k]);
+      float least = 1e30f, at = 0.0f;
+      size_t on = 0;
+      for (size_t i = 0; i < pieces; i++) {
+        const float2 a = outline[i], go = outline[(i + 1) % n] - a;
+        const float t = std::clamp(dot(p - a, go) / std::max(dot(go, go), 1e-20f), 0.0f, 1.0f);
+        const float d = distance(p, a + go * t);
+        if (d < least) {
+          least = d;
+          at = t;
+          on = i;
+        }
+      }
+      if (at > 1e-3f && at < 1.0f - 1e-3f) {
+        more.push_back({on, at});
+      }
+    }
+  }
+  std::sort(more.begin(), more.end());
+  std::vector<float2> points;
+  std::vector<float> half, faint;
+  std::vector<bool> shown;
+  std::vector<StrokeJoin> kinds;
+  size_t next = 0;
+  for (size_t i = 0; i < n; i++) {
+    const size_t j = (i + 1) % n;
+    points.push_back(outline[i]);
+    half.push_back(radii[i]);
+    kinds.push_back(i < joins.size() ? joins[i] : StrokeJoin::Round);
+    shown.push_back(i >= visible.size() || visible[i]);
+    if (opacity && !opacity->empty()) {
+      faint.push_back((*opacity)[i]);
+    }
+    for (; next < more.size() && more[next].first == i; next++) {
+      const float t = more[next].second;
+      points.push_back(outline[i] + (outline[j] - outline[i]) * t);
+      half.push_back(radii[i] + (radii[j] - radii[i]) * t);
+      kinds.push_back(StrokeJoin::Round);
+      shown.push_back(shown.back());
+      if (opacity && !opacity->empty()) {
+        faint.push_back((*opacity)[i] + ((*opacity)[j] - (*opacity)[i]) * t);
+      }
+    }
+  }
+  for (size_t i = 0; i < points.size(); i++) {
+    /* (A covered place keeps its width: line_runs leaves it out, its middle on the edge where the line stops.) */
+    const float w = line_cutter_width(cutter, to_document.apply(points[i]));
+    half[i] *= w > 0.0f ? w : 1.0f;
+  }
+  /* The very end is nothing across. */
+  for (const LineTip &tip : cutter.joint.tips) {
+    for (size_t i = 0; !tip.flat && i < points.size(); i++) {
+      if (distance(to_document.apply(points[i]), tip.at) <= 1e-5f) {
+        half[i] = 0.0f;
+      }
+    }
+  }
+  outline = std::move(points);
+  radii = std::move(half);
+  visible = std::move(shown);
+  joins = std::move(kinds);
+  if (opacity && !opacity->empty()) {
+    *opacity = std::move(faint);
+  }
+}
+
+bool line_cutter_levels_show(const LineCutter &cutter, float2 at)
 {
   for (const std::vector<LineCutter::Row> &rows : cutter.levels) {
     bool shows = rows.front().start_shown;
@@ -518,16 +701,24 @@ std::vector<uint64_t> layers_at(const Document &doc, float2 at, const LayerPickO
       local.insert(p->id);
     }
   }
-  const std::vector<const Layer *> order = draw_order_layers(doc, [&](const Layer &l) {
-    return l.visible && (l.render_visible || options.show_guides) && (local.empty() || local.contains(l.id));
+  const std::vector<DrawStep> order = draw_order_drawings(doc, [&](const Layer &l) {
+    return l.visible && !l.patch_shape && (l.render_visible || options.show_guides) && (local.empty() || local.contains(l.id));
   });
   std::vector<uint64_t> hits;
   for (auto it = order.rbegin(); it != order.rend(); ++it) {
-    const Layer &layer = **it;
-    if (!layer.has_shapes() || (options.selectable_only && !layer_selectable(doc, layer.id))) {
+    const Layer &layer = *it->layer;
+    if (!layer.has_shapes() || (options.selectable_only && !layer_selectable(doc, layer.id)) ||
+        std::find(hits.begin(), hits.end(), layer.id) != hits.end())
+    {
       continue;
     }
-    if (layer_covers(doc, layer, at, options.tolerance, false, false, true) && layer_masks_show_at(doc, layer, at)) {
+    /* (A piece shows where the layer it lies on does.) */
+    const MaskPiecesScope pieces(it->pieces);
+    const bool on = std::all_of(it->pieces.begin(), it->pieces.end(), [&](const MaskPiece &p) {
+      const Layer *onto = p.rest ? nullptr : layer_find(doc, p.onto.front());
+      return !onto || layer_masks_show_at(doc, *onto, at);
+    });
+    if (on && layer_covers(doc, layer, at, options.tolerance, false, false, true) && layer_masks_show_at(doc, layer, at)) {
       hits.push_back(layer.id);
     }
   }
@@ -608,6 +799,14 @@ void line_runs(const std::vector<float2> &outline, const std::vector<float> &rad
                const Transform2D &to_document, const LineRunStroke &stroke, const std::vector<float> *opacity)
 {
   const auto shows_at = [&](float2 p) { return line_cutter_shows(*cutter, to_document.apply(p)); };
+  /* Whether an end sits right (line_end_clear): off the masks' edges by its Reach, a Joint Patch's by its middle. */
+  const auto ends_clear = [&](float2 p, float clear) {
+    if (!cutter->joint.on) {
+      return line_end_clear(shows_at, p, clear);
+    }
+    return shows_at(p) && line_end_clear([&](float2 q) { return line_cutter_levels_show(*cutter, to_document.apply(q)); },
+                                         p, clear);
+  };
   std::vector<float2> run;
   std::vector<float> run_radii, run_opacity;
   std::vector<StrokeJoin> run_joins;
@@ -651,7 +850,7 @@ void line_runs(const std::vector<float2> &outline, const std::vector<float> &rad
         for (int i = 0; i < n && !out_of_reach; i++) {
           if (!shows[size_t(i)]) {
             start = i;
-            out_of_reach = share >= 0.0f || !line_end_clear(shows_at, outline[size_t(i)], radii[size_t(i)] * share);
+            out_of_reach = share >= 0.0f || !ends_clear(outline[size_t(i)], radii[size_t(i)] * share);
           }
         }
       }
@@ -759,7 +958,7 @@ void line_runs(const std::vector<float2> &outline, const std::vector<float> &rad
       const auto sits = [&](float u) {
         float r = 0.0f;
         const float2 p = point_at(u, &r);
-        return line_end_clear(shows_at, p, r * share);
+        return ends_clear(p, r * share);
       };
       /* From `from` toward `to` (step -1 or 1: whole places, then `to`), the first place where whether the end sits
        * is `want`, found by halving; of the two places either side of it, the one where it sits. `to` if there is none
@@ -842,8 +1041,20 @@ void line_runs(const std::vector<float2> &outline, const std::vector<float> &rad
       }
       runs = std::move(joined);
     }
+    /* Whether a run cut at `u` stops at a crease's end that is cut straight. */
+    const float to_doc_scale = length(to_document.apply_vector({1.0f, 0.0f}));
+    const auto cut_straight = [&](float u, bool cut) {
+      if (!cut || !cutter || cutter->joint.tips.empty()) {
+        return false;
+      }
+      float r = 0.0f;
+      const float2 p = to_document.apply(point_at(u, &r));
+      return std::any_of(cutter->joint.tips.begin(), cutter->joint.tips.end(), [&](const LineTip &t) {
+        return t.flat && distance(p, t.at) <= r * to_doc_scale * 0.25f;
+      });
+    };
     /* Each run stroked: its ends (at the edge, or a point), and the points between. */
-    const auto add_place = [&](float u, bool cut) {
+    const auto add_place = [&](float u, bool cut, bool flat_end) {
       int i, j;
       float t;
       piece_of(u, &i, &j, &t);
@@ -857,18 +1068,18 @@ void line_runs(const std::vector<float2> &outline, const std::vector<float> &rad
       }
       float r = 0.0f;
       const float2 p = point_at(u, &r);
-      add(p, r, cut ? cut_join : joins[size_t(i)], i, j, t);
+      add(p, r, flat_end ? StrokeJoin::Sharp : cut ? cut_join : joins[size_t(i)], i, j, t);
     };
     for (const Run &span : runs) {
       if (span.u1 - span.u0 <= 1e-6f) {
         continue;
       }
-      add_place(span.u0, span.cut0);
+      add_place(span.u0, span.cut0, cut_straight(span.u0, span.cut0));
       for (int m = int(std::floor(span.u0)) + 1; float(m) < span.u1; m++) {
         const int i = point_index(m);
         add(outline[size_t(i)], radii[size_t(i)], joins[size_t(i)], i, i, 0.0f);
       }
-      add_place(span.u1, span.cut1);
+      add_place(span.u1, span.cut1, cut_straight(span.u1, span.cut1));
       flush_run();
     }
   }

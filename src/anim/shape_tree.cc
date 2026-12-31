@@ -4,14 +4,18 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
+#include <set>
 #include <unordered_map>
 
 #pragma warning(push, 0)
 #include <clipper2/clipper.h>
 #pragma warning(pop)
 
+#include "anim/drivers.hh"
+#include "anim/frame_by_frame.hh"
 #include "core/profile.hh"
 #include "data/document.hh"
 #include "data/fill_paint.hh"
@@ -1776,6 +1780,9 @@ bool drawing_shape_apply(VectorDrawing &drawing, int s, bool follow)
   std::vector<uint64_t> gone;
   for (const int m : applied) {
     gone.push_back(drawing.shapes[size_t(m)].id);
+    if (drawing.shapes[size_t(m)].op == ShapeOp::Union) {
+      drawing.joined.made.push_back({gone.back(), parent.id});
+    }
   }
   std::erase_if(drawing.shapes, [&](const Shape &x) { return std::find(gone.begin(), gone.end(), x.id) != gone.end(); });
   /* Their curves and the parent's old ones, where no shape is on them any more, and the points left on no curve. */
@@ -1831,8 +1838,289 @@ static void layers_mend(std::vector<Layer> &layers)
   }
 }
 
+/* What names shape `join.from` of layer `id` by its id names the one it is part of now. Where another drawing of a
+ * frame-by-frame layer has that shape still (`still`), or it was split, a list takes both, and what names one shape stays
+ * with it. Whether anything named it. */
+static bool shape_join_follow(Document &doc, uint64_t id, const ShapesJoined::Join &join, bool still)
+{
+  /* Its live copies' shapes have the same ids. */
+  std::set<uint64_t> layers = {id};
+  const std::function<void(std::vector<Layer> &, const std::function<void(Layer &)> &)> each =
+      [&](std::vector<Layer> &list, const std::function<void(Layer &)> &run) {
+        for (Layer &layer : list) {
+          run(layer);
+          each(layer.children, run);
+        }
+      };
+  for (size_t was = 0; was != layers.size();) {
+    was = layers.size();
+    each(doc.layers, [&](Layer &layer) {
+      if (layer.is_reference() && layers.contains(layer.reference_source)) {
+        layers.insert(layer.id);
+      }
+    });
+  }
+  bool named = false;
+  const auto list = [&](std::vector<uint64_t> &ids) {
+    const auto at = std::find(ids.begin(), ids.end(), join.from);
+    if (at == ids.end()) {
+      return;
+    }
+    named = true;
+    const bool there = std::find(ids.begin(), ids.end(), join.into) != ids.end();
+    if (still && !there) {
+      ids.push_back(join.into);
+    }
+    else if (!still && there) {
+      ids.erase(at);
+    }
+    else if (!still) {
+      *at = join.into;
+    }
+  };
+  const auto one = [&](uint64_t &shape) { shape = shape == join.from && !still ? join.into : shape; };
+  each(doc.layers, [&](Layer &layer) {
+    const bool own = layers.contains(layer.id);
+    for (Modifier &m : layer.modifiers) {
+      if (own) {
+        list(m.merge_shapes);
+        one(m.follow_limit_shape);
+      }
+      if (layers.contains(m.deform_layer)) {
+        one(m.deform_shape);
+      }
+      for (MergeTarget &t : m.merge_targets) {
+        if (layers.contains(t.layer)) {
+          list(t.shapes);
+        }
+      }
+    }
+    for (Bone &bone : layer.bones) {
+      for (BoneConstraint &c : bone.constraints) {
+        if (layers.contains(c.shape_layer)) {
+          one(c.shape_id);
+        }
+      }
+    }
+    /* A live copy's own look, which both parts of a shape split keep; its own fill or line, where the joined shape's is the
+     * one it was put on. */
+    if (join.split) {
+      if (const auto whole = layer.reference.looks.find(join.from); own && whole != layer.reference.looks.end()) {
+        const ReferenceLook look = whole->second;
+        layer.reference.looks[join.into] = look;
+        named = true;
+      }
+    }
+    else if (const auto look = layer.reference.looks.find(join.from);
+        own && layer.is_reference() && look != layer.reference.looks.end() && (join.fill || join.line))
+    {
+      const ReferenceLook from = look->second;
+      ReferenceLook &into = layer.reference.looks[join.into];
+      if (join.fill && from.fill_set) {
+        into.fill_set = true;
+        into.fill = from.fill;
+      }
+      if (join.line && from.line_set) {
+        into.line_set = true;
+        into.line = from.line;
+      }
+      if (join.line && from.width_set) {
+        into.width_set = true;
+        into.line_width = from.line_width;
+      }
+      if (join.line && from.brush_set) {
+        into.brush_set = true;
+        into.brush = from.brush;
+      }
+      if (join.line && from.align_set) {
+        into.align_set = true;
+        into.line_align = from.line_align;
+      }
+      if (into.empty()) {
+        layer.reference.looks.erase(join.into);
+      }
+    }
+  });
+  if (join.split) {
+    named |= drivers_shape_split(doc, layers, join);
+  }
+  else if (!still) {
+    drivers_shape_joined(doc, layers, join);
+  }
+  return named;
+}
+
+/* The shapes split off in the drawing shown of a frame-by-frame layer take ids none of its other drawings has: each gives out
+ * its own, and what names a shape by its id would name another there. */
+static void split_ids_apart(Document &doc, Layer &layer)
+{
+  VectorDrawing &drawing = layer.drawing;
+  for (size_t i = 0; i < drawing.joined.made.size(); i++) {
+    const uint64_t id = drawing.joined.made[i].into;
+    uint64_t next = drawing.next_id;
+    bool taken = false;
+    for (const FrameDrawing &d : layer.frame_drawings) {
+      if (d.vector && d.id != layer.frame_loaded) {
+        next = std::max(next, d.vector->next_id);
+        taken |= drawing_shape_index(*d.vector, id) >= 0;
+      }
+    }
+    if (!taken || !drawing.joined.made[i].split) {
+      continue;
+    }
+    const auto renamed = [&](uint64_t &named) { named = named == id ? next : named; };
+    for (Shape &shape : drawing.shapes) {
+      renamed(shape.id);
+      renamed(shape.parent);
+    }
+    for (ShapesJoined::Join &join : drawing.joined.made) {
+      renamed(join.from);
+      renamed(join.into);
+    }
+    if (doc.active_shape_layer == layer.id) {
+      renamed(doc.active_shape);
+    }
+    drawing.next_id = next + 1;
+  }
+}
+
+/* The points made as copies of others when a shape of layer `id` was split: its live copies (and theirs) have for them what
+ * they have of their own for those. */
+static void split_points_follow(Document &doc, uint64_t id, const std::map<uint64_t, std::set<uint64_t>> &points)
+{
+  const auto copied = [](const auto &own, const auto &keys_of) {
+    auto out = own;
+    for (const auto &[key, value] : own) {
+      for (const auto &as : keys_of(key)) {
+        out.insert_or_assign(as, value);
+      }
+    }
+    return out;
+  };
+  const auto of = [&](uint64_t point) {
+    const auto it = points.find(point);
+    return it != points.end() ? it->second : std::set<uint64_t>();
+  };
+  std::set<uint64_t> layers = {id};
+  const std::vector<const Layer *> flat = document_layers_flat(doc);
+  for (size_t was = 0; was != layers.size();) {
+    was = layers.size();
+    for (const Layer *it : flat) {
+      if (!it->is_reference() || !layers.contains(it->reference_source) || !layers.insert(it->id).second) {
+        continue;
+      }
+      Layer *layer = layer_find(doc, it->id);
+      ReferenceSettings &own = layer->reference;
+      own.points = copied(own.points, of);
+      own.weights = copied(own.weights, of);
+      /* (A shape's copies are made one after the other, so the ends of a side are the same one's.) */
+      const auto side = [&](uint64_t a, uint64_t b) {
+        std::vector<std::pair<uint64_t, uint64_t>> out;
+        const std::set<uint64_t> to_a = of(a), to_b = of(b);
+        for (auto i = to_a.begin(), k = to_b.begin(); i != to_a.end() && (b == 0 || k != to_b.end()); ++i) {
+          out.push_back({*i, b == 0 ? 0 : *k});
+          if (b != 0) {
+            ++k;
+          }
+        }
+        return out;
+      };
+      own.edges = copied(own.edges, [&](const auto &edge) { return side(edge.first, edge.second); });
+      own.handles = copied(own.handles, [&](const ReferenceHandleKey &key) {
+        std::vector<ReferenceHandleKey> out;
+        for (const auto &[point, toward] : side(key.point, key.toward)) {
+          out.push_back({point, toward, key.in});
+        }
+        return out;
+      });
+    }
+  }
+}
+
+/* The shapes joined and split since it was last done: what names them follows. */
+static void shapes_joined_follow(Document &doc)
+{
+  std::vector<std::pair<uint64_t, ShapesJoined::Join>> joins;
+  std::vector<std::pair<uint64_t, std::map<uint64_t, std::set<uint64_t>>>> points;
+  const std::function<void(std::vector<Layer> &)> look = [&](std::vector<Layer> &list) {
+    for (Layer &layer : list) {
+      const auto take = [&](VectorDrawing &drawing, int own) {
+        for (const ShapesJoined::Join &join : drawing.joined.made) {
+          if (join.from != 0 && join.into != 0 && (join.split || drawing_shape_index(drawing, join.from) < 0)) {
+            joins.push_back({layer.id, join});
+          }
+        }
+        /* (A point of another drawing with the id of one of these would go too: left as it is.) */
+        const auto keep_from = [&](const VectorDrawing &other) {
+          for (const MeshPoint &p : other.points) {
+            for (auto &[of, as] : drawing.joined.points) {
+              as.erase(p.id);
+            }
+          }
+        };
+        if (&drawing != &layer.drawing) {
+          keep_from(layer.drawing);
+        }
+        for (const FrameDrawing &d : layer.frame_drawings) {
+          if (!drawing.joined.points.empty() && d.vector && d.id != own && d.id != layer.frame_loaded) {
+            keep_from(*d.vector);
+          }
+        }
+        if (!drawing.joined.points.empty()) {
+          points.push_back({layer.id, std::move(drawing.joined.points)});
+        }
+        drawing.joined.points.clear();
+        drawing.joined.made.clear();
+      };
+      split_ids_apart(doc, layer);
+      take(layer.drawing, layer.frame_loaded);
+      for (FrameDrawing &d : layer.frame_drawings) {
+        /* (Put back by hand: emptying it is no difference between two drawings.) */
+        if (d.vector && !d.vector->joined.made.empty()) {
+          VectorDrawing now = *d.vector;
+          take(now, d.id);
+          d.vector = std::make_shared<const VectorDrawing>(std::move(now));
+        }
+      }
+      look(layer.children);
+    }
+  };
+  look(doc.layers);
+  for (const auto &[id, made] : points) {
+    split_points_follow(doc, id, made);
+  }
+  for (const auto &[id, join] : joins) {
+    Layer &layer = *layer_find(doc, id);
+    if (join.split) {
+      if (shape_join_follow(doc, id, join, true)) {
+        /* (So a shape drawn later in another drawing isn't given the id named here.) */
+        const uint64_t next = layer.drawing.next_id;
+        frame_drawings_each(layer, [&](VectorDrawing &other) { other.next_id = std::max(other.next_id, next); });
+      }
+      continue;
+    }
+    bool still = false, apart = false;
+    const auto look_in = [&](const VectorDrawing &drawing) {
+      const bool there = drawing_shape_index(drawing, join.from) >= 0;
+      still |= there;
+      apart |= there && drawing_shape_index(drawing, join.into) >= 0;
+    };
+    look_in(layer.drawing);
+    for (const FrameDrawing &d : layer.frame_drawings) {
+      if (d.vector && d.id != layer.frame_loaded) {
+        look_in(*d.vector);
+      }
+    }
+    /* (Two shapes yet in another drawing: naming both would change that one, where only the one was named.) */
+    if (!apart) {
+      shape_join_follow(doc, id, join, still);
+    }
+  }
+}
+
 void document_shape_trees_mend(Document &doc)
 {
+  shapes_joined_follow(doc);
   layers_mend(doc.layers);
 }
 

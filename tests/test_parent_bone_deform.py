@@ -30,7 +30,7 @@ assert oanim.ops.layer.move_to_group(group=str(rig.id)) == {'FINISHED'}
 art = next(l for l in layers.all() if l.id == art.id)
 art.add_curve([(0.2, 0.1), (0.4, 0.3), (0.1, 0.5)])
 assert oanim.ops.layer.parent_bone_set(bone=bone) == {'FINISHED'}
-assert art.parent_bone == bone and art.parent_bone_deform == "POINTS", "Points by default"
+assert art.parent_bone == bone and art.parent_bone_deform == "CURVE", "Curve by default"
 assert oanim.ops.layer.parent_bone_set(deform="LAYER") == {'FINISHED'}
 assert art.parent_bone_deform == "LAYER"
 
@@ -51,8 +51,8 @@ assert close(points[0], (0.2, 0.1)), "LAYER: the drawing stays; the layer moves"
 
 # POINTS: the drawing's points move instead, to the same places.
 doc.frame_current = 0
-assert oanim.ops.layer.parent_bone_set(deform="POINTS") == {'FINISHED'}
-assert art.parent_bone_deform == "POINTS" and art.parent_bone == bone, "the bone stays"
+assert oanim.ops.layer.parent_bone_set(deform="CURVE") == {'FINISHED'}
+assert art.parent_bone_deform == "CURVE" and art.parent_bone == bone, "the bone stays"
 assert oanim.ops.layer.parent_bone_set(deform="SIDEWAYS") == {'CANCELLED'}
 doc.frame_current = 10
 points, _, _ = art.evaluated()
@@ -67,7 +67,7 @@ path = str(pathlib.Path(tempfile.mkdtemp()) / "deform.oanim")
 assert oanim.ops.wm.save_as_mainfile(filepath=path) == {'FINISHED'}
 assert oanim.ops.wm.open_mainfile(filepath=path, confirmed="1") == {'FINISHED'}
 art = next(l for l in oanim.data.layers.all() if l.point_count == 3)
-assert art.parent_bone_deform == "POINTS"
+assert art.parent_bone_deform == "CURVE"
 
 # Back to LAYER, saved as LAYER too.
 layers.active = art

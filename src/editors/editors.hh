@@ -267,6 +267,14 @@ bool viewport_box_dragged();
 bool timeline_scrubbing();
 /* How the viewport draws (and picks) a bone: "PIN", "CUSTOM" (its Custom shape, a pin's too), "CONTROLLER" or "BONE". */
 const char *viewport_bone_drawn_as(const Document &doc, const Bone &bone);
+/* Test hook: a pin as a viewport at `zoom` draws it: its oval's half sizes in pixels and the turn of its long way, the way its
+ * tick points, and whether a click `from_middle` of it (pixels, Y down) takes it. */
+struct PinShown {
+  float major, minor, turn;
+  float2 points;
+  bool hit;
+};
+PinShown viewport_pin_shown(const Document &doc, const Layer &armature, size_t bone, float zoom, float2 from_middle);
 /* What a Collections row's Assign Selected (`assign`) or Unassign Selected would change ("2 bones, 1 drawing", "" for
  * nothing), on the rig its operators work on: `armature`, or the sub bone group being worked in. */
 std::string collection_row_change_text(Document &doc, Layer &armature, uint64_t id, bool assign);
@@ -510,6 +518,8 @@ std::vector<WavePiece> timeline_wave_pieces(const std::vector<std::array<float, 
 /* 0: new keys' (grey), 1: the selected keys' (red), 2: the selected stretch (teal: the one the Motion Path tool's picks
  * are in, else the path's at the playhead), 3: picks in different stretches (grey, editing them all). */
 uint32_t key_header_color(int mode, bool hovered);
+/* How many keys the timeline's menus say are selected. */
+int timeline_selected_key_count(Context &C);
 /* What the header's key group edits now: mode as key_header_color's; in the teal mode the stretch (its target's label,
  * first and last frame). */
 /* A picked stretch shaded teal: its first and last frame, and whether it is the active one (shown lighter). */

@@ -684,7 +684,15 @@ int gradient_stop_add(Layer &layer, int span, std::optional<float> at)
   stop.point = layer.drawing.points[size_t(point)].id;
   stop.color = color;
   stop.falloff = g.stops[size_t(span)].falloff;
-  g.stops[size_t(span)].midpoint = 0.5f;
+  if (stop.falloff == GradientFalloff::Hard) {
+    g.stops[size_t(span)].midpoint = 0.5f;
+  }
+  else {
+    /* An off-centre midpoint's remap carried on over both halves: where the span was a quarter and three quarters of the way
+     * through its blend is now half way through each one's. */
+    g.stops[size_t(span)].midpoint = 1.0f / (3.0f - 2.0f * m);
+    stop.midpoint = 2.0f * m / (1.0f + 2.0f * m);
+  }
   g.stops.insert(g.stops.begin() + span + 1, stop);
   g.active_stop = span + 1;
   g.active_span = std::min(span + 1, int(g.stops.size()) - 2);

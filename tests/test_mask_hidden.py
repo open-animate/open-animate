@@ -212,6 +212,25 @@ layers.active = art
 assert ops.mask.pick(mode="INSIDE") == {'FINISHED'}
 assert oanim.wm.layer_eyedropper_pick(eye) is True
 assert len(art.masks) == 2 and art.masks[1]["steps"][0]["layers"] == ["eye"], art.masks
+# Shift held: the layers clicked after the first go into the card it made, as it does (shown inside, or hidden).
+for mode, verb in (("ADD", "ADD"), ("SUBTRACT", "REMOVE")):
+    head, art = scene()
+    eye = find("eye")
+    layers.active = art
+    cards = len(art.masks)
+    assert ops.mask.pick(mode=mode) == {'FINISHED'}
+    assert oanim.wm.layer_eyedropper_pick(eye, shift=True) is True
+    assert oanim.wm.layer_eyedropper_pick(find("patch"), shift=True) is True
+    assert oanim.wm.layer_eyedropper_pick(head) is True and oanim.wm.layer_eyedropper_pick(eye) is False
+    assert len(art.masks) == cards + 1, art.masks
+    made = next(m for m in art.masks if len(m["steps"]) == 3)
+    assert [(s["layers"], s["verb"]) for s in made["steps"]] == [(["eye"], verb), (["patch"], verb), (["head"], verb)], made
+# One masking area's own layer is one, Shift or not.
+head, art = scene()
+layers.active = art
+assert ops.mask.pick(index="0", step="0") == {'FINISHED'}
+assert oanim.wm.layer_eyedropper_pick(find("eye"), shift=True) is True
+assert oanim.wm.layer_eyedropper_pick(find("patch"), shift=True) is False
 
 # --- Masks While Hidden off on a group's area: each layer inside it counts by its own eye
 assert ops.wm.read_homefile(confirmed="1") == {'FINISHED'}

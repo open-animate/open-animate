@@ -9,11 +9,13 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "anim/channel.hh"
 #include "core/math.hh"
 
 namespace oanim {
@@ -74,6 +76,20 @@ BoneCopyShift bone_copy_shift(const Layer &armature, const Bone &bone,
  * given one holding its old rest by the caller, so it shows where it did and takes nothing that hangs from it along. */
 int keep_poses(Document &doc, const SetupSnapshot &before, bool held = false);
 
+/* Whether Keep Animation puts a channel right on `frame`, shown, or as its Cycle keys are arrived at (`lands`,
+ * CyclesLanding). What a Cycle key holds shows only on the way to it: on its own frame, and after it, its channel shows what
+ * it starts over from. So does one that is to play over with what it is put right for (`loop`, channel_play_over). */
+template<typename T> bool put_right_on(const Channel<T> &ch, int frame, bool lands, const std::optional<PlayedOver> &loop);
+/* After its keys are put right: `ch` plays over as `loop` does, where they differ from its start on. */
+template<typename T> void channel_play_over(Channel<T> &ch, const PlayedOver &loop);
+/* A Cycle of the timeline being edited that something put right on `frames` (those anything it goes by is keyed on) may play
+ * over with, and the pairs of frames that tell: where it is alike on both of each, it does. */
+struct PlayedOverLooks {
+  PlayedOver over;
+  std::vector<std::pair<int, int>> alike;
+};
+std::vector<PlayedOverLooks> played_over_looks(const Document &doc, const std::vector<int> &frames);
+
 /* Keep Animation for a change on the setup frame that changes how the bones bend drawings (weights):
  * where each point of `layers` shows on every keyed frame, before the change. */
 struct DrawingsShown {
@@ -93,6 +109,10 @@ struct DrawingsShown {
   std::vector<int> frames;
   /* Per frame, per layer. */
   std::vector<std::vector<Layer>> shown;
+  /* Per frame: as its Cycle keys are arrived at (CyclesLanding), not as it shows, for the frames before to stay. */
+  std::vector<char> lands;
+  /* The layers whose picture plays over from a frame on, and which. */
+  std::vector<std::pair<uint64_t, PlayedOver>> loops;
   bool empty() const { return frames.empty(); }
 };
 /* Whether frame 0 as it plays shows bone layer `armature`'s bones off their rest: posed there, or moved by an action or a fix
@@ -141,10 +161,14 @@ struct BonesShownAll {
   struct Frame {
     int frame = 0;
     std::vector<Shown> bones;
+    /* (DrawingsShown::lands) */
+    bool lands = false;
   };
   struct Action {
     std::string name;
     std::vector<Frame> frames;
+    /* Bone by bone, whether how it shows on its parent plays over from a frame on. */
+    std::vector<std::optional<PlayedOver>> loops;
   };
   /* The mainline's frames on which a fix that follows one of `bones` played whole, and where on its line. */
   struct FixWhole {

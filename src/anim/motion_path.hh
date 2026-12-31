@@ -30,8 +30,10 @@ struct Layer;
  * none of those its origin; and every pinned target. */
 std::vector<MotionPathTarget> motion_path_targets(const Document &doc, const std::vector<Layer *> &editing,
                                                   bool edit_layer = false);
+/* The heads of the picked controllers that are only sliders, which have no path but keys all the same (Play Path Range). */
+std::vector<MotionPathTarget> motion_path_slider_targets(const Document &doc);
 /* Whether `t` has a place of its own, so a path: a layer's origin, a point, the head of a bone not connected to its
- * parent (or a pin). A bone's tip and a connected head have none. */
+ * parent (or a pin). A bone's tip, a connected head and the knob of a controller that is only a slider have none. */
 bool motion_path_target_free(const Document &doc, const MotionPathTarget &t);
 /* The app's own document: what its drawings' channels say as a whole (keyed or not, which leads) is kept for it between
  * frames, on this thread, and worked out again once it may have changed; never for copies. */
@@ -247,8 +249,13 @@ bool motion_path_on_path_set(Document &doc, const MotionPathTarget &target, bool
  * key is a Cycle. Past the last key the actions move an On Path bone, so its keys can't loop there. (A Cycle before
  * that plays only as far as the next key, which On Path keeps as it shows.) */
 std::string motion_path_on_path_refusal(const Document &doc, const MotionPathTarget &target);
-/* The same for an edit to the path that would put it On Path first (motion_path_edit_prepare): "" too where that was
- * turned off, the edit going to its own keys. */
+/* The layer whose lock keeps `target`'s path as it is, null where none does: a layer's own path and its points'. (A bone's
+ * goes with its bone, which its layer's lock leaves free to pose.) Its path is still shown, picked and copied. */
+const Layer *motion_path_target_locked(const Document &doc, const MotionPathTarget &target);
+/* That in words, for a drag about to change the path or its timing ("" where it may). */
+std::string motion_path_locked_refusal(const Document &doc, const MotionPathTarget &target);
+/* Why an edit to the path is refused: its layer is locked, or it would be put On Path first (motion_path_edit_prepare) and
+ * can't be ("" too where that was turned off, the edit going to its own keys). */
 std::string motion_path_edit_refusal(const Document &doc, const MotionPathTarget &target);
 /* With `frame`, the edit is to the key there (a handle dragged): one from what moves it, between keys of its own with
  * none there, is added in place, the path kept (motion_path_edit_keys_at). An unpinned (FK) IK End's: the stretches at
@@ -503,6 +510,19 @@ bool motion_path_dot_speed_set(Document &doc, const MotionPathTarget &target, in
 bool motion_path_timing_stretch(const Document &doc, const std::vector<MotionPathTarget> &targets,
                                 const MotionPathTarget &want, int want_end, int picked_on, MotionPathTarget &r_target,
                                 MotionPathStretch &r_stretch);
+/* How the stretch arriving at `key` plays, for a key that splits it: as `key` says, but Smooth at a Cycle key, which loops only what
+ * comes after it. */
+template<typename T> KeySettings key_settings_arriving(const Key<T> &key)
+{
+  KeySettings s = key_settings(key);
+  if (s.interp == Interp::Cycle) {
+    s.interp = Interp::Smooth;
+    s.cycle_back = 0;
+    s.cycle_absolute = false;
+    s.cycle_frame = 0;
+  }
+  return s;
+}
 /* A key on `frame` of the channel that moves the target's dot, where it is now (the path unchanged); false if there
  * is one already. */
 /* A key on `frame` of `pos` (none there yet), where its dot is: between two keys the stretch it splits keeps its way
@@ -707,8 +727,10 @@ struct IKWays {
     std::vector<std::pair<int, float>> ways;
   };
   std::vector<Bone> bones;
+  /* On the frame shown, about to be keyed as it shows: with the edits there not keyed yet (Auto Keying off). */
+  bool shown = false;
 };
-IKWays ik_ways(const Document &doc, uint64_t armature, size_t i, int frame);
+IKWays ik_ways(const Document &doc, uint64_t armature, size_t i, int frame, bool shown = false);
 void ik_ways_hold(Document &doc, const IKWays &was, KeyType type = KeyType::Key);
 /* The same of every pinned IK End in `layers` whose chain has no key on the frame shown, about to get one. */
 std::vector<IKWays> ik_ways_before_keys(const Document &doc, const std::vector<Layer *> &layers);

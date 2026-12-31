@@ -1,5 +1,5 @@
 """A stop added to a gradient on a frame where a Cage or a Curve Deform bends its path goes in where the tick shows,
-and the colours stay as they are, in Pose and in Edit Frame 0; a stop duplicated too. It went in halfway along the path as it
+and the colours stay as they are, in Pose and in Edit Frame 0, wherever the tick is; a stop duplicated too. It went in halfway along the path as it
 is stored, which shows somewhere else, and drew the colours along with it.
 
 Run with:  OpenAnimate --background --python tests/test_gradient_stop_bent.py
@@ -67,11 +67,25 @@ for kind in ("CURVE_DEFORM", "CAGE_DEFORM"):
             assert len(stops) == 3 and off < 0.005, (kind, mode, middle, "the stop is off the tick by", off)
             now = [layer.gradient_sample(*p)["color"] for p in PLACES]
             moved = max(abs(a - b) * 255 for p, q in zip(was, now) for a, b in zip(p, q))
-            # (A tick off the middle eases the colours either side of it, which its stop doesn't, bent or not.)
-            assert middle != 0.5 or moved <= 3, (kind, mode, "the colours change by", moved)
+            assert moved <= 3, (kind, mode, middle, "the colours change by", moved)
     layer = bent(kind)
     tick = layer.gradient_places()["ticks"][0][1:]
     assert ops.gradient.stop_duplicate(stop="0") == FIN
     off = min(math.dist(tick, s[1:]) for s in layer.gradient_places()["stops"])
     assert off < 0.005, (kind, "duplicated, the stop is off the tick by", off)
+
+# --- A tick off the middle: the two new spans' ticks go on with its easing, so the picture stays -----------------------------
+for falloff, most in (("LINEAR", 2), ("SMOOTH", 19)):
+    for middle in (0.5, 0.35, 0.2, 0.8):
+        assert ops.wm.read_homefile(confirmed="1") == FIN
+        ops.layer.select_none()
+        assert ops.layer.new_gradient(x1="-1", y1="0", x2="1", y2="0", color1="#000000", color2="#ffffff") == FIN
+        layer = layers.active
+        ops.gradient.span_set(span="0", midpoint=repr(middle), falloff=falloff)
+        across = [-0.98 + 0.02 * i for i in range(99)]
+        was = [layer.gradient_sample(x, 0)["color"][0] for x in across]
+        assert ops.gradient.stop_add(span="0") == FIN
+        now = [layer.gradient_sample(x, 0)["color"][0] for x in across]
+        moved = max(abs(a - b) * 255 for a, b in zip(was, now))
+        assert moved <= most, (falloff, middle, "the picture changes by", moved)
 print("gradient stop on a bent path: ok", flush=True)

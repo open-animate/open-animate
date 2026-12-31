@@ -135,13 +135,25 @@ def in_a_window():
             assert changed(was, brushes()) == [{}, {}] and steps() == before, (what, end, changed(was, brushes()), steps())
 
         x, y = settings(363)
+        # (Where Roundness is down the section, under a gallery of as many tips as there are.)
+        for row in range(int(y) + 337, int(y) + 541, 12):
+            was, held = brushes(), []
+            # (Dragged beside a field, the window goes along: it is asked where it is.)
+            x = get("_oanim.brush_window_places()['window'][0]")
+            drag((x + 470, row), (20, 0), "", lambda: held.extend(changed(was, brushes())))
+            if held[1]:
+                go("ops.ed.undo()", 0.3)
+            if held[1].keys() == {"roundness"}:
+                break
+        else:
+            raise AssertionError("no Roundness in the section")
         for end in ("Escape", "right"):
-            given_up("Roundness", (x + 470, y + 361), (60, 0), end)
-        click(x + 553, y + 361)
+            given_up("Roundness", (x + 470, row), (60, 0), end)
+        click(x + 553, row)
         time.sleep(0.3)
-        lowest = x + 576, y + 245
+        lowest = x + 576, row - 116
         given_up("Lowest", lowest, (30, 0), "Escape")
-        given_up("the curve", (x + 619, y + 260), (0, -40), "right")
+        given_up("the curve", (x + 619, row - 101), (0, -40), "right")
 
         # --- One dragged and kept, then the next given up in the same popover: only that one goes back
         was = brushes()

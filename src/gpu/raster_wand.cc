@@ -6,9 +6,12 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <set>
 
+#include "anim/joint_patch.hh"
 #include "core/parallel.hh"
 #include "core/profile.hh"
+#include "data/camera.hh"
 #include "data/document.hh"
 #include "data/layer.hh"
 #include "gpu/line_art.hh"
@@ -45,6 +48,10 @@ static uint64_t seen_key(const Document &doc, const Layer &layer, float pixel_si
   h = hash_mix(h, uint64_t(doc.width) << 32 | uint64_t(uint32_t(doc.height)));
   h = hash_mix(h, uint64_t(doc.frame_current));
   h = hash_mix(h, doc.tree_revision.value);
+  const Transform2D camera = camera_to_frame(doc);
+  for (const float v : {camera.a, camera.b, camera.c, camera.d, camera.tx, camera.ty}) {
+    number(v);
+  }
   number(doc.background.r);
   number(doc.background.g);
   number(doc.background.b);
@@ -154,9 +161,11 @@ static std::shared_ptr<const Seen> layers_seen(const Document &doc, const Layer 
   OANIM_PROFILE("raster_layers_read");
   auto seen = std::make_shared<Seen>();
   seen->pixel_size = pixel_size;
-  /* The window: the frame, a quarter wider each way, and the paint of the raster layers read. */
-  const float half_w = float(std::max(doc.width, 1)) / float(std::max(doc.height, 1));
-  float2 lo(-half_w * 1.5f / pixel_size, -1.5f / pixel_size), hi(half_w * 1.5f / pixel_size, 1.5f / pixel_size);
+  /* The window: the document's frame and the camera's, and the paint of the raster layers read. */
+  PaintWindow window;
+  paint_window(doc, Transform2D::scaling({1.0f / pixel_size, 1.0f / pixel_size}), READ_MAX, &window);
+  float2 lo{float(window.x0), float(window.y0)}, hi = lo + float2(float(window.w), float(window.h));
+  const float2 middle((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f);
   std::vector<std::pair<const Layer *, float>> pictures;
   std::vector<uint64_t> line_art;
   const std::vector<const Layer *> flat = document_layers_flat(doc);
@@ -189,11 +198,14 @@ static std::shared_ptr<const Seen> layers_seen(const Document &doc, const Layer 
       }
     }
   }
-  const auto reach = [](float v) { return int(std::clamp(v, -float(READ_MAX / 2), float(READ_MAX / 2))); };
-  seen->x0 = reach(std::floor(lo.x)) - 1;
-  seen->y0 = reach(std::floor(lo.y)) - 1;
-  seen->w = reach(std::ceil(hi.x)) + 1 - seen->x0;
-  seen->h = reach(std::ceil(hi.y)) + 1 - seen->y0;
+  /* No more of it than that each way from the frames' middle. */
+  const auto reach = [](float v, float from) {
+    return int(std::clamp(v, std::floor(from) - float(READ_MAX / 2), std::floor(from) + float(READ_MAX / 2)));
+  };
+  seen->x0 = reach(std::floor(lo.x), middle.x) - 1;
+  seen->y0 = reach(std::floor(lo.y), middle.y) - 1;
+  seen->w = reach(std::ceil(hi.x), middle.x) + 1 - seen->x0;
+  seen->h = reach(std::ceil(hi.y), middle.y) + 1 - seen->y0;
   seen->rgba.assign(size_t(seen->w) * size_t(seen->h) * 4, 0);
   if (sample == RasterSample::Active) {
     lay_picture(*seen, doc, layer, 1.0f);
@@ -203,6 +215,10 @@ static std::shared_ptr<const Seen> layers_seen(const Document &doc, const Layer 
   }
   else if (!gpu || !seen_by_gpu(*seen, doc, sample == RasterSample::LineArt ? line_art : std::vector<uint64_t>())) {
     std::fill(seen->rgba.begin(), seen->rgba.end(), uint8_t(0));
+    std::vector<const Layer *> vectors;
+    for (const auto &[l, opacity] : pictures) {
+      vectors.push_back(l);
+    }
     for (const auto &[l, opacity] : pictures) {
       if (l->is_raster()) {
         lay_picture(*seen, doc, *l, opacity);
@@ -214,7 +230,7 @@ static std::shared_ptr<const Seen> layers_seen(const Document &doc, const Layer 
       walls.w = seen->w;
       walls.h = seen->h;
       walls.wall.assign(size_t(seen->w) * size_t(seen->h), 0);
-      line_art_layer_walls(walls, doc, *l, pixel_size);
+      line_art_layer_walls(walls, doc, *l, pixel_size, vectors);
       for (size_t i = 0; i < walls.wall.size(); i++) {
         if (walls.wall[i]) {
           uint8_t *o = &seen->rgba[i * 4];
@@ -565,6 +581,19 @@ bool bucket_vector_sources(const Document &doc, const Layer &layer, RasterSample
       return false;
     }
     add(*l);
+  }
+  /* A line Joint Patches hide between two of them closes nothing there. */
+  if (!doc.joint_patches.empty()) {
+    std::set<uint64_t> ids;
+    for (const VectorFillSource &source : r_sources) {
+      ids.insert(source.layer);
+    }
+    for (VectorFillSource &source : r_sources) {
+      const LineCutter::Joint joint = joint_line_cuts(doc, *layer_find(doc, source.layer), false, &ids);
+      if (joint.on) {
+        source.shows = [joint](float2 p) { return line_joint_width(joint, p) > 0.0f; };
+      }
+    }
   }
   return !r_sources.empty();
 }

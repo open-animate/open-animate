@@ -8,9 +8,13 @@
 #include <vector>
 
 #include "core/math.hh"
+#include "data/line_end_clear.hh"
 #include "data/vector.hh"
 
 namespace oanim {
+
+struct Document;
+struct Layer;
 
 struct BrushVertex {
   float x, y;
@@ -69,9 +73,24 @@ struct BrushCut {
   /* With taper (Ends: Brush): how far the line reaches past the edge, in line widths (0: its last
    * dab just touches it; 0.5: centred on it). */
   float reach = 0.0f;
+  /* Cut by Joint Patches (joint_cut_set): `shows` holds them too, `clears` the masks' cards alone, whose edges the ends
+   * keep off by `reach`. `width`: how much of its width the line has at a place, narrowing to the creases' `tips`;
+   * elsewhere it runs whole to the other piece's edge, where that one's own goes on. */
+  bool joint = false;
+  std::function<bool(float2)> clears;
+  std::function<float(float2)> width;
+  std::vector<LineTip> tips;
+  /* The brush's own tapers on a line that comes round to its start (off: it has only the creases' ends). */
+  bool own_tapers = true;
 };
 
 /* The seed for one shape's line, from where it is. */
 uint32_t brush_seed(uint64_t layer_id, int shape_index);
+
+/* A line made without a pen (Shift A, the Bezier Pen) has no seed: from here on the one it was drawn with (brush_seed), its
+ * own. Its stamps fell anew in a copy of its layer, or as a shape under it went. Not a text's letters, made again and again,
+ * nor a live copy's lines, which are its original's. */
+void layer_line_seeds_keep(Layer &layer);
+void document_line_seeds_keep(Document &doc);
 
 }  // namespace oanim

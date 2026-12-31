@@ -75,6 +75,9 @@ struct OpenPicker {
   /* The undo steps made when it opened, and whether its colour, as it is now, has its step already. */
   int steps = 0;
   bool stepped = false;
+  /* It begins again from the colour given next, whatever that is (another frame's); and what was changed before it did has
+   * no step yet: it gets one as the picker closes, whatever else is done. */
+  bool again = false, owed = false;
   /* Something other than the Alpha row changed it since it opened. */
   bool color_changed = false;
   int frame = 0;
@@ -706,8 +709,11 @@ ColorPickerResult color_picker_draw(const char *popup, float rgba[4], bool alpha
   g_open.frame = ImGui::GetFrameCount();
   float now[4];
   now_rgba(now);
-  /* Changed by something else (undo, another thing picked): that is the colour it goes on from. */
-  if (!same(rgba, now) && !same(rgba, g_open.given)) {
+  /* Changed by something else (undo, another thing picked, another frame): that is the colour it goes on from. */
+  if (g_open.again || (!same(rgba, now) && !same(rgba, g_open.given))) {
+    g_open.owed = color_picker_changed();
+    g_open.again = false;
+    g_open.steps = undo_steps_made();
     g_open.alpha = alpha;
     take(rgba);
     now_rgba(now);
@@ -725,7 +731,7 @@ ColorPickerResult color_picker_draw(const char *popup, float rgba[4], bool alpha
     if (ImGui::IsPopupOpen(popup)) {
       return result;
     }
-    result.finished = g_open.changed;
+    result.finished = g_open.changed || g_open.owed;
     /* An owner that takes the colour only once it is settled has had none of the changes yet. */
     if (g_open.changed && !same(rgba, now)) {
       std::copy(now, now + 4, rgba);
@@ -794,9 +800,9 @@ ColorPickerResult color_picker_draw(const char *popup, float rgba[4], bool alpha
     if (g_open.changed) {
       std::copy(g_open.was_rgba, g_open.was_rgba + 4, rgba);
       result.changed = result.given_back = true;
-      /* A step made meanwhile (another edit's, a save's) holds the picked colour: putting it back is an edit too. */
-      result.finished = undo_steps_made() != g_open.steps;
     }
+    /* A step made meanwhile (another edit's, a save's) holds the picked colour: putting it back is an edit too. */
+    result.finished = g_open.owed || (g_open.changed && undo_steps_made() != g_open.steps);
     g_open = {};
     ImGui::CloseCurrentPopup();
   }
@@ -846,12 +852,18 @@ bool color_picker_step_take()
 
 bool color_picker_changed()
 {
-  return g_open.id != 0 && g_open.changed && !g_open.stepped;
+  return g_open.id != 0 && ((g_open.changed && !g_open.stepped) || g_open.owed);
 }
 
 void color_picker_stepped()
 {
   g_open.stepped = true;
+  g_open.owed = false;
+}
+
+void color_picker_begin_again()
+{
+  g_open.again = g_open.id != 0;
 }
 
 bool color_picker_is_open()

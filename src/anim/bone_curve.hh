@@ -4,7 +4,8 @@
  * channels on Bone). At a joint between connected bones there are two handles, the parent's tail's and the child's
  * head's, kept on the child; at a free end, one. A joint left alone is lined up and carries the curve through it
  * smoothly; an end left alone mirrors the other end, so the bone is an arc. Drawings whose Parent Bone has Deform: Curve
- * bend along the curve of their bone, or of a chain of connected bones (Layer::parent_bone_chain_end). */
+ * bend along the curve of their bone, or of a chain of connected bones (Layer::parent_bone_chain_end), and the parts of
+ * them by the bone's head and tail can keep their size as it stretches (BoneCurveFit). */
 
 #include <array>
 #include <cstddef>
@@ -19,6 +20,7 @@
 namespace oanim {
 
 struct BonePose;
+struct Document;
 
 /* Calls f(name, value, keys) for each of a bone's curve channels (`bone` a Bone or const Bone). */
 template<typename B, typename F> void bone_curve_channels(B &bone, F &&f)
@@ -83,23 +85,50 @@ struct BoneCurveLine {
   std::vector<float> bone_starts;
   /* Each bone's side (BoneCurveShape::side). */
   std::vector<float> sides;
+  /* How wide a pose makes each bone (1: as at rest). */
+  std::vector<float> widths;
+  /* How long it makes each against its rest, straight from head to tip. */
+  std::vector<float> stretches;
   bool empty() const { return points.size() < 2; }
 };
 BoneCurveLine bone_curve_line(const Layer &armature, const std::vector<BonePose> &poses,
                               const std::vector<size_t> &chain, bool rest, bool setup_frame = false);
-/* What carries a point at `q` (bone layer space) bound to the line as it rests, onto the line now: a turn and a move,
- * the point's nearest place on the rest line going where that place goes (past either end, the line carried straight
- * on), as far along each bone as it was. `from` Head or Tail (Attached To): as far from that end of the line as it was,
- * so the drawing bends with the line but never stretches with it (a line grown longer reaches past it, a shorter one
- * leaves it carried straight on past its end). Along a bone a pose flips, it goes across to the other side,
+/* How the stretch from the line at rest to the line now is shared out along a drawing: a part of the line by its head
+ * and one by its tail (`head`, `tail`, 0..1 of its length) keep the drawing's size, and the body between takes all the
+ * stretch and all the width, blending into them. With neither, each bone stretches the drawing along it, and what
+ * reaches past the line's ends as well; with one of them 1, nothing stretches. A line too short for what is kept
+ * squashes that too, but never what reaches past an end that is kept. */
+struct BoneCurveFit {
+  /* Places along the line at rest and where they are along it now. */
+  std::vector<float> at, to;
+  /* Between each two of them: how stretched and how wide the drawing is. */
+  std::vector<float> density, width;
+  /* How stretched it is before the line's head and past its tail. */
+  float before = 1.0f, after = 1.0f;
+};
+/* How much the end across from one set to `amount` keeps, of `was`: between two ends kept, a tenth of the bone at least is
+ * body. */
+float bone_end_amount_beside(float amount, float was);
+BoneCurveFit bone_curve_fit(const BoneCurveLine &rest, const BoneCurveLine &now, float head, float tail);
+/* Where the place `s` along the line at rest is along it now, and the place `along` the line now with its direction (past
+ * either end, carried straight on). */
+float bone_curve_fit_along(const BoneCurveFit &fit, float s);
+struct BoneCurvePlace {
+  float2 at, tangent;
+};
+BoneCurvePlace bone_curve_line_at(const BoneCurveLine &line, float along);
+/* What carries a point at `q` (bone layer space) bound to the line as it rests, onto the line now: the point's nearest
+ * place on the rest line goes where `fit` has that place (past either end, the line carried straight on), turned,
+ * stretched and widened as the drawing is there. Along a bone a pose flips, it goes across to the other side,
  * mirrored. */
-Transform2D bone_curve_line_skin(const BoneCurveLine &rest, const BoneCurveLine &now, float2 q,
-                                 BoneAttach from = BoneAttach::Body);
+Transform2D bone_curve_line_skin(const BoneCurveLine &rest, const BoneCurveLine &now, const BoneCurveFit &fit, float2 q);
 
 /* The bones a drawing's Parent Bone bends it along (indices, head to tail): the Parent Bone and on through its connected
- * children to the chain's end; the Parent Bone alone if the end isn't reached that way. Empty: no curve (Deform isn't
- * Curve, or no such bone). */
+ * children to the chain's end; the Parent Bone alone if the end isn't reached that way. Empty: it isn't bent (Deform isn't
+ * Curve, no such bone, or one straight bone that stretches all of it, whose own move is all there is to it). */
 std::vector<size_t> layer_curve_chain(const Layer &armature, const Layer &layer);
+/* Whether the layer's own Parent Bone bends it so, its points moving unlike each other. */
+bool layer_bends_along_curve(const Document &doc, const Layer &layer);
 /* Whether `end` can end a chain from `start`: it is `start` or hangs from it through connected bones. */
 bool bone_curve_chain_reaches(const Layer &armature, uint64_t start, uint64_t end);
 /* A drawing's chain carried on to bone `to` (a drawing's right-click on a bone): `to` above its Parent Bone through

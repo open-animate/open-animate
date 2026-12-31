@@ -1,7 +1,7 @@
 """Bake Dynamics on a 2 Axis Controller: the springs move its knob (pulled, as its constraints pull it, the box staying),
 so the baked keys are the knob's own: it goes and turns where the simulation had it (it baked the box's pose as the
 knob's keys, sending it elsewhere and spinning it). An angle spring turns the knob, its box resting (it turned the box,
-which no key can).
+which no key can). The same for a knob that stays in place as its box turns, baked on frame 0.
 
 Run with:  OpenAnimate --background --python tests/test_dynamics_bake_controller.py
 """
@@ -26,7 +26,7 @@ def track():
     return out
 
 
-for position, angle in ((True, False), (True, True), (False, True)):
+for position, angle, stays in ((True, False, False), (True, True, False), (False, True, False), (True, False, True), (True, True, True)):
     ops.wm.read_homefile()
     doc.auto_key = True
     doc.frame_end = 20
@@ -39,6 +39,8 @@ for position, angle in ((True, False), (True, True), (False, True)):
     rig.select_bone("knob")
     assert ops.armature.bone_convert(type="CONTROLLER_2D") == {'FINISHED'}
     rig.bone_set("knob", contain_knob=False)
+    if stays:
+        assert ops.armature.bone_relations_set(bone="knob", knob_independent="1") == {'FINISHED'}
     # The knob is keyed across its box and back, and the root turns: the springs lag it behind.
     for f, knob, turn in ((1, (0.0, 0.0), 0.0), (6, (40.0, 20.0), 0.6), (12, (-30.0, -10.0), -0.4), (20, (0.0, 0.0), 0.0)):
         doc.frame_current = f
@@ -59,6 +61,9 @@ for position, angle in ((True, False), (True, True), (False, True)):
     if angle:
         assert max(abs(live[f][1] - keyed[f][1]) for f in live) > 0.01, "the angle spring turns the knob"
     assert max(math.dist(live[f][2], keyed[f][2]) for f in live) < 1e-5, "its box rests"
+    if stays:
+        # (On frame 0 no box is turned: each frame's pull is taken into the keys by the box as it is on that frame.)
+        doc.frame_current = 0
     assert ops.armature.dynamics_bake() == {'FINISHED'}, (position, angle)
     assert not rig.bone_constraints("knob")[0]["enabled"]
     baked = track()

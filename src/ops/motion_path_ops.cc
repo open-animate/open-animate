@@ -30,6 +30,11 @@ void motion_path_tool_sync(Context &C)
   motion_path_tool_on(C.wm && C.wm->tool_settings.tool == Tool::MotionPath);
 }
 
+bool motion_paths_shown(const Context &C)
+{
+  return C.document && (C.document->motion_paths || (C.wm && C.wm->tool_settings.tool == Tool::MotionPath));
+}
+
 /* Own Motion is for the Motion Path tool (motion_path_own_motion): told whether it is on as an operator here ends. */
 struct PathToolSync {
   Context &C;
@@ -220,6 +225,16 @@ static bool path_channel_there(const Document &doc, const MotionPathTarget &t)
                    : motion_path_channel_kind(*layer, t.channel) == PathChannelKind::Timed;
 }
 
+/* While an edit to the paths runs (path_edit_leaves_locked): a path on a locked layer is shown and picked as any other,
+ * and left out of what the edit works on. */
+struct PathEditing {
+  /* It works on one path, the first of those shown unless one is named: never on the next instead of a locked one. */
+  bool one = false;
+  /* The dots picked on locked layers' paths, still picked after it. */
+  std::vector<std::pair<MotionPathTarget, int>> dots;
+};
+static PathEditing *g_path_editing = nullptr;
+
 /* The timings picked in timeline rows (WindowManager::path_channels) still picked: see there. */
 static void path_channels_prune(Context &C)
 {
@@ -234,7 +249,9 @@ static void path_channels_prune(Context &C)
     if (!path_channel_there(doc, t)) {
       return true;
     }
-    const bool dots = std::any_of(wm.path_dots.begin(), wm.path_dots.end(), [&](const auto &d) { return d.first.same(t); });
+    const auto on = [&](const auto &d) { return d.first.same(t); };
+    const bool dots = std::any_of(wm.path_dots.begin(), wm.path_dots.end(), on) ||
+                      (g_path_editing && std::any_of(g_path_editing->dots.begin(), g_path_editing->dots.end(), on));
     return !dots && motion_path_selected_keys(doc, {t}).empty();
   });
   std::erase_if(wm.path_dots, [&](const auto &d) {
@@ -291,7 +308,22 @@ static void path_picks_prune(Context &C, const std::vector<MotionPathTarget> &sh
   }
 }
 
-std::vector<MotionPathTarget> motion_path_targets(Context &C)
+static std::vector<MotionPathTarget> path_locked_left_out(const Document &doc, std::vector<MotionPathTarget> targets)
+{
+  if (g_path_editing) {
+    std::erase_if(targets, [&](const MotionPathTarget &t) { return motion_path_target_locked(doc, t) != nullptr; });
+  }
+  return targets;
+}
+
+/* Whether the edit running is refused on `t` (said why). */
+static bool path_edit_locked_refused(const Document &doc, const MotionPathTarget &t)
+{
+  const Layer *locked = g_path_editing ? motion_path_target_locked(doc, t) : nullptr;
+  return locked && layer_locked_refused(*locked);
+}
+
+static std::vector<MotionPathTarget> paths_shown(Context &C)
 {
   OANIM_PROFILE("mp_targets_c");
   std::vector<MotionPathTarget> all = motion_path_targets_all(C);
@@ -314,8 +346,9 @@ std::vector<MotionPathTarget> motion_path_targets(Context &C)
     std::erase_if(wm.path_also_shown, [&](const MotionPathTarget &t) {
       /* (A dot picked on a whole drawing's or a folded group's row is on the timing the path shares.) */
       const MotionPathTarget owner = motion_path_timing_owner(*C.document, t);
-      const bool dots = std::any_of(wm.path_dots.begin(), wm.path_dots.end(),
-                                    [&](const auto &d) { return d.first.same(t) || d.first.same(owner); });
+      const auto on = [&](const auto &d) { return d.first.same(t) || d.first.same(owner); };
+      const bool dots = std::any_of(wm.path_dots.begin(), wm.path_dots.end(), on) ||
+                        (g_path_editing && std::any_of(g_path_editing->dots.begin(), g_path_editing->dots.end(), on));
       return t.same(active) || !path_shown_in(all, t) ||
              (!dots && motion_path_selected_keys(*C.document, {t}).empty());
     });
@@ -329,22 +362,26 @@ std::vector<MotionPathTarget> motion_path_targets(Context &C)
   return shown;
 }
 
+std::vector<MotionPathTarget> motion_path_targets(Context &C)
+{
+  return path_locked_left_out(*C.document, paths_shown(C));
+}
+
 std::vector<MotionPathTarget> motion_path_timing_targets(Context &C)
 {
   const Document &doc = *C.document;
   std::vector<MotionPathTarget> out = motion_path_timing_targets(doc, editable_layers(C),
                                                                  C.wm && C.wm->tool_settings.path_edit_layer);
   if (doc.path_show_all) {
-    return out;
+    return path_locked_left_out(doc, std::move(out));
   }
   /* One path shown: its own timing, or the one it is timed by (a whole drawing's, a folded group's); and with a
    * layer's origin shown, its drawing's (its own row left out when the layer doesn't move itself). */
-  const std::vector<MotionPathTarget> shown = motion_path_targets(C);
-  if (shown.empty()) {
-    return out;
+  const std::vector<MotionPathTarget> shown = paths_shown(C);
+  if (!shown.empty()) {
+    std::erase_if(out, [&](const MotionPathTarget &t) { return !path_timed_in(doc, shown, t); });
   }
-  std::erase_if(out, [&](const MotionPathTarget &t) { return !path_timed_in(doc, shown, t); });
-  return out;
+  return path_locked_left_out(doc, std::move(out));
 }
 
 std::vector<MotionPathTarget> motion_path_key_pick_targets(Context &C)
@@ -365,7 +402,7 @@ std::vector<MotionPathTarget> motion_path_key_pick_targets(Context &C)
       }
     }
   }
-  return out;
+  return path_locked_left_out(*C.document, std::move(out));
 }
 
 MotionPathPicks motion_path_picks(Context &C)
@@ -435,7 +472,10 @@ void PickedStretchSync::start(Context &C)
   for (size_t i = 0; i < picks.stretches.size(); i++) {
     const MotionPathPickedStretch &p = picks.stretches[i];
     Snap snap{p, {}, {}};
-    if (!motion_path_span_interp(*C.document, p.target, p.start, p.end, snap.settings, snap.curve)) {
+    /* (One on a locked layer takes no other's timing.) */
+    if (motion_path_target_locked(*C.document, p.target) ||
+        !motion_path_span_interp(*C.document, p.target, p.start, p.end, snap.settings, snap.curve))
+    {
       continue;
     }
     if (int(i) == picks.shown) {
@@ -508,7 +548,11 @@ bool motion_path_timing_shown(Context &C, MotionPathTarget &r_target, MotionPath
       return true;
     }
   }
-  return motion_path_timing_stretch(doc, motion_path_timing_targets(C), wm.path_timing_target, wm.path_timing_end,
+  /* (What it was picked by let go of, and not stepped to: the playhead's.) */
+  const bool held = picks.shown >= 0 || wm.path_timing_stepped || !wm.path_dots.empty() ||
+                    motion_path_key_selected(doc, wm.path_timing_target, wm.path_timing_end);
+  const int end = held ? wm.path_timing_end : 0;
+  return motion_path_timing_stretch(doc, motion_path_timing_targets(C), wm.path_timing_target, end,
                                     wm.path_timing_frame, r_target, r_stretch);
 }
 
@@ -542,6 +586,7 @@ bool motion_path_pick_at(Context &C, const std::vector<MotionPathTarget> &target
         if (!left.stretches.empty()) {
           wm.path_timing_target = left.stretches.back().target;
           wm.path_timing_end = left.stretches.back().end;
+          wm.path_timing_stepped = false;
         }
         C.undo->mark_changed();
         return true;
@@ -565,6 +610,7 @@ bool motion_path_pick_at(Context &C, const std::vector<MotionPathTarget> &target
       layers_select_keys(motion_path_key_layers(doc, t), frame, frame, true, motion_path_key_filter(doc, t));
       wm.path_timing_target = t;
       wm.path_timing_end = frame;
+      wm.path_timing_stepped = false;
       picked = true;
     }
     else if (frame > 0 && motion_path_stretch_at(doc, t, frame, start, end)) {
@@ -575,6 +621,7 @@ bool motion_path_pick_at(Context &C, const std::vector<MotionPathTarget> &target
       }
       wm.path_timing_target = t;
       wm.path_timing_end = end;
+      wm.path_timing_stepped = false;
       picked = true;
     }
   }
@@ -731,7 +778,7 @@ static bool op_path_target(Context &C, std::vector<MotionPathTarget> &r_targets)
     return op_targets(C, r_targets);
   }
   r_targets.clear();
-  if (C.wm && C.wm->path_under) {
+  if (C.wm && C.wm->path_under && !path_edit_locked_refused(*C.document, C.wm->path_under_target)) {
     r_targets.push_back(C.wm->path_under_target);
   }
   return !r_targets.empty();
@@ -749,9 +796,18 @@ bool op_targets(Context &C, std::vector<MotionPathTarget> &r_targets, bool chann
   Document &doc = *C.document;
   r_targets.clear();
   if (!op_has_arg(C, "layer")) {
+    if (g_path_editing && g_path_editing->one) {
+      std::vector<MotionPathTarget> shown = paths_shown(C);
+      if (channels && shown.empty() && C.wm) {
+        shown = C.wm->path_channels;
+      }
+      if (!shown.empty() && path_edit_locked_refused(doc, shown.front())) {
+        return false;
+      }
+    }
     r_targets = motion_path_targets(C);
     if (channels && r_targets.empty() && C.wm) {
-      r_targets = C.wm->path_channels;
+      r_targets = path_locked_left_out(doc, C.wm->path_channels);
     }
     return !r_targets.empty();
   }
@@ -774,6 +830,9 @@ bool op_targets(Context &C, std::vector<MotionPathTarget> &r_targets, bool chann
                                   : kind == PathChannelKind::Holds
                                       ? motion_path_label(doc, t) + " holds each key until the next: no timing to shape"
                                       : motion_path_label(doc, t) + " has no path, only its timing");
+      return false;
+    }
+    if (path_edit_locked_refused(doc, t)) {
       return false;
     }
     r_targets.push_back(t);
@@ -807,6 +866,9 @@ bool op_targets(Context &C, std::vector<MotionPathTarget> &r_targets, bool chann
   /* With its style (colour, pinned). */
   if (const MotionPathTarget *style = motion_path_style(doc, t)) {
     t = *style;
+  }
+  if (path_edit_locked_refused(doc, t)) {
+    return false;
   }
   r_targets.push_back(t);
   return true;
@@ -886,11 +948,112 @@ static std::vector<std::pair<MotionPathTarget, int>> path_selection(Context &C)
     all.push_back(k);
   }
   if (C.wm) {
-    for (const auto &k : motion_path_selected_keys(*C.document, C.wm->path_channels)) {
+    for (const auto &k : motion_path_selected_keys(*C.document, path_locked_left_out(*C.document, C.wm->path_channels))) {
       all.push_back(k);
     }
   }
   return all;
+}
+
+/* What an edit to the paths works on, a path named (layer=) apart: the first shown, all of them, or the keys, dots and
+ * handles picked (the first shown with frame= given). */
+enum class PathEdit { One, Every, Picked };
+
+/* Whether an option was given (not op_has_arg: most of these edits have no such option to read). */
+static bool path_edit_given(const Context &C, const char *name)
+{
+  return C.op_args && C.op_args->contains(name);
+}
+
+/* The first locked layer in the way of an edit with nothing else to work on: every path shown, or all that is picked, is on
+ * a locked one. Null where there is something, or nothing at all. */
+static const Layer *path_edit_locked_all(Context &C, PathEdit kind)
+{
+  Document &doc = *C.document;
+  const Layer *first = nullptr;
+  bool others = false;
+  const auto look = [&](const MotionPathTarget &t) {
+    const Layer *locked = motion_path_target_locked(doc, t);
+    others |= !locked;
+    first = first ? first : locked;
+  };
+  if (kind == PathEdit::Picked) {
+    for (const auto &[t, frame] : C.wm->path_dots) {
+      look(t);
+    }
+    for (const MotionPathHandlePick &p : C.wm->path_handle_picks) {
+      look(p.target);
+    }
+  }
+  const std::vector<const Layer *> flat = document_layers_flat(doc);
+  if (others || std::none_of(flat.begin(), flat.end(), [](const Layer *l) { return l->locked; })) {
+    /* (Asking which paths are shown lets go of picks on the others, which an edit of those picks still does.) */
+    return nullptr;
+  }
+  std::vector<MotionPathTarget> targets = path_edit_given(C, "all") && op_arg_bool(C, "all") ?
+                                              motion_path_targets_every(doc) :
+                                              paths_shown(C);
+  if (kind == PathEdit::Picked) {
+    targets.insert(targets.end(), C.wm->path_channels.begin(), C.wm->path_channels.end());
+    for (const auto &[t, frame] : motion_path_selected_keys(doc, targets)) {
+      look(t);
+    }
+  }
+  else {
+    std::for_each(targets.begin(), targets.end(), look);
+  }
+  return others ? nullptr : first;
+}
+
+/* `idname` leaves the paths on locked layers as they are, saying so when there is nothing else for it to change. */
+static void path_edit_leaves_locked(const char *idname, PathEdit kind)
+{
+  OperatorType *ot = const_cast<OperatorType *>(operators().find(idname));
+  if (!ot) {
+    return;
+  }
+  ot->exec = [exec = ot->exec, kind](Context &C) {
+    if (!C.document || !C.wm) {
+      return exec(C);
+    }
+    const Document &doc = *C.document;
+    WindowManager &wm = *C.wm;
+    PathEditing editing;
+    editing.one = kind == PathEdit::One || (kind == PathEdit::Picked && path_edit_given(C, "frame"));
+    if (!editing.one && !path_edit_given(C, "layer")) {
+      if (const Layer *locked = path_edit_locked_all(C, kind)) {
+        layer_locked_refused(*locked);
+        return OpStatus::Cancelled;
+      }
+    }
+    const std::vector<std::pair<MotionPathTarget, int>> dots = wm.path_dots;
+    const std::vector<MotionPathHandlePick> handles = wm.path_handle_picks;
+    if (kind == PathEdit::Picked) {
+      std::erase_if(wm.path_dots, [&](const auto &d) {
+        const bool locked = motion_path_target_locked(doc, d.first) != nullptr;
+        if (locked) {
+          editing.dots.push_back(d);
+        }
+        return locked;
+      });
+      std::erase_if(wm.path_handle_picks,
+                    [&](const MotionPathHandlePick &p) { return motion_path_target_locked(doc, p.target) != nullptr; });
+    }
+    const std::vector<std::pair<MotionPathTarget, int>> dots_left = wm.path_dots;
+    const std::vector<MotionPathHandlePick> handles_left = wm.path_handle_picks;
+    PathEditing *const outer = g_path_editing;
+    g_path_editing = &editing;
+    const OpStatus status = exec(C);
+    g_path_editing = outer;
+    /* (An edit that picks something else, or lets go of the picks, has said what is picked.) */
+    if (wm.path_dots == dots_left) {
+      wm.path_dots = dots;
+    }
+    if (wm.path_handle_picks == handles_left) {
+      wm.path_handle_picks = handles;
+    }
+    return status;
+  };
 }
 
 /* L and Shift L: the keys of the stretch of `target`'s path on `frame` (on a key, the stretches either side of it;
@@ -943,6 +1106,7 @@ static OpStatus path_stretch_select(Context &C, const MotionPathTarget &target, 
   }
   C.wm->path_timing_target = target;
   C.wm->path_timing_end = stretches.front().end;
+  C.wm->path_timing_stepped = false;
   C.wm->path_timing_frame = doc.frame_current;
   C.undo->mark_selection_changed();
   return OpStatus::Finished;
@@ -980,6 +1144,9 @@ static bool timing_picked(Context &C, MotionPathTarget &r_target, int &r_frame, 
   r_target = wm.path_timing_point_target;
   r_frame = wm.path_timing_point_end - 1;
   r_picks.clear();
+  if (!wm.path_timing_picks.empty() && path_edit_locked_refused(doc, r_target)) {
+    return false;
+  }
   if (!wm.path_timing_picks.empty() && timing_picks_stretch(wm, doc, r_curve, &r_n)) {
     if (r_curve.empty()) {
       r_curve = timing_even();
@@ -1385,6 +1552,7 @@ void motion_path_operators_register()
       if (none) {
         /* Nothing picked: the Path Timing panel follows the frame shown again. */
         C.wm->path_timing_end = 0;
+        C.wm->path_timing_stepped = false;
         C.undo->mark_selection_changed();
         return OpStatus::Finished;
       }
@@ -1408,6 +1576,7 @@ void motion_path_operators_register()
           const bool was = motion_path_key_selected(doc, owner, frame);
           C.wm->path_timing_target = owner;
           C.wm->path_timing_end = frame;
+          C.wm->path_timing_stepped = false;
           C.wm->path_timing_frame = doc.frame_current;
           layers_select_keys(motion_path_key_layers(doc, owner), frame, frame, !(was && op_arg_bool(C, "extend")),
                              motion_path_key_filter(doc, owner));
@@ -1422,6 +1591,7 @@ void motion_path_operators_register()
         for (const MotionPathStretch &s : motion_path_stretches(doc, owner)) {
           if (frame > s.start && frame < s.end) {
             C.wm->path_timing_end = s.end;
+            C.wm->path_timing_stepped = false;
           }
         }
         const auto it = std::find_if(dots.begin(), dots.end(),
@@ -1549,6 +1719,7 @@ void motion_path_operators_register()
       C.wm->path_dots.clear();
       C.wm->path_handle_picks.clear();
       C.wm->path_timing_end = 0;
+      C.wm->path_timing_stepped = false;
       C.undo->mark_selection_changed();
       return OpStatus::Finished;
     };
@@ -1813,7 +1984,7 @@ void motion_path_operators_register()
       Document &doc = *C.document;
       animation_sync(doc);
       const std::vector<MotionPathTarget> targets =
-          op_arg_bool(C, "all") ? motion_path_targets_every(doc) : motion_path_targets(C);
+          op_arg_bool(C, "all") ? path_locked_left_out(doc, motion_path_targets_every(doc)) : motion_path_targets(C);
       int reached = 0;
       if (motion_path_straighten(doc, targets, motion_path_picks(C).stretches, op_arg_bool(C, "even"), true,
                                  &reached) == 0)
@@ -2412,6 +2583,7 @@ void motion_path_operators_register()
         for (const MotionPathStretch &s : motion_path_stretches(doc, owner)) {
           if (inside.front().second > s.start && inside.front().second < s.end) {
             C.wm->path_timing_end = s.end;
+            C.wm->path_timing_stepped = false;
           }
         }
       }
@@ -2696,6 +2868,9 @@ void motion_path_operators_register()
         (void)motion_path_targets(C);
         t = wm.path_timing_point_target;
         frame = wm.path_timing_point_end - 1;
+        if (!wm.path_timing_picks.empty() && path_edit_locked_refused(doc, t)) {
+          return OpStatus::Cancelled;
+        }
         if (!timing_picks_stretch(wm, doc, curve, nullptr) || curve.empty()) {
           report(ReportType::Warning, "Pick a point of the timing curve first");
           return OpStatus::Cancelled;
@@ -3243,6 +3418,7 @@ void motion_path_operators_register()
         const MotionPathPickedStretch &p = picks.stretches[size_t(((picks.shown + step) % n + n) % n)];
         wm.path_timing_target = p.target;
         wm.path_timing_end = p.end;
+        wm.path_timing_stepped = false;
         wm.path_timing_frame = doc.frame_current;
         return OpStatus::Finished;
       }
@@ -3261,6 +3437,7 @@ void motion_path_operators_register()
         }
         wm.path_timing_target = t;
         wm.path_timing_end = next.end;
+        wm.path_timing_stepped = true;
         wm.path_timing_frame = doc.frame_current;
         return OpStatus::Finished;
       }
@@ -3335,7 +3512,7 @@ void motion_path_operators_register()
     ot.description = "Scale the timing around the picked ticks and keys (Alt S)";
     ot.flag = 0;
     ot.poll = [](Context &C) {
-      return C.document && C.wm && C.document->motion_paths && !path_selection(C).empty();
+      return C.document && C.wm && motion_paths_shown(C) && !path_selection(C).empty();
     };
     ot.exec = [](Context &C) {
       C.wm->path_chart_scale_request = true;
@@ -3609,6 +3786,60 @@ void motion_path_operators_register()
       return OpStatus::Finished;
     };
     operators().add(std::move(ot));
+  }
+  for (const char *idname :
+       {"anim.motion_path_control_add",
+        "anim.motion_path_control_move",
+        "anim.motion_path_control_handle_move",
+        "anim.motion_path_move",
+        "anim.motion_path_breakdown",
+        "anim.motion_path_stretch_reset",
+        "anim.motion_path_handle",
+        "anim.motion_path_slide",
+        "anim.motion_path_stretch_shape",
+        "anim.motion_path_key_interp",
+        "anim.motion_path_key_delete",
+        "anim.motion_path_key_add",
+        "anim.motion_path_timing_blend",
+        "anim.motion_path_dot_speed",
+        "anim.motion_path_paste",
+        "anim.timing_interpolation_paste",
+        "anim.timing_point_move",
+        "anim.timing_handle_move",
+        "anim.timing_point_add",
+        "anim.timing_point_delete",
+        "anim.timing_decimate",
+        "anim.timing_transform",
+        "anim.timing_handles_type",
+        "anim.timing_sculpt"})
+  {
+    path_edit_leaves_locked(idname, PathEdit::One);
+  }
+  for (const char *idname : {"anim.motion_path_smooth_arc", "anim.motion_path_stroke"}) {
+    path_edit_leaves_locked(idname, PathEdit::Every);
+  }
+  for (const char *idname :
+       {"anim.motion_path_handles_reset",
+        "anim.motion_path_controls_align",
+        "anim.motion_path_straighten",
+        "anim.motion_path_key_to_control",
+        "anim.motion_path_control_to_key",
+        "anim.motion_path_handles_auto",
+        "anim.motion_path_dots_slide",
+        "anim.motion_path_dots_grab",
+        "anim.motion_path_even_spacing",
+        "anim.motion_path_scale_spacing",
+        "anim.motion_path_scale_spacing_modal",
+        "anim.timeline_scale_spacing_modal",
+        "anim.motion_path_keys_grab",
+        "anim.motion_path_keys_rotate",
+        "anim.motion_path_keys_scale",
+        "anim.motion_path_keys_transform",
+        "anim.motion_path_handles_type",
+        "anim.motion_path_use_handles",
+        "anim.motion_path_keys_delete"})
+  {
+    path_edit_leaves_locked(idname, PathEdit::Picked);
   }
   for (const char *idname :
        {"anim.motion_path_control_add",

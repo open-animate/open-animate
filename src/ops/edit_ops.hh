@@ -273,6 +273,12 @@ Shape *shown_shape(Context &C);
  * Returns how many changed. */
 int shapes_change_brush(Context &C, const BrushSettings &before, const BrushSettings &after, bool whole_colors = false);
 
+/* Whether `layer` is locked, saying so in a warning: what changes its artwork from elsewhere (a paste, a push) stops there. */
+bool layer_locked_refused(const Layer &layer);
+/* `layer` if it is locked, else the first locked layer inside it: what makes a layer's contents anew stops at either. Null: none. */
+const Layer *layer_locked_in(const Layer &layer);
+/* "2 locked layers were left as they were", for what changed the others picked. */
+std::string layers_locked_left_text(size_t count);
 /* The active layer's drawing if it can be edited: a vector layer that is not locked (a reference's
  * looks, and its points with Edit Points on). Null otherwise. */
 VectorDrawing *editable_drawing(Context &C, Layer **r_layer = nullptr);
@@ -296,6 +302,9 @@ bool points_mean_set(const std::vector<Layer *> &layers, bool width, float value
 /* What the Layer tab's Bone Group panel edits: the active layer when it is a drawing inside a bone layer (none
  * otherwise: no panel), then every other drawing inside a bone layer picked in the Layers editor. */
 std::vector<Layer *> layer_tab_bone_group_drawings(Document &doc);
+/* Whether the viewports show motion paths: the document's Motion Paths on, or the Motion Path tool, which shows them
+ * while it is the tool and leaves Motion Paths as it was. */
+bool motion_paths_shown(const Context &C);
 /* The motion paths shown now (anim/motion_path.hh), with the Motion Path tool's Edit Layer: what the tool, its
  * operators and the timeline work on. One, the active path (motion_path_active), unless Show All Paths is on. */
 std::vector<struct MotionPathTarget> motion_path_targets(Context &C);
@@ -356,7 +365,8 @@ std::vector<Layer *> document_weight_layers(Document &doc);
 std::shared_ptr<const std::set<uint64_t>> editable_layer_ids(Document &doc);
 /* The channels the timeline's Summary shows and acts on: with its filters on, those of the rows they keep; null while
  * they keep every row (all of them). Defined with the timeline (editors/timeline.cc). */
-std::shared_ptr<const std::set<const void *>> timeline_summary_channels(Context &C);
+std::shared_ptr<const std::set<const void *>> timeline_summary_channels(
+    Context &C, std::shared_ptr<const std::set<uint64_t>> *r_pins_of = nullptr);
 /* Whether the timeline lists `bone`'s keys with Only Selected: it is picked, or picked on its path. */
 bool timeline_bone_listed(const Layer &layer, const Bone &bone);
 

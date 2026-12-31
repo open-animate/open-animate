@@ -4,6 +4,7 @@
 
 /* Small 2D math types used by the data model and the renderer. */
 
+#include <algorithm>
 #include <cmath>
 
 namespace oanim {
@@ -88,6 +89,17 @@ struct Transform2D {
   }
   /* Average scale, for converting pixel sizes into this space. */
   float scale() const { return std::sqrt(std::fabs(a * d - b * c)); }
+  /* How much it stretches along the way it stretches most, and the way it stretches least. */
+  float most_scale() const
+  {
+    const float sum = a * a + b * b + c * c + d * d, area = std::fabs(a * d - b * c);
+    return std::sqrt(0.5f * (sum + std::sqrt(std::max(sum * sum - 4.0f * area * area, 0.0f))));
+  }
+  float least_scale() const
+  {
+    const float most = most_scale();
+    return most > 0.0f ? std::fabs(a * d - b * c) / most : 0.0f;
+  }
 
   static Transform2D translate(float2 t) { return {1, 0, 0, 1, t.x, t.y}; }
   static Transform2D rotate(float angle)

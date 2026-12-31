@@ -45,6 +45,9 @@ struct GraphEdge {
   int na = -1, nb = -1;
   std::vector<float2> pts;
   bool dead = false;
+  /* Of a line hidden in places (VectorFillSource::shows); and the middle of it. */
+  bool cut = false;
+  float2 middle;
 };
 
 float2 sub_point(const float2 a, const float2 b, float t) { return a + (b - a) * t; }
@@ -231,6 +234,9 @@ bool vector_fill_plan(const std::vector<VectorFillSource> &sources, float2 at, f
 
   /* ---- The bridges: each free end to the nearest ink within Close Gaps, edge to edge. */
   const size_t walls = pieces.size();
+  const auto shows = [&](int source, float2 p) {
+    return source < 0 || !sources[size_t(source)].shows || sources[size_t(source)].shows(p);
+  };
   for (const FreeEnd &end : ends) {
     const Piece &own = pieces[size_t(end.piece)];
     const float2 p = end.last ? own.c[3] : own.c[0];
@@ -268,7 +274,7 @@ bool vector_fill_plan(const std::vector<VectorFillSource> &sources, float2 at, f
           break;
         }
         const float gap = dist - h - q.half(t);
-        if (gap <= reach && (best.piece == -1 || gap < best.gap)) {
+        if (gap <= reach && (best.piece == -1 || gap < best.gap) && shows(q.source, on)) {
           best = {gap, int(o), t};
         }
       }
@@ -467,9 +473,65 @@ bool vector_fill_plan(const std::vector<VectorFillSource> &sources, float2 at, f
       if (e.na == e.nb && len < 4.0f * eps) {
         continue;
       }
+      /* One hidden, or shown part of the way (a crease ending in the area), parts nothing. Where two lines lie along each
+       * other either may be the one that shows. */
+      const auto seen = [&](float2 at_p) {
+        if (shows(p.source, at_p)) {
+          return true;
+        }
+        for (size_t o = 0; o < walls; o++) {
+          const Piece &q = pieces[o];
+          for (size_t i = 0; int(o) != pi && i + 1 < q.pts.size(); i++) {
+            const float2 a = q.pts[i], go = q.pts[i + 1] - a;
+            const float2 on = a + go * std::clamp(dot(at_p - a, go) / std::max(dot(go, go), 1e-20f), 0.0f, 1.0f);
+            if (distance(at_p, on) <= std::max(p.h0 * 0.1f, eps) && shows(q.source, on)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      if (p.source >= 0 && sources[size_t(p.source)].shows) {
+        constexpr int PLACES = 10;
+        bool hidden = false;
+        float gone = 0.0f;
+        e.cut = true;
+        e.middle = e.pts.front();
+        for (size_t i = 1, k = 1; i < e.pts.size() && !hidden; i++) {
+          const float2 a = e.pts[i - 1], b = e.pts[i];
+          const float by = distance(a, b);
+          for (; k < PLACES && len * float(k) / PLACES <= gone + by; k++) {
+            const float2 place = a + (b - a) * ((len * float(k) / PLACES - gone) / std::max(by, 1e-12f));
+            e.middle = k == PLACES / 2 ? place : e.middle;
+            hidden = hidden || !seen(place);
+          }
+          gone += by;
+        }
+        if (hidden) {
+          continue;
+        }
+      }
       edges.push_back(std::move(e));
     }
   }
+  /* Of two lying along each other, as two pieces' lines do where one goes on into the other, one parts the areas. */
+  for (GraphEdge &e : edges) {
+    e.dead = e.cut && std::any_of(edges.begin(), edges.end(), [&](const GraphEdge &o) {
+      const bool same_ends = (o.na == e.na && o.nb == e.nb) || (o.na == e.nb && o.nb == e.na);
+      const float near = std::max(pieces[size_t(e.piece)].h0 * 0.1f, eps);
+      const auto along = [&]() {
+        for (size_t i = 0; i + 1 < o.pts.size(); i++) {
+          const float2 a = o.pts[i], go = o.pts[i + 1] - a;
+          if (distance(e.middle, a + go * std::clamp(dot(e.middle - a, go) / std::max(dot(go, go), 1e-20f), 0.0f, 1.0f)) <= near) {
+            return true;
+          }
+        }
+        return false;
+      };
+      return &o != &e && !o.dead && same_ends && along();
+    });
+  }
+  std::erase_if(edges, [](const GraphEdge &e) { return e.dead; });
   /* Lines running on loose (a tail past a crossing) bound nothing: let them go. */
   {
     std::vector<int> degree(nodes.size(), 0);
@@ -1129,9 +1191,38 @@ void fill_follow_lines(Document &doc, Layer &target, const std::vector<VectorFil
       layer.type = LayerType::Vector;
       layer.drawing = d;
     }
+    /* (On a Cycle key's frame its own pose, which the stretch before it goes to, not the loop's first one, shown there.) */
+    std::map<int, std::vector<Key<float2> *>> cycles;
+    const auto cycles_add = [&](Channel<float2> &ch) {
+      for (Key<float2> &k : ch.keys) {
+        if (k.interp == Interp::Cycle) {
+          cycles[k.frame].push_back(&k);
+        }
+      }
+    };
+    for (Layer &layer : posed.layers) {
+      for (MeshPoint &p : layer.drawing.points) {
+        cycles_add(p.pos_keys);
+      }
+      for (Curve &curve : layer.drawing.curves) {
+        for (CurvePoint &cp : curve.points) {
+          cycles_add(cp.handle_in_keys);
+          cycles_add(cp.handle_out_keys);
+        }
+      }
+    }
+    const auto cycles_loop = [&](int f, bool on) {
+      if (const auto keys = cycles.find(f); keys != cycles.end()) {
+        for (Key<float2> *k : keys->second) {
+          k->interp = on ? Interp::Cycle : Interp::Smooth;
+        }
+      }
+    };
     for (const int f : frames) {
       posed.frame_current = f;
+      cycles_loop(f, false);
       animation_evaluate(posed, f);
+      cycles_loop(f, true);
       std::vector<VectorFillSource> now = sources;
       for (size_t s = 0; s < now.size(); s++) {
         now[s].drawing = &posed.layers[s].drawing;

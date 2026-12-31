@@ -31,6 +31,7 @@
 #include "anim/vector_deform.hh"
 #include "anim/drivers.hh"
 #include "anim/draw_order.hh"
+#include "anim/joint_patch.hh"
 #include "anim/switch.hh"
 #include "anim/bone_family.hh"
 #include "anim/merge.hh"
@@ -1222,13 +1223,17 @@ static void bone_relations_panel(Context &C, Layer &armature)
   active = bone_find(armature, own);
   if (parent && !bone_is_controller(*parent)) {
     ui_checks_row();
+    const bool spreads = active->inherit_scale == InheritScale::Stretch;
+    ImGui::BeginDisabled(spreads);
     bool keep_end = active->keep_end_distance;
     if (ui_checkbox("Keep End Distance", &keep_end)) {
       relations_set("keep_end_distance", keep_end ? "1" : "0");
     }
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-      ImGui::SetTooltip("Keep its distance from the parent's nearer end as it stretches");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
+      ImGui::SetTooltip("%s", spreads ? "Spreads with the parent: Inherit Scale is Squash & Stretch" :
+                                        "Keep its distance from the parent's nearer end as it stretches");
     }
+    ImGui::EndDisabled();
   }
 
   active = bone_find(armature, own);
@@ -1254,11 +1259,11 @@ static void bone_relations_panel(Context &C, Layer &armature)
   }
   active = bone_find(armature, own);
   ui_row_label("Inherit Scale");
-  const char *scales[] = {"Full", "Uniform", "None"};
-  const char *scale_ids[] = {"FULL", "UNIFORM", "NONE"};
+  const char *scales[] = {"Full", "Squash & Stretch", "Uniform", "None"};
+  const char *scale_ids[] = {"FULL", "STRETCH", "UNIFORM", "NONE"};
   const int scale = int(active->inherit_scale);
   if (ImGui::BeginCombo("##inherit_scale", scales[scale])) {
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 4; k++) {
       if (ImGui::Selectable(scales[k], k == scale) && k != scale) {
         keep = relations_set("inherit_scale", scale_ids[k]);
       }
@@ -1266,7 +1271,8 @@ static void bone_relations_panel(Context &C, Layer &armature)
     ImGui::EndCombo();
   }
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
-    ImGui::SetTooltip("How much of its parent's scale it takes: Full, Uniform (size only) or None");
+    ImGui::SetTooltip("How much of its parent's scale it takes:\nFull: its change in size, never squashed or skewed (arms and legs)\n"
+                      "Squash & Stretch: squashed and stretched with it (a face on a head)\nUniform: only its overall size\nNone");
   }
   ImGui::EndDisabled();
   (void)keep;
@@ -2511,7 +2517,8 @@ static void bone_panel(Context &C, Layer &armature)
         /* X across the bone, Y along it, the bone's own axes. */
         ui_drag_float2("##bone_scale", &active->scale.x, 0.01f, -100.0f, 100.0f, "%.3f");
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-          ImGui::SetTooltip("X: across the bone (its thickness). Y: along it (its length)");
+          ImGui::SetTooltip(pin ? "X: across the pin. Y: the way its tick points"
+                                : "X: across the bone (its thickness). Y: along it (its length)");
         }
         if (ImGui::IsItemDeactivatedAfterEdit()) {
           C.undo->push("Bone Scale", doc);
@@ -2856,7 +2863,7 @@ static void bone_display_panel(Context &C, Layer &armature)
     props_label("Pin Size");
     ui_drag_float("##pin_size", &active->pin_size, 0.01f, 0.1f, 20.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-      ImGui::SetTooltip("Size against the standard pin, the same at any zoom");
+      ImGui::SetTooltip("Size at scale 1 against the standard pin, the same at any zoom");
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) {
       C.undo->push("Pin Size", doc);
@@ -4568,9 +4575,7 @@ static void merge_modifier_body(Context &C, Layer &layer, Modifier &m, int index
       ui_driver_typed(C, layer.id, path, -1);
       ui_driver_field_end(C, layer.id, path, -1, driven);
       ImGui::PopStyleColor(tint);
-      if (ImGui::IsItemDeactivatedAfterEdit()) {
-        char value[32];
-        std::snprintf(value, sizeof(value), "%g", double(live.smoothing));
+      if (std::string value; ui_number_kept(live.smoothing, &value)) {
         live.smoothing = drag_from;
         call = {{"target", who}, {"smoothing", value}};
       }
@@ -5419,6 +5424,15 @@ static void vector_deform_modifier_body(Context &C, Layer &layer, Modifier &m, i
         ImGui::SetTooltip("Stretch what lies along it as the line grows or shrinks");
       }
     }
+    else {
+      modifier_row_label("", column);
+      if (ui_checkbox("Even Spacing", &m.deform_even_spacing)) {
+        done = true;
+      }
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+        ImGui::SetTooltip("Follow only the curve's shape between its points;\nlonger handles don't slide the drawing along it");
+      }
+    }
     if (!follows && vector_deform_takes_part(doc, m)) {
       Modifier whole = m;
       whole.deform_part_from = whole.deform_part_to = 0;
@@ -5704,8 +5718,85 @@ static void modifier_row_gap()
   ImGui::Dummy(ImVec2(1.0f, std::max(0.0f, ui_space(UI_GROUP_GAP) - ImGui::GetStyle().ItemSpacing.y)));
 }
 
+/* The layer whose Head or Tail row is held, and the frame it last said so on (the viewports may be drawn before it). */
+static struct {
+  uint64_t layer = 0;
+  int frame = -2;
+} g_bone_ends;
+
+void ui_bone_ends_changing(uint64_t layer)
+{
+  g_bone_ends = {layer, ImGui::GetFrameCount()};
+}
+
+uint64_t ui_bone_ends_layer()
+{
+  return ImGui::GetFrameCount() - g_bone_ends.frame <= 1 ? g_bone_ends.layer : 0;
+}
+
+/* The Head (else Tail) row of Deform: Curve: how much of the bone by that end keeps the drawing's size. Shown as it changes, one
+ * undo step when let go; one end pushed into the other moves it back, which comes again as the drag goes back. */
+static void armature_end_row(Context &C, Layer &layer, bool head, float column, bool usable)
+{
+  /* The amounts before the drag under way, by this row (0: none is). */
+  static struct {
+    uint64_t layer = 0;
+    bool by_head = false;
+    float head = 0.0f, tail = 0.0f;
+  } before;
+  Document &doc = *C.document;
+  modifier_row_label(head ? "Head" : "Tail", column);
+  ImGui::PushID(head ? "bone_head" : "bone_tail");
+  ImGui::BeginDisabled(!usable);
+  ImGui::SetNextItemWidth(ImGui::CalcItemWidth());
+  float percent = (head ? layer.parent_bone_head : layer.parent_bone_tail) * 100.0f;
+  const bool changed = ui_drag_float("##amount", &percent, 0.5f, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp);
+  ImGui::EndDisabled();
+  const bool ended = ImGui::IsItemDeactivatedAfterEdit(), active = ImGui::IsItemActive();
+  if (active) {
+    ui_bone_ends_changing(layer.id);
+  }
+  const auto dragging = [&] { return before.layer == layer.id && before.by_head == head; };
+  if (changed) {
+    if (!dragging()) {
+      before = {layer.id, head, layer.parent_bone_head, layer.parent_bone_tail};
+    }
+    const float amount = std::clamp(percent * 0.01f, 0.0f, 1.0f);
+    (head ? layer.parent_bone_head : layer.parent_bone_tail) = amount;
+    (head ? layer.parent_bone_tail : layer.parent_bone_head) =
+        bone_end_amount_beside(amount, head ? before.tail : before.head);
+    layer_touch(layer);
+    /* (On a group, what it bends.) */
+    if (layer.is_group()) {
+      for (const Layer *l : document_layers_flat(doc)) {
+        if (layer_inside(doc, l->id, layer.id)) {
+          layer_touch(*layer_find(doc, l->id));
+        }
+      }
+    }
+  }
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
+    ImGui::SetTooltip("%s", head ? "How much of the bone, from its head, keeps the drawing's size as the bone stretches" :
+                                   "How much of the bone, from its tail, keeps the drawing's size as the bone stretches");
+  }
+  ImGui::PopID();
+  if (ended && dragging()) {
+    char amounts[2][32];
+    std::snprintf(amounts[0], sizeof(amounts[0]), "%g", double(layer.parent_bone_head));
+    std::snprintf(amounts[1], sizeof(amounts[1]), "%g", double(layer.parent_bone_tail));
+    layer.parent_bone_head = before.head;
+    layer.parent_bone_tail = before.tail;
+    before.layer = 0;
+    operator_call(C, "layer.parent_bone_set", {{"head", amounts[0]}, {"tail", amounts[1]}});
+  }
+  else if (!active && !changed && dragging()) {
+    before.layer = 0;
+  }
+}
+
 /* The Armature modifier's body: what the bones of the bone group it is in do to the layer. A drawing follows them by its
- * points' weights or by one bone, its Parent Bone; a picture, a text or a group only by a bone. Set on Setup. */
+ * points' weights or by one bone, its Parent Bone; a picture, a text or a group only by a bone. The same on every frame, and
+ * set on any. */
 static void armature_modifier_body(Context &C, Layer &layer, float column)
 {
   Document &doc = *C.document;
@@ -5741,7 +5832,7 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
     modifier_row_gap();
   }
   const bool off = !inside || group || same_as_original;
-  const bool usable = !off && doc.frame_current == 0;
+  const bool usable = !off;
   const bool drawing = layer.has_drawing(), points = drawing || layer.is_group();
   const Bone *parent = bone_find(armature, layer.parent_bone);
   const std::string parent_name = parent ? parent->name : std::string();
@@ -5749,10 +5840,8 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
   const auto choice_row = [&](const char *label, const char *id, int now, int count, const char *const *names,
                               const char *const *tips, bool on) {
     modifier_row_label(label, column);
-    const std::string where = setup_only_text(doc);
-    const char *const setup_tips[] = {where.c_str(), where.c_str(), where.c_str()};
     ImGui::BeginDisabled(!on);
-    const int picked = segmented(id, now, count, names, !off && doc.frame_current != 0 ? setup_tips : tips);
+    const int picked = segmented(id, now, count, names, tips);
     ImGui::EndDisabled();
     return on ? picked : -1;
   };
@@ -5761,10 +5850,10 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
   };
 
   if (drawing) {
-    static const char *const NAMES[] = {"Weights", "Bone"};
-    static const char *const TIPS[] = {"Each point follows bones by its weights", "The whole drawing follows one bone"};
-    static const char *const ARGS[] = {"WEIGHTS", "BONE"};
-    const int k = choice_row("Follow", "##follow", layer.parent_bone != 0 ? 1 : 0, 2, NAMES, TIPS, usable);
+    static const char *const NAMES[] = {"Bone", "Weights"};
+    static const char *const TIPS[] = {"The whole drawing follows one bone", "Each point follows bones by its weights"};
+    static const char *const ARGS[] = {"BONE", "WEIGHTS"};
+    const int k = choice_row("Follow", "##follow", layer.parent_bone != 0 ? 0 : 1, 2, NAMES, TIPS, usable);
     modifier_row_gap();
     if (k >= 0) {
       set("follow", ARGS[k]);
@@ -5800,8 +5889,7 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
     const bool automatic = ui_button("Automatic Weights", ImGui::CalcItemWidth());
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
-      ImGui::SetTooltip(!off && doc.frame_current != 0 ? setup_only_text(doc).c_str()
-                                                       : "Weight its points to the nearest bones");
+      ImGui::SetTooltip("Weight its points to the nearest bones");
     }
     if (automatic) {
       operator_call(C, "weight.automatic", {{"points", "ALL"}});
@@ -5882,9 +5970,7 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
   }
   ImGui::EndDisabled();
   if (combo_hovered && !open) {
-    ImGui::SetTooltip("%s", !off && doc.frame_current != 0 ? setup_only_text(doc).c_str()
-                            : layer.is_group()             ? "The bone everything in the group follows"
-                                                           : "The bone the layer follows");
+    ImGui::SetTooltip("%s", layer.is_group() ? "The bone everything in the group follows" : "The bone the layer follows");
   }
   /* Keep Animation: changing the bone leaves the layer where it showed on every keyed frame (Keep
    * Poses' reverse: the setup frame is left alone, the poses are kept). */
@@ -5897,11 +5983,26 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
   }
   modifier_row_gap();
 
-  /* Attached To (a regular bone): its whole move, or only its head's or tail's (a joint's round cap that never squashes),
-   * with how it turns there. */
+  /* Deform: what the bone moves, the layer as a whole or its points (on a group, every drawing's inside). A picture, a video
+   * or a text has no points to bend. */
   const bool bone_usable = usable && parent;
   const bool group_layer = layer.is_group();
-  if (!parent || parent->type == BoneType::Regular) {
+  const bool regular = !parent || parent->type == BoneType::Regular;
+  const bool curve = points && layer.parent_bone_points && !layer.attached_to_end();
+  if (points) {
+    static const char *const NAMES[] = {"Layer", "Curve"};
+    static const char *const TIPS[] = {"Moves as a whole, squashing lines and stamps too",
+                                       "Moves the points, bending with a bendy bone; lines keep their width"};
+    static const char *const ARGS[] = {"LAYER", "CURVE"};
+    const int k = choice_row("Deform", "##deform", curve ? 1 : 0, 2, NAMES, TIPS, bone_usable);
+    if (k >= 0) {
+      set("deform", ARGS[k]);
+      return;
+    }
+  }
+  /* Attached To (Layer, a regular bone): its whole move, or only its head's or tail's (a joint's round cap that never
+   * squashes), with how it turns there. */
+  if (!curve && regular) {
     static const char *const NAMES[] = {"Body", "Head", "Tail"};
     static const char *const TIPS[] = {"Follows the whole bone: turn, move, squash and stretch",
                                        "Follows only the bone's head: turned over as the bone is flipped, never squashed or stretched",
@@ -5913,42 +6014,37 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
       return;
     }
   }
-  /* Deform: what the bone moves, the layer as a whole or its points (on a group, every drawing's inside). Attached to an
-   * end: moved as a whole there, or bent along the curve from it. A picture, a video or a text has no points to bend. */
-  const bool end = layer.attached_to_end();
-  if (points) {
-    if (end) {
-      static const char *const NAMES[] = {"Rigid", "Curve"};
-      static const char *const TIPS[] = {"Moves as a whole with the bone's end, never squashed",
-                                         "Bends along the bone's curve without stretching"};
-      static const char *const ARGS[] = {"RIGID", "CURVE"};
-      const int k = choice_row("Deform", "##deform", layer.parent_bone_curve ? 1 : 0, 2, NAMES, TIPS, bone_usable);
-      if (k >= 0) {
-        set("deform", ARGS[k]);
-        return;
-      }
-    }
-    else {
-      static const char *const NAMES[] = {"Layer", "Points", "Curve"};
-      static const char *const TIPS[] = {"Moves as a whole, squashing lines and stamps too",
-                                         "Moves the points; lines keep their width",
-                                         "Bends along the bone's curve, or a chain's (Chain To)"};
-      static const char *const ARGS[] = {"LAYER", "POINTS", "CURVE"};
-      const int now = !layer.parent_bone_points ? 0 : layer.parent_bone_curve ? 2 : 1;
-      const int k = choice_row("Deform", "##deform", now, 3, NAMES, TIPS, bone_usable);
-      if (k >= 0) {
-        set("deform", ARGS[k]);
-        return;
-      }
-    }
+  /* Head and Tail (Curve, a regular bone): how much by each end keeps the drawing's size. */
+  if (curve && regular) {
+    armature_end_row(C, layer, true, column, bone_usable);
+    armature_end_row(C, layer, false, column, bone_usable);
   }
-  const bool curve = points && parent && layer.parent_bone_points && layer.parent_bone_curve;
   /* Chain To (Deform: Curve): the points bend along the curves from the Parent Bone on through its connected
    * children to this bone. */
-  if (curve) {
+  if (curve && parent && regular) {
+    const std::vector<size_t> chain = layer_curve_chain(armature, layer);
+    /* Bendy Bones, of the bones it follows: straight ones bend nothing. */
+    modifier_row_label("", column);
+    ImGui::BeginDisabled(!bone_usable);
+    bool bendy = parent->bendy;
+    for (const size_t i : chain) {
+      bendy = bendy && armature.bones[i].bendy;
+    }
+    if (ui_checkbox("Bendy Bones##parent_bendy", &bendy)) {
+      std::string bones = parent_name;
+      for (const size_t i : chain) {
+        bones += armature.bones[i].id != parent->id ? "|" + armature.bones[i].name : "";
+      }
+      operator_call(C, "armature.bendy_set", {{"bones", bones}, {"bendy", bendy ? "1" : "0"}});
+      ImGui::EndDisabled();
+      return;
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
+      ImGui::SetTooltip("Let the bones it follows bend, and the drawing with them");
+    }
     modifier_row_label("Chain To", column);
     ImGui::BeginDisabled(!bone_usable);
-    const std::vector<size_t> chain = layer_curve_chain(armature, layer);
     const std::string end_name = chain.size() > 1 ? armature.bones[chain.back()].name : parent_name;
     if (ImGui::BeginCombo("##chain_to", end_name.c_str())) {
       for (const Bone &b : armature.bones) {
@@ -5965,9 +6061,9 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
       ImGui::SetTooltip("The last bone of the chain it bends along");
     }
-    /* Add Resample: a curve bends only at points, so a long straight segment stays straight across the bend until points
-     * are added along it. */
-    if (drawing && std::none_of(layer.modifiers.begin(), layer.modifiers.end(),
+    /* Add Resample: a drawing bends, or keeps an end's size, only at points, so a long straight segment stays straight across
+     * the bend until points are added along it. */
+    if (drawing && !chain.empty() && std::none_of(layer.modifiers.begin(), layer.modifiers.end(),
                                 [](const Modifier &m) { return m.type == ModifierType::Resample; }))
     {
       modifier_row_label("", column);
@@ -5975,7 +6071,7 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
       const bool add = ui_button("Add Resample", ImGui::CalcItemWidth());
       ImGui::EndDisabled();
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Add a Resample modifier so long straight segments can bend");
+        ImGui::SetTooltip("Add a Resample modifier so long straight segments can bend and stretch in parts");
       }
       if (add) {
         operator_call(C, "object.modifier_add", {{"type", "RESAMPLE"}, {"split", "LENGTH"}, {"spacing", "0.01"}});
@@ -5983,8 +6079,8 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
       }
     }
   }
-  /* Turn (attached rigidly to an end): how it turns there. */
-  if (end && !curve) {
+  /* Turn (attached to an end): how it turns there. */
+  if (layer.attached_to_end()) {
     /* "With Bone" where there is room for it. */
     const bool room = ImGui::CalcTextSize("With Bone Halfway Never").x + 12.0f <= ImGui::CalcItemWidth() - column;
     const char *const NAMES[] = {room ? "With Bone" : "Bone", "Halfway", "Never"};
@@ -5999,7 +6095,7 @@ static void armature_modifier_body(Context &C, Layer &layer, float column)
     }
   }
   /* Where it comes after everything, whatever its place in the stack. */
-  if (parent && (!points || !layer.parent_bone_points || (end && !curve))) {
+  if (parent && !curve) {
     modifier_row_note(std::string("Moves the whole ") + (group_layer ? "group" : "layer") +
                           (points ? ", after the other modifiers" : ""), column);
   }
@@ -7444,6 +7540,9 @@ static void constraints_panel(Context &C, Layer &armature)
           divider();
           spring_rows("Squash & Stretch", c.scale_spring);
           divider();
+          bone_row("Push Bone",
+                   "A bone or controller whose own movement also swings this one, such as a head turn's slider.",
+                   &BoneConstraint::target, "push_bone", "Click the bone that pushes it");
           {
             /* For the whole bone, each keyable, with its key button. */
             const auto setting = [&](const char *name, const char *id, float *value, float shown, float speed,
@@ -7477,6 +7576,15 @@ static void constraints_panel(Context &C, Layer &armature)
                 ImGui::SetTooltip("%s", tip);
               }
             };
+            if (bone_find(armature, c.target)) {
+              setting("Push Position", "push_position", &c.push_position, 1.0f, 0.01f, -100.0f, 100.0f, "%.2f",
+                      "How strongly its moves are felt (1: as if this bone's base moved as far, 0: not at all, "
+                      "below 0: the other way).");
+              setting("Push Rotation", "push_rotation", &c.push_rotation, 1.0f, 0.01f, -100.0f, 100.0f, "%.2f",
+                      "How strongly its turns are felt (1: as if this bone's parent turned as far, 0: not at all, "
+                      "below 0: the other way).");
+            }
+            divider();
             setting("Weight", "weight", &c.weight, 1.0f, 0.01f, 0.0f, 10.0f, "%.2f",
                     "How hard gravity pulls the bone (0 floats).");
             setting("Wind Catch", "wind_catch", &c.wind_catch, 100.0f, 0.5f, 0.0f, 1000.0f, "%.0f%%",
@@ -7726,6 +7834,22 @@ static void mask_verb_icon(ImDrawList *dl, ImVec2 c, float s, int verb, ImU32 /*
   }
 }
 
+/* Whether an area has shapes to choose parts of: a vector layer, or one in a group (or in one of a group of areas). */
+static bool mask_step_has_shapes(const Document &doc, const MaskStep &step)
+{
+  const auto has = [](auto &&self, const Layer &l) -> bool {
+    return l.is_group() ? std::any_of(l.children.begin(), l.children.end(), [&](const Layer &c) { return self(self, c); })
+                        : l.has_shapes() && !l.is_gradient();
+  };
+  return std::any_of(step.layers.begin(), step.layers.end(),
+                     [&](const uint64_t id) {
+                       const Layer *l = layer_find(doc, id);
+                       return l && has(has, *l);
+                     }) ||
+         std::any_of(step.children.begin(), step.children.end(),
+                     [&](const MaskStep &child) { return mask_step_has_shapes(doc, child); });
+}
+
 /* The layer a step takes only an outline from without meaning to (none: nullptr): closed shapes, none filled, so
  * As Drawn masks a thin ring along the line. An extended outline is used for its edge, on purpose. */
 static const Layer *mask_step_outline_layer(const Document &doc, const MaskStep &step)
@@ -7942,7 +8066,28 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
       }
     }
   }
-  const std::string title = (name.empty() ? std::string("Masking Layer") : "Masking Layer: " + name) + "###mask_layer";
+  /* Several rows picked: what is changed here changes in them all. */
+  std::vector<MaskStep> all;
+  std::string rows;
+  if (here && picked && !picked->whole) {
+    for (const int row : C.wm->mask_area_rows) {
+      const int step = row >> 8, child = (row & 0xff) - 1;
+      if (step < 0 || step >= int(card.steps.size()) || child >= int(card.steps[size_t(step)].children.size())) {
+        continue;
+      }
+      const MaskStep &top = card.steps[size_t(step)];
+      const MaskStep &s = child >= 0 ? top.children[size_t(child)] : top;
+      if (!s.whole) {
+        all.push_back(s);
+        rows += (rows.empty() ? "" : "|") + std::to_string(row);
+      }
+    }
+  }
+  const bool many = all.size() > 1;
+  const std::string title = (many         ? "Masking Layers: " + std::to_string(all.size()) + " picked, set together" :
+                             name.empty() ? std::string("Masking Layer") :
+                                            "Masking Layer: " + name) +
+                            "###mask_layer";
   if (!ui_subpanel_begin("mask_" + std::to_string(index) + "_layer", title, true)) {
     return;
   }
@@ -7962,7 +8107,14 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
     ui_subpanel_end();
     return;
   }
-  const MaskStep st = *picked;
+  MaskStep st = *picked;
+  if (many) {
+    /* Shown as the first with a shape of its own, a group only where they all are; a switch on where all have it on. */
+    const auto shaped = std::find_if(all.begin(), all.end(), [](const MaskStep &s) { return !s.group; });
+    st = shaped != all.end() ? *shaped : st;
+    st.invert = std::all_of(all.begin(), all.end(), [](const MaskStep &s) { return s.invert; });
+    st.filled = std::all_of(all.begin(), all.end(), [](const MaskStep &s) { return s.group || s.filled; });
+  }
   const std::string id = std::to_string(layer.id);
   OpArgs at{{"layer", id}, {"index", std::to_string(index)}, {"step", std::to_string(pick.step)}};
   if (pick.child >= 0) {
@@ -7973,13 +8125,21 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
     args[key] = value;
     return args;
   };
+  const auto set_step = [&](const char *key, const std::string &value) {
+    if (many) {
+      operator_call(C, "mask.areas_set", {{"layer", id}, {"index", std::to_string(index)}, {"rows", rows}, {key, value}});
+    }
+    else {
+      operator_call(C, "mask.set", with_step(key, value));
+    }
+  };
   const std::string step_path = "masks[" + std::to_string(index) + "].steps[" + std::to_string(pick.step) + "].";
   /* Drivers name a card's own steps; what's inside a group has none. */
   const auto driven_begin = [&](const std::string &path) {
-    return pick.child >= 0 ? 0 : ui_driver_field_begin(C, layer.id, path, -1);
+    return pick.child >= 0 || many ? 0 : ui_driver_field_begin(C, layer.id, path, -1);
   };
   const auto driven_end = [&](const std::string &path, int driven) {
-    if (pick.child < 0) {
+    if (pick.child < 0 && !many) {
       ui_driver_field_end(C, layer.id, path, -1, driven);
     }
   };
@@ -8001,7 +8161,7 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
     const int driven_invert = driven_begin(driven_invert_path);
     bool invert = st.invert;
     if (ui_checkbox("Inverse", &invert)) {
-      operator_call(C, "mask.set", with_step("invert", invert ? "1" : "0"));
+      set_step("invert", invert ? "1" : "0");
     }
     driven_end(driven_invert_path, driven_invert);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
@@ -8021,22 +8181,49 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
     const int driven_grow = driven_begin(driven_grow_path);
     if (ui_drag_float("##grow", &grow, 0.1f, -64.0f, 64.0f, "%.1f px", ImGuiSliderFlags_AlwaysClamp)) {
       /* Shown as it changes; one undo step when let go. */
-      MaskStep &live = pick.child >= 0 ? layer.masks[size_t(index)].steps[size_t(pick.step)].children[size_t(pick.child)]
-                                       : layer.masks[size_t(index)].steps[size_t(pick.step)];
-      live.grow = grow;
+      const auto live = [&](int step, int child) -> MaskStep & {
+        MaskStep &top = layer.masks[size_t(index)].steps[size_t(step)];
+        return child >= 0 ? top.children[size_t(child)] : top;
+      };
+      if (many) {
+        for (const int row : C.wm->mask_area_rows) {
+          const int step = row >> 8, child = (row & 0xff) - 1;
+          if (step < int(card.steps.size()) && child < int(card.steps[size_t(step)].children.size())) {
+            live(step, child).grow = live(step, child).whole ? 0.0f : grow;
+          }
+        }
+      }
+      else {
+        live(pick.step, pick.child).grow = grow;
+      }
     }
-    if (pick.child < 0) {
+    if (many) {
+      /* Given up, each area gets its own back. */
+      std::vector<float *> grows;
+      std::vector<float> kept;
+      for (const int row : C.wm->mask_area_rows) {
+        std::vector<MaskStep> &steps = layer.masks[size_t(index)].steps;
+        const int step = row >> 8, child = (row & 0xff) - 1;
+        if (step < int(steps.size()) && child < int(steps[size_t(step)].children.size())) {
+          grows.push_back(child >= 0 ? &steps[size_t(step)].children[size_t(child)].grow : &steps[size_t(step)].grow);
+          kept.push_back(*grows.back());
+        }
+      }
+      ui_number_keeps("##grow", kept.data(), int(kept.size()));
+      for (size_t i = 0; i < grows.size(); i++) {
+        *grows[i] = kept[i];
+      }
+    }
+    if (pick.child < 0 && !many) {
       ui_driver_typed(C, layer.id, driven_grow_path, -1);
     }
     driven_end(driven_grow_path, driven_grow);
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-      char value[32];
-      std::snprintf(value, sizeof(value), "%g", double(grow));
-      operator_call(C, "mask.set", with_step("grow", value));
+    if (std::string value; ui_number_kept(grow, &value)) {
+      set_step("grow", value);
     }
   };
   if (st.group) {
-    if (st.global == 0) {
+    if (st.global == 0 && !many) {
       modifier_row_label("Name", column, "The group's name");
       std::string edited = st.name;
       ui_input_text("##group_name", &edited);
@@ -8045,7 +8232,7 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
       }
     }
     inverse_row();
-    if (!alpha) {
+    if (!alpha || mask_step_has_shapes(doc, st)) {
       grow_row();
     }
     ImGui::PopItemWidth();
@@ -8054,10 +8241,10 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
   }
 
   /* Layer: the one layer whose shape this is, picked from the list or with the eyedropper. */
-  modifier_row_label("Layer", column,
-                     alpha ? "The layer whose picture (its alpha, as it renders) makes this area"
-                           : "The layer whose shape makes this area");
-  {
+  if (!many) {
+    modifier_row_label("Layer", column,
+                       alpha ? "The layer whose picture (its alpha, as it renders) makes this area"
+                             : "The layer whose shape makes this area");
     const float field_w = std::max(h, ImGui::GetContentRegionAvail().x - (bw + gap));
     const ImVec2 field_at = ImGui::GetCursorScreenPos();
     ui_join_next(ImDrawFlags_RoundCornersLeft);
@@ -8154,9 +8341,11 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
     }
     ui_eyedropper_icon(dl, pick_at + ImVec2(bw * 0.5f, h * 0.5f), h * 0.28f, icon_col);
   }
-  /* An Alpha Mask's area is its layer as drawn, and a media layer masks with its picture's pixels: no shapes to
-   * choose parts of, fill or grow, only Inverse. */
-  if (alpha || (!st.layers.empty() && std::all_of(st.layers.begin(), st.layers.end(), [&](const uint64_t l) {
+  /* An Alpha Mask's area by raster or media layers alone, and a media layer's, is its pixels: no shapes to choose parts
+   * of, fill or grow, only Inverse. */
+  const bool shapeless = alpha && (many ? std::none_of(all.begin(), all.end(), [&](const MaskStep &s) { return mask_step_has_shapes(doc, s); })
+                                        : !mask_step_has_shapes(doc, st));
+  if (shapeless || (!st.layers.empty() && std::all_of(st.layers.begin(), st.layers.end(), [&](const uint64_t l) {
         const Layer *found = layer_find(doc, l);
         return found && found->is_media();
       })))
@@ -8172,41 +8361,60 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
   static const char *const SHAPE_TIPS[] = {"Drawn: their fills and strokes, as they're drawn",
                                            "Fills Only: their fills, not their strokes",
                                            "Strokes Only: their strokes, not their fills"};
-  const int shape = st.fills_only ? 1 : st.strokes_only ? 2 : 0;
+  const auto shape_of = [](const MaskStep &s) { return s.fills_only ? 1 : s.strokes_only ? 2 : 0; };
+  const auto line_of = [](const MaskStep &s) { return s.inside_stroke ? 1 : s.under ? 2 : 0; };
+  /* A button is lit only where every picked row has it. */
+  int shape = shape_of(st), line = line_of(st);
+  bool any_fills = st.fills_only;
+  if (many) {
+    bool line_found = st.fills_only;
+    for (const MaskStep &s : all) {
+      if (s.group) {
+        continue;
+      }
+      shape = shape == shape_of(s) ? shape : -1;
+      if (s.fills_only) {
+        any_fills = true;
+        line = !line_found || line == line_of(s) ? line_of(s) : -1;
+        line_found = true;
+      }
+    }
+  }
   modifier_row_label("Mask With", column, "Which parts of the layer's shapes make this area");
   const std::string driven_shape_path = step_path + "shape";
   const int driven_shape = driven_begin(driven_shape_path);
-  const int shape_clicked = segmented("##shape", shape, 3, SHAPE_NAMES, SHAPE_TIPS, shape_part_icon);
+  static const char *const ALPHA_TIPS[] = {SHAPE_TIPS[0], "Fills Only: their fills, up to the inner edge of their strokes",
+                                           SHAPE_TIPS[2]};
+  const int shape_clicked = segmented("##shape", shape, 3, SHAPE_NAMES, alpha ? ALPHA_TIPS : SHAPE_TIPS, shape_part_icon);
   if (shape_clicked >= 0) {
-    operator_call(C, "mask.set", with_step("shape", SHAPE_IDS[shape_clicked]));
+    set_step("shape", SHAPE_IDS[shape_clicked]);
   }
   driven_end(driven_shape_path, driven_shape);
-  /* Line, with Mask With Fills: where the area ends at the masking layer's line. */
-  if (st.fills_only) {
+  /* Line, with Mask With Fills: where the area ends at the masking layer's line (an Alpha Mask's always inside it). */
+  if (any_fills && !alpha) {
     static const char *const LINE_IDS[] = {"MIDDLE", "INSIDE", "UNDER"};
     static const char *const LINE_NAMES[] = {"Middle", "Inside", "Under"};
     static const char *const LINE_TIPS[] = {
         "Middle: this layer covers the line's inner half",
         "Inside: the area ends at the line's inner edge (for hidden shapes)",
         "Under: this layer sits under the line, as a fill does"};
-    const int line = st.inside_stroke ? 1 : st.under ? 2 : 0;
     modifier_row_label("Line", column, "Where the area ends at the masking layer's line");
     const std::string driven_inside_path = step_path + "inside_stroke";
     const int driven_inside = driven_begin(driven_inside_path);
     const int line_clicked = segmented("##line", line, 3, LINE_NAMES, LINE_TIPS);
     if (line_clicked >= 0 && line_clicked != line) {
-      operator_call(C, "mask.set", with_step("line", LINE_IDS[line_clicked]));
+      set_step("line", LINE_IDS[line_clicked]);
     }
     driven_end(driven_inside_path, driven_inside);
   }
   /* Rows that don't apply are left out: Fill Every Shape not with Strokes. */
-  if (!st.strokes_only) {
+  if (many ? shape != 2 : !st.strokes_only) {
     modifier_row_label("", column);
     const std::string driven_filled_path = step_path + "filled";
     const int driven_filled = driven_begin(driven_filled_path);
     bool filled = st.filled;
     if (ui_checkbox("Fill Every Shape", &filled)) {
-      operator_call(C, "mask.set", with_step("filled", filled ? "1" : "0"));
+      set_step("filled", filled ? "1" : "0");
     }
     driven_end(driven_filled_path, driven_filled);
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
@@ -8215,7 +8423,7 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
   }
   inverse_row();
   /* An outline-only layer masks with just its line, which is seldom what's wanted. */
-  if (const Layer *outline = mask_step_outline_layer(doc, st)) {
+  if (const Layer *outline = many || alpha ? nullptr : mask_step_outline_layer(doc, st)) {
     modifier_row_label("", column);
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(ui_col(UiColor::MeaningWarningText)), "%s is only an outline, so just its line masks",
@@ -8231,7 +8439,7 @@ static void mask_layer_panel(Context &C, Layer &layer, int index, const WindowMa
   }
   grow_row();
   /* Extend is gone: an older file's, while it's set, can still be seen and turned off. */
-  if (st.extend != MaskExtend::None) {
+  if (st.extend != MaskExtend::None && !many) {
     static const char *const EXTEND_IDS[] = {"NONE", "UP", "DOWN", "LEFT", "RIGHT"};
     static const char *const EXTEND_TIPS[] = {"None: the shape as it is (Extend then goes from this panel)",
                                               "Up: stretched to the top edge", "Down: stretched to the bottom edge",
@@ -8377,6 +8585,119 @@ static void mask_clip_card(Context &C, Layer &layer, float h)
   ImGui::PopID();
 }
 
+/* What is in a Clip to Layers card: Line, over the layers' lines or under them, for all of them, and the list of layers,
+ * the topmost first, each with an x, and + beside it, which starts the eyedropper. */
+static void mask_clip_layers_body(Context &C, const Layer &layer, int index, const LayerMask &m, float column, float h)
+{
+  const Document &doc = *C.document;
+  const ImGuiStyle &style = ImGui::GetStyle();
+  const std::string id = std::to_string(layer.id);
+  const auto is_under = [](const MaskStep &s) { return s.under; };
+  const bool any = std::any_of(m.steps.begin(), m.steps.end(), is_under);
+  const bool every = std::all_of(m.steps.begin(), m.steps.end(), is_under);
+  std::vector<uint64_t> onto = mask_card_layers(m);
+  const auto no_shapes = [&](const uint64_t l) {
+    const Layer *found = layer_find(doc, l);
+    return found && !layer_takes_shape_masks(*found);
+  };
+  const bool pixels = !layer_takes_shape_masks(layer) || std::any_of(onto.begin(), onto.end(), no_shapes);
+  static const char *const LINE_NAMES[] = {"Over", "Under"};
+  static const char *const LINE_TIPS[] = {"Over the layers' lines, covering them", "Under the layers' lines, as a fill is"};
+  modifier_row_label("Line", column, "Whether it goes over the layers' lines or under them");
+  ImGui::BeginDisabled(pixels || m.steps.empty());
+  const int clicked = segmented("##clip_line", any && !every ? -1 : any ? 1 : 0, 2, LINE_NAMES, LINE_TIPS);
+  ImGui::EndDisabled();
+  if (pixels && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
+    ImGui::SetTooltip("With a raster layer it can only go over the lines");
+  }
+  if (clicked >= 0) {
+    operator_call(C, "mask.clip_to_layers", {{"layer", id}, {"line", clicked == 1 ? "UNDER" : "OVER"}});
+  }
+  ImGui::Dummy(ImVec2(0.0f, std::max(0.0f, ui_space(UI_GROUP_GAP) - style.ItemSpacing.y)));
+
+  /* Its rows, as the Layers editor has them: the topmost layer first (what isn't there any more last). */
+  std::vector<std::pair<const Layer *, int>> rows;
+  const std::vector<const Layer *> flat = document_layers_flat(doc);
+  for (int k = 0; k < int(m.steps.size()); k++) {
+    const MaskStep &s = m.steps[size_t(k)];
+    rows.emplace_back(s.layers.empty() ? nullptr : layer_find(doc, s.layers.front()), k);
+  }
+  std::stable_sort(rows.begin(), rows.end(), [&](const auto &a, const auto &b) {
+    return std::find(flat.begin(), flat.end(), a.first) < std::find(flat.begin(), flat.end(), b.first);
+  });
+  const float gap = std::round(ui_space(6.0f));
+  const float list_w = std::max(h * 4.0f, ImGui::GetContentRegionAvail().x - h - gap);
+  const float list_h = h * float(std::max<size_t>(rows.size(), 1));
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  ImDrawList *dl = ImGui::GetWindowDrawList();
+  if (rows.empty()) {
+    dl->AddRectFilled(at, at + ImVec2(list_w, h), COL_LIST_BG);
+    dl->AddText(at + ImVec2(style.FramePadding.x, style.FramePadding.y), ImGui::GetColorU32(ImGuiCol_TextDisabled),
+                "No layers: press +");
+  }
+  int gone = -1;
+  for (int k = 0; k < int(rows.size()); k++) {
+    const auto &[source, step] = rows[size_t(k)];
+    const ImVec2 row(at.x, at.y + h * float(k)), row_end = row + ImVec2(list_w, h);
+    ImGui::PushID(step);
+    dl->AddRectFilled(row, row_end, k % 2 == 0 ? COL_LIST_BG : COL_LIST_ALT);
+    ImGui::SetCursorScreenPos(row);
+    ImGui::SetNextItemAllowOverlap();
+    ImGui::InvisibleButton("##clip_row", ImVec2(list_w - h, h));
+    const std::string name = source ? source->name : mask_step_layer_names(doc, m.steps[size_t(step)]);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+      ImGui::SetTooltip("%s", name.c_str());
+    }
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseHoveringRect(row, row_end)) {
+      dl->AddRectFilled(row, row_end, COL_LIST_HOVER);
+      /* Shown in the viewport; X or Delete over it takes it out, as in a mask's list. */
+      if (source) {
+        C.wm->mask_hover = {source->id};
+      }
+      C.wm->mask_area_hover = {layer.id, index, step, -1};
+    }
+    float x = row.x + style.FramePadding.x;
+    if (source) {
+      const float icon = std::round(ui_space(16.0f));
+      mask_layer_icon(dl, ImVec2(x + icon * 0.5f, row.y + h * 0.5f), icon, *source);
+      x += icon + 5.0f;
+    }
+    ImGui::RenderTextEllipsis(dl, ImVec2(x, row.y + style.FramePadding.y), ImVec2(row_end.x - h, row_end.y), row_end.x - h,
+                              name.c_str(), nullptr, nullptr);
+    const ImVec2 x_at(row_end.x - h, row.y);
+    ImGui::SetCursorScreenPos(x_at);
+    if (ImGui::InvisibleButton("##clip_out", ImVec2(h, h))) {
+      gone = step;
+    }
+    const ImU32 cross = ImGui::IsItemHovered() ? ui_col(UiColor::IconRowHover) : COL_MOD_ICON;
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+      ImGui::SetTooltip(rows.size() == 1 ? "Take it out, and the clip with it: it's the last one" : "Take it out of the clip");
+    }
+    const ImVec2 c(x_at.x + h * 0.5f, x_at.y + h * 0.5f);
+    const float arm = h * 0.17f;
+    dl->AddLine(ImVec2(c.x - arm, c.y - arm), ImVec2(c.x + arm, c.y + arm), cross, 1.5f);
+    dl->AddLine(ImVec2(c.x - arm, c.y + arm), ImVec2(c.x + arm, c.y - arm), cross, 1.5f);
+    ImGui::PopID();
+  }
+  const ImVec2 add_at(at.x + list_w + gap, at.y);
+  ImGui::SetCursorScreenPos(add_at);
+  if (ui_button("##clip_add", h, h)) {
+    operator_call(C, "mask.pick", {{"layer", id}, {"clip", "1"}});
+  }
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+    ImGui::SetTooltip("Click another layer or group to clip it to\nHold Shift to click several");
+  }
+  const ImVec2 pc = add_at + ImVec2(h * 0.5f, h * 0.5f);
+  const float arm = std::round(h * 0.24f), thick = std::max(1.5f, ui_space(1.6f));
+  dl->AddLine(ImVec2(pc.x - arm, pc.y), ImVec2(pc.x + arm, pc.y), ui_col(UiColor::Text), thick);
+  dl->AddLine(ImVec2(pc.x, pc.y - arm), ImVec2(pc.x, pc.y + arm), ui_col(UiColor::Text), thick);
+  ImGui::SetCursorScreenPos(ImVec2(at.x, at.y + list_h));
+  ImGui::Dummy(ImVec2(0.0f, 0.0f));
+  if (gone >= 0) {
+    operator_call(C, "mask.remove", {{"layer", id}, {"index", std::to_string(index)}, {"step", std::to_string(gone)}});
+  }
+}
+
 /* The Masking tab's cards, as the Modifiers tab's boxes: each a mask of its own, and the layer shows
  * only where all of them show it. The result in words comes first, a card to a line (hovering one
  * points at its card). Each card's header has the open arrow, its name (folded: the card in words),
@@ -8454,7 +8775,7 @@ static void mask_cards(Context &C, Layer &layer)
   ImGui::PopTextWrapPos();
   ImGui::Spacing();
 
-  /* Add Mask: a menu of both kinds (empty, or made with a click on a layer), a patch mask on two layers, and Paste. */
+  /* Add Mask: a menu of the clips, both kinds of mask, a patch mask on two layers, and Paste. */
   {
     const ImVec2 add_at = ImGui::GetCursorScreenPos();
     const float add_w = ImGui::GetContentRegionAvail().x;
@@ -8474,29 +8795,52 @@ static void mask_cards(Context &C, Layer &layer)
   if (ImGui::BeginPopup("##add_mask")) {
     ui_popup_is_menu();
     const bool shapes_ok = layer_takes_shape_masks(layer);
-    const auto heading = [&](const char *icon, const char *text, const char *after) {
-      const ImVec2 at = ImGui::GetCursorScreenPos();
-      ImGui::Dummy(ImVec2(h * 0.8f, ImGui::GetTextLineHeight()));
-      ui_icon_centered(ImGui::GetWindowDrawList(), icon, ImVec2(at.x + h * 0.4f, at.y + ImGui::GetTextLineHeight() * 0.5f),
-                       std::round(ui_space(14.0f)), ImGui::GetColorU32(ImGuiCol_TextDisabled));
-      ImGui::SameLine(0, 2);
-      ImGui::TextDisabled("%s", text);
-      if (after) {
-        ImGui::SameLine(0, 6);
-        ImGui::TextDisabled("%s", after);
-      }
-    };
     static const char *const ADD_LABELS[] = {"      Show Inside Layer", "      Hide Inside Layer"};
-    for (int kind = 0; kind < 2; kind++) {
-      const bool alpha = kind == 1;
-      if (alpha) {
-        ImGui::Separator();
+    const bool can_clip = !layer.clip_to_below && layer_clip_base(doc, layer);
+    if (ImGui::Selectable("      Clip to Below", false,
+                          can_clip ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled))
+    {
+      operator_call(C, "mask.clip_to_below", {{"layer", id}, {"set", "1"}});
+    }
+    {
+      const ImVec2 lo = ImGui::GetItemRectMin();
+      ui_icon_centered(ImGui::GetWindowDrawList(), "clip_to_below",
+                       ImVec2(lo.x + h * 0.4f, lo.y + ImGui::GetItemRectSize().y * 0.5f), std::round(ui_space(14.0f)),
+                       ImGui::GetColorU32(can_clip ? ImGuiCol_Text : ImGuiCol_TextDisabled));
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
+      ImGui::SetTooltip(can_clip              ? "Show this layer only where the layer below shows"
+                        : layer.clip_to_below ? "Clipped already: its card is the last one"
+                                              : "No layer below it in its group");
+    }
+    if (ImGui::Selectable("      Clip to Layers")) {
+      operator_call(C, "mask.pick", {{"layer", id}, {"clip", "1"}});
+    }
+    {
+      const ImVec2 lo = ImGui::GetItemRectMin();
+      ui_icon_centered(ImGui::GetWindowDrawList(), "clip_to_layers",
+                       ImVec2(lo.x + h * 0.4f, lo.y + ImGui::GetItemRectSize().y * 0.5f), std::round(ui_space(14.0f)),
+                       ImGui::GetColorU32(ImGuiCol_Text));
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+      ImGui::SetTooltip("Click a layer or group: this one shows only on it, each piece in that layer's place\n"
+                        "Hold Shift to click several, or add more with + on its card");
+    }
+    ImGui::Separator();
+    /* Both kinds of mask, each in a submenu: empty, or made with a click on a layer. */
+    for (const bool alpha : {true, false}) {
+      /* The row's place and window, taken before it opens: an open submenu's window is the current one. */
+      ImDrawList *row = ImGui::GetWindowDrawList();
+      const ImVec2 at = ImGui::GetCursorScreenPos();
+      const bool open = ImGui::BeginMenu(alpha ? "      Alpha Mask" : "      Shape Mask (unstable)");
+      ui_icon_centered(row, alpha ? "mask_alpha" : "mask_shape",
+                       ImVec2(at.x + h * 0.4f, at.y + ImGui::GetTextLineHeight() * 0.5f), std::round(ui_space(14.0f)),
+                       ImGui::GetColorU32(ImGuiCol_Text));
+      if (!open) {
+        continue;
       }
-      heading(alpha ? "mask_alpha" : "mask_shape", alpha ? "Alpha Mask" : "Shape Mask",
-              alpha ? "(after the shape masks)" : nullptr);
       const bool usable = alpha || shapes_ok;
       const char *kind_id = alpha ? "ALPHA" : "SHAPE";
-      ImGui::PushID(kind);
       if (ImGui::Selectable("      Empty", false, usable ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled)) {
         const size_t before = layer.masks.size();
         const std::vector<uint64_t> uids_before = [&] {
@@ -8546,35 +8890,17 @@ static void mask_cards(Context &C, Layer &layer)
           }
         }
       }
-      ImGui::PopID();
-    }
-    ImGui::Separator();
-    const bool can_clip = !layer.clip_to_below && layer_clip_base(doc, layer);
-    if (ImGui::Selectable("      Clip to Below", false,
-                          can_clip ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled))
-    {
-      operator_call(C, "mask.clip_to_below", {{"layer", id}, {"set", "1"}});
-    }
-    {
-      const ImVec2 lo = ImGui::GetItemRectMin();
-      ui_icon_centered(ImGui::GetWindowDrawList(), "clip_to_below",
-                       ImVec2(lo.x + h * 0.4f, lo.y + ImGui::GetItemRectSize().y * 0.5f), std::round(ui_space(14.0f)),
-                       ImGui::GetColorU32(can_clip ? ImGuiCol_Text : ImGuiCol_TextDisabled));
-    }
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
-      ImGui::SetTooltip(can_clip              ? "Show this layer only where the layer below shows"
-                        : layer.clip_to_below ? "Clipped already: its card is the last one"
-                                              : "No layer below it in its group");
+      ImGui::EndMenu();
     }
     ImGui::Separator();
     int picked = 0;
     for (const Layer *l : document_layers_flat(doc)) {
       picked += l->id == doc.active_layer || l->selected ? 1 : 0;
     }
-    if (ImGui::Selectable("      Create Patch Mask on Both Layers", false,
+    if (ImGui::Selectable("      Joint Patch on Both Layers", false,
                           picked == 2 ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled))
     {
-      operator_call(C, "mask.join_lines");
+      operator_call(C, "mask.joint_add");
     }
     {
       const ImVec2 lo = ImGui::GetItemRectMin();
@@ -8582,8 +8908,8 @@ static void mask_cards(Context &C, Layer &layer)
                        std::round(ui_space(16.0f)), ImGui::GetColorU32(picked == 2 ? ImGuiCol_Text : ImGuiCol_TextDisabled));
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
-      ImGui::SetTooltip(picked != 2 ? "Pick two layers that meet (a head and an ear)"
-                                    : "Each picked layer cuts the other's lines where they meet");
+      ImGui::SetTooltip(picked != 2 ? "Pick two layers that overlap (an upper and a lower arm)"
+                                    : "Draw the two picked layers as one shape, with a crease that grows as they bend");
     }
     ImGui::Separator();
     {
@@ -8617,7 +8943,7 @@ static void mask_cards(Context &C, Layer &layer)
   }
   ImGui::Spacing();
 
-  enum class RowAction { None, Copy, Duplicate, Convert, First, Last, Delete };
+  enum class RowAction { None, Copy, Duplicate, Convert, Clip, First, Last, Delete };
   struct {
     int index = -1;
     RowAction action = RowAction::None;
@@ -8657,21 +8983,23 @@ static void mask_cards(Context &C, Layer &layer)
     const float right_w = h * 2.0f + menu_w + join * 2.0f + 6.0f + h + 15.0f;
     const float title_w = std::max(40.0f, room.GetWidth() - right_w - h);
     const bool alpha = m.kind == MaskKind::Alpha;
-    /* Its kind: a curve for a Shape Mask, a fade for an Alpha Mask. */
+    const bool clips = mask_card_is_clip(m);
+    /* Its kind: a curve for a Shape Mask, a fade for an Alpha Mask; Clip to Layers has its own. */
     {
       const ImVec2 kind_at = ImGui::GetCursorScreenPos();
       ImGui::Dummy(ImVec2(h, h));
-      ui_icon_centered(dl, alpha ? "mask_alpha" : "mask_shape", kind_at + ImVec2(h * 0.5f, h * 0.5f),
+      ui_icon_centered(dl, clips ? "clip_to_layers" : alpha ? "mask_alpha" : "mask_shape", kind_at + ImVec2(h * 0.5f, h * 0.5f),
                        std::round(ui_space(16.0f)), ui_col(UiColor::ListIconQuiet));
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-        ImGui::SetTooltip(alpha ? "Alpha Mask: fades this layer by its masking layers' alpha"
+        ImGui::SetTooltip(clips   ? "Clip to Layers: shows only on its layers, each piece in that layer's place"
+                          : alpha ? "Alpha Mask: fades this layer by its masking layers' alpha"
                                 : "Shape Mask: cuts this layer by its masking layers' vector shapes");
       }
       ImGui::SameLine(0, 0);
     }
     /* Its name, edited in place as a modifier's is; empty, it reads "Mask 2" by its place. */
     const std::string phrase = size_t(i) < phrases.size() ? phrases[size_t(i)] : std::string();
-    const std::string hint = "Mask " + std::to_string(i + 1);
+    const std::string hint = clips ? std::string("Clip to Layers") : "Mask " + std::to_string(i + 1);
     ImGui::SetNextItemWidth(title_w);
     ui_input_text_hint("##name", hint.c_str(), &layer.masks[size_t(i)].name);
     if (ImGui::IsItemDeactivatedAfterEdit()) {
@@ -8738,20 +9066,41 @@ static void mask_cards(Context &C, Layer &layer)
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
         ImGui::SetTooltip("Copy this mask, to paste with Add Mask > Paste Mask");
       }
-      if (ImGui::MenuItem("Duplicate")) {
+      /* (A layer has one Clip to Layers.) */
+      if (!clips && ImGui::MenuItem("Duplicate")) {
         row_action = {i, RowAction::Duplicate};
       }
       LayerMask converted = m;
       converted.kind = alpha ? MaskKind::Shape : MaskKind::Alpha;
       const bool convert_ok = layer_mask_fits(doc, layer, converted);
-      if (ImGui::MenuItem(alpha ? "Convert To Shape Mask" : "Convert To Alpha Mask", nullptr, false, convert_ok)) {
+      if (clips) {
+        if (ImGui::MenuItem("Convert To Mask")) {
+          row_action = {i, RowAction::Clip};
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+          ImGui::SetTooltip("A mask with every setting, drawn all in this layer's own place");
+        }
+      }
+      else if (ImGui::MenuItem(alpha ? "Convert To Shape Mask" : "Convert To Alpha Mask", nullptr, false, convert_ok)) {
         row_action = {i, RowAction::Convert};
       }
-      if (!convert_ok && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      if (!clips && !convert_ok && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip(!layer_takes_shape_masks(layer)
                               ? "%s is a raster layer: it takes Alpha Masks only"
                               : "A raster layer masks in it: Shape Masks mask with vector layers only",
                           layer.name.c_str());
+      }
+      if (!clips) {
+        const bool can = mask_card_can_follow(m);
+        const bool another = std::any_of(layer.masks.begin(), layer.masks.end(), mask_card_is_clip);
+        if (ImGui::MenuItem("Convert To Clip to Layers", nullptr, false, can && !another)) {
+          row_action = {i, RowAction::Clip};
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) {
+          ImGui::SetTooltip(another ? "This layer is clipped to layers already"
+                            : can   ? "Draw each piece of this layer right after the masking layer it is on"
+                                    : "For a mask that starts from Hide All and adds layers to it");
+        }
       }
       if (ImGui::MenuItem("Move to First", nullptr, false, i > first_of_kind)) {
         row_action = {i, RowAction::First};
@@ -8800,7 +9149,14 @@ static void mask_cards(Context &C, Layer &layer)
       ImGui::SetScrollHereY(0.0f);
       scroll_to = 0;
     }
-    if (expanded) {
+    if (expanded && clips) {
+      ImGui::PushStyleVar(ImGuiStyleVar_Alpha, style.Alpha * (m.enabled ? 1.0f : 0.5f));
+      ImGui::PushItemWidth(-FLT_MIN);
+      mask_clip_layers_body(C, layer, i, m, inner_w * 0.38f, h);
+      ImGui::PopItemWidth();
+      ImGui::PopStyleVar();
+    }
+    else if (expanded) {
       /* A row that's off in the viewport is kept, faded, until it's switched back on. */
       ImGui::PushStyleVar(ImGuiStyleVar_Alpha, style.Alpha * (m.enabled ? 1.0f : 0.5f));
       const float column = inner_w * 0.38f;
@@ -8870,9 +9226,7 @@ static void mask_cards(Context &C, Layer &layer)
           ui_driver_typed(C, layer.id, reach_path, -1);
           ui_driver_field_end(C, layer.id, reach_path, -1, driven_reach);
           ImGui::PopStyleColor(reach_tint);
-          if (ImGui::IsItemDeactivatedAfterEdit()) {
-            char value[32];
-            std::snprintf(value, sizeof(value), "%g", double(layer.masks[size_t(i)].line_reach));
+          if (std::string value; ui_number_kept(layer.masks[size_t(i)].line_reach, &value)) {
             operator_call(C, "mask.set", with("reach", value));
           }
           if (ui_key_button("##reach_key", reach_state)) {
@@ -9594,6 +9948,11 @@ static void mask_cards(Context &C, Layer &layer)
       case RowAction::Convert:
         operator_call(C, "mask.convert", {{"layer", id}, {"index", index}});
         break;
+      case RowAction::Clip:
+        operator_call(C, "mask.set",
+                      {{"layer", id}, {"index", index},
+                       {"follow_order", mask_card_is_clip(layer.masks[size_t(row_action.index)]) ? "0" : "1"}});
+        break;
       case RowAction::First:
       case RowAction::Last: {
         /* Within its own kind: Shape Masks stay above, Alpha Masks below. */
@@ -9683,6 +10042,201 @@ static void camera_tab(Context &C)
   }
 }
 
+/* A Joint Patch's Length (else Side) row, with its key button: a setting of its first layer's. */
+static void joint_setting_row(Context &C, const JointPatch &p, bool length, float column)
+{
+  Document &doc = *C.document;
+  Layer *layer = layer_find(doc, p.a);
+  JointSettings *settings = joint_settings_of(doc, p);
+  if (!layer || !settings) {
+    return;
+  }
+  const char *what = length ? "length" : "side";
+  const std::string path = joint_patch_path(p.id, what);
+  const int state = fields_key_state(doc, *layer, {path});
+  modifier_row_label(length ? "Length" : "Side", column,
+                     !length ? "Which corner the crease grows from: 0 the left one, 1 the right one, 0.5 both the same" :
+                     p.crease == JointCrease::WhenBent ? "How far the crease goes. 100% reaches the joint" :
+                                                         "How far the crease goes on frame 0. 100% goes all the way across");
+  ImGui::PushID(what);
+  ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ui_key_button_width());
+  const int tint = ui_key_tint_push(state);
+  const int driven = ui_driver_field_begin(C, layer->id, path, -1);
+  float value = length ? settings->length * 100.0f : settings->side;
+  if (length ? ui_drag_float("##value", &value, 0.5f, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp) :
+               ui_drag_float("##value", &value, 0.005f, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+  {
+    /* Shown as it changes; one undo step when let go. Side holds on the middle a little as it is dragged; typed, it is
+     * what was typed. */
+    value = !length && ui_number_dragged() && std::abs(value - 0.5f) < 0.02f ? 0.5f : value;
+    (length ? settings->length : settings->side) = std::clamp(length ? value * 0.01f : value, 0.0f, 1.0f);
+    for (const uint64_t id : {p.a, p.b}) {
+      if (Layer *l = layer_find(doc, id)) {
+        layer_touch(*l);
+      }
+    }
+  }
+  ui_number_keeps("##value", length ? &settings->length : &settings->side);
+  ui_driver_typed(C, layer->id, path, -1);
+  ui_driver_field_end(C, layer->id, path, -1, driven);
+  ImGui::PopStyleColor(tint);
+  if (std::string text; ui_number_kept(length ? settings->length : settings->side, &text)) {
+    operator_call(C, "mask.joint_set", {{"patch", std::to_string(p.id)}, {what, text}});
+  }
+  if (ui_key_button("##key", state)) {
+    operator_call(C, "anim.keyframe_toggle", {{"layer", std::to_string(p.a)}, {"paths", path}});
+  }
+  ui_flash_row(p.a, path);
+  if (Layer *now = layer_find(doc, p.a)) {
+    const int pin = pin_state(*now, {path}, state);
+    if (ui_pin_menu("##pin", pin)) {
+      pin_toggle(C, p.a, path, pin);
+    }
+    if (pin == 1) {
+      ui_pinned_row();
+    }
+  }
+  ImGui::PopID();
+}
+
+/* The Masking tab's Joint Patch cards: each patch of the layer's, the same card on both its layers. */
+static void joint_patch_cards(Context &C, const Layer &layer)
+{
+  Document &doc = *C.document;
+  const float h = ImGui::GetFrameHeight();
+  for (size_t k = 0; k < doc.joint_patches.size(); k++) {
+    const JointPatch p = doc.joint_patches[k];
+    if (p.a != layer.id && p.b != layer.id) {
+      continue;
+    }
+    const Layer *other = layer_find(doc, p.a == layer.id ? p.b : p.a);
+    if (!other) {
+      continue;
+    }
+    const std::string patch = std::to_string(p.id);
+    const auto with = [&](const char *key, const std::string &value) { return OpArgs{{"patch", patch}, {key, value}}; };
+    bool open = p.show_expanded;
+    ImRect room, last;
+    ImGui::PushID(("joint_patch" + patch).c_str());
+    if (!ui_card_begin("joint_patch_" + patch, "Joint Patch", &open, &room, &last, nullptr, nullptr, 0, nullptr)) {
+      ImGui::PopID();
+      continue;
+    }
+    doc.joint_patches[k].show_expanded = open;
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImGui::SetCursorScreenPos(ImVec2(room.Min.x, room.Min.y + std::round((room.GetHeight() - h) * 0.5f)));
+    {
+      const ImVec2 at = ImGui::GetCursorScreenPos();
+      ImGui::Dummy(ImVec2(h, h));
+      ui_icon_centered(dl, "patch", at + ImVec2(h * 0.5f, h * 0.5f), std::round(ui_space(16.0f)),
+                       ui_col(UiColor::ListIconQuiet));
+      ImGui::SameLine(0, 0);
+    }
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Joint Patch");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+      ImGui::SetTooltip("%s and %s are drawn as one shape. The same patch is on both", layer.name.c_str(),
+                        other->name.c_str());
+    }
+    ImGui::SetCursorScreenPos(ImVec2(room.Max.x - h * 2.0f - 2.0f, room.Min.y + std::round((room.GetHeight() - h) * 0.5f)));
+    {
+      const ImVec2 at = ImGui::GetCursorScreenPos();
+      if (ui_button("##eye", h, h)) {
+        OpArgs both = with("enabled", p.enabled ? "0" : "1");
+        both["render"] = p.enabled ? "0" : "1";
+        operator_call(C, "mask.joint_set", both);
+      }
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+        ImGui::SetTooltip(p.enabled ? "Visible: the patch works. Click to turn it off, on both layers"
+                                    : "Hidden: the patch does nothing. Click to turn it on, on both layers");
+      }
+      ui_icon_centered(dl, p.enabled ? "eye_open" : "eye_closed", at + ImVec2(h * 0.5f, h * 0.5f),
+                       std::round(ui_space(16.0f)), ui_col(UiColor::Text));
+    }
+    ImGui::SameLine(0, 2);
+    bool remove = false;
+    {
+      const ImVec2 at = ImGui::GetCursorScreenPos();
+      remove = ImGui::InvisibleButton("##delete", ImVec2(h, h));
+      if (ImGui::IsItemHovered()) {
+        dl->AddRectFilled(at, at + ImVec2(h, h), ImGui::GetColorU32(ImGuiCol_ButtonHovered), 3.0f);
+      }
+      const ImVec2 c = at + ImVec2(h * 0.5f, h * 0.5f);
+      const float s = h * 0.2f;
+      dl->AddLine(ImVec2(c.x - s, c.y - s), ImVec2(c.x + s, c.y + s), COL_MOD_ICON, 1.5f);
+      dl->AddLine(ImVec2(c.x - s, c.y + s), ImVec2(c.x + s, c.y - s), COL_MOD_ICON, 1.5f);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+        ImGui::SetTooltip("Delete the patch, from both layers");
+      }
+    }
+    ui_card_body();
+    if (open) {
+      ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * (p.enabled ? 1.0f : 0.5f));
+      const float column = ImGui::GetContentRegionAvail().x * 0.38f;
+      ImGui::PushItemWidth(-FLT_MIN);
+      modifier_row_label("Shared With", column, "The other layer: the same patch is on both");
+      if (ui_button((other->name + "##shared").c_str(), ImGui::GetContentRegionAvail().x)) {
+        operator_call(C, "layer.select_at", {{"layer", std::to_string(other->id)}});
+      }
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+        ImGui::SetTooltip("Go to %s", other->name.c_str());
+      }
+      static const char *const CREASE_NAMES[] = {"When Bent", "Always", "Shape"};
+      static const char *const CREASE_TIPS[] = {
+          "None on frame 0: it appears and grows as the two bend, as an elbow's",
+          "Always there, running on from the corners between the two, as between locks of hair",
+          "Joined only inside a shape of its own, and drawn as usual outside it"};
+      float names_w = 0.0f;
+      for (const char *name : CREASE_NAMES) {
+        names_w += ImGui::CalcTextSize(name).x + ui_space(8.0f);
+      }
+      /* In a narrow panel the three get the whole width under their label, or their names would be cut off. */
+      const float across = ImGui::GetContentRegionAvail().x;
+      const bool under = across - column < names_w + 2.0f;
+      modifier_row_label("Crease", column, "When the line inside the joined shape shows");
+      if (under) {
+        ImGui::NewLine();
+        ImGui::SetNextItemWidth(across);
+      }
+      if (const int pick = segmented("##crease", int(p.crease), 3, CREASE_NAMES, CREASE_TIPS); pick >= 0) {
+        operator_call(C, "mask.joint_set", with("crease", joint_crease_identifier(JointCrease(pick))));
+      }
+      if (p.crease == JointCrease::Shape) {
+        const Layer *shape = layer_find(doc, p.shape);
+        modifier_row_label("Shape", column, "The two are joined inside it. A layer of its own, never part of the drawing");
+        if (ui_button(((shape ? shape->name : std::string("None")) + "##patch_shape").c_str(), ImGui::GetContentRegionAvail().x) &&
+            shape)
+        {
+          operator_call(C, "layer.select_at", {{"layer", std::to_string(shape->id)}});
+        }
+        if (shape && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+          ImGui::SetTooltip("Go to %s, to edit, move or key it as any layer", shape->name.c_str());
+        }
+      }
+      else {
+        joint_setting_row(C, p, true, column);
+        joint_setting_row(C, p, false, column);
+      }
+      static const char *const ENDS_NAMES[] = {"Brush", "Flat"};
+      const Layer *front = layer_find(doc, joint_patch_front(doc, p));
+      const std::string by_brush = "As " + (front ? front->name : std::string("the front layer")) +
+                                   "'s brush ends its lines: tapered with its Taper on, else round";
+      const char *const ends_tips[] = {by_brush.c_str(), "Cut straight across"};
+      modifier_row_label("Ends", column, "How the crease ends");
+      if (const int pick = segmented("##ends", p.flat ? 1 : 0, 2, ENDS_NAMES, ends_tips); pick >= 0) {
+        operator_call(C, "mask.joint_set", with("ends", pick == 1 ? "FLAT" : "BRUSH"));
+      }
+      ImGui::PopItemWidth();
+      ImGui::PopStyleVar();
+    }
+    ImGui::PopID();
+    if (remove) {
+      operator_call(C, "mask.joint_remove", {{"patch", patch}});
+      return;
+    }
+  }
+}
+
 /* The Masking tab: the active layer's masks, and how it masks other layers. */
 static void masking_tab(Context &C)
 {
@@ -9692,6 +10246,7 @@ static void masking_tab(Context &C)
     return;
   }
   mask_cards(C, *layer);
+  joint_patch_cards(C, *layer);
   ImGui::Spacing();
   used_as_mask_panel(C, *layer);
 }
@@ -9834,7 +10389,9 @@ static void raster_panel(Context &C, Layer &layer)
   }
   if (ImGui::IsItemDeactivated() && editing == layer.id) {
     editing = 0;
-    operator_call(C, "raster.resolution_set", {{"layer", id}, {"percent", std::to_string(edited)}});
+    if (std::string value; ui_number_kept(edited, &value)) {
+      operator_call(C, "raster.resolution_set", {{"layer", id}, {"percent", value}});
+    }
   }
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
     ImGui::SetTooltip("How fine its pixels are, as a share of the render's (100%%: one to one).");
@@ -10543,9 +11100,7 @@ static void sub_shape_panel(Context &C, Layer &owner, VectorDrawing &drawing, Sh
     }
     ImGui::EndDisabled();
     ImGui::PopStyleColor(tint);
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
-      char value[32];
-      std::snprintf(value, sizeof(value), "%g", double(shape.smoothing));
+    if (std::string value; ui_number_kept(shape.smoothing, &value)) {
       shape.smoothing = drag_from;
       call = "mesh.shape_smoothing_set";
       args["value"] = value;
@@ -12801,15 +13356,13 @@ static void point_weights_panel(Context &C, const std::vector<Layer *> &layers)
       args.insert(extra.begin(), extra.end());
       operator_call(C, "weight.point_set", args);
     };
-    if (ImGui::IsItemDeactivatedAfterEdit()) {
+    if (std::string text; ui_number_kept(value, &text)) {
       /* One undo step from the weight as the drag began. */
       for (BoneWeight &own : layer->drawing.points[size_t(index)].weights) {
         if (own.bone == w.bone) {
           own.weight = started;
         }
       }
-      char text[32];
-      std::snprintf(text, sizeof(text), "%g", double(value));
       set({{"weight", text}});
     }
     ImGui::SameLine(0, 4);

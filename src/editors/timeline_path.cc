@@ -15,6 +15,7 @@
 #include "assets/asset_library.hh"
 #include "anim/timing_curve.hh"
 #include "core/profile.hh"
+#include "core/log.hh"
 #include "anim/edit_pose.hh"
 #include "data/document.hh"
 #include "data/vector.hh"
@@ -269,6 +270,16 @@ static void reach_label(ImDrawList *dl, ImVec2 at, float size, ImU32 col)
   char text[16];
   snprintf(text, sizeof(text), "%g", size);
   dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.8f, at, col, text);
+}
+
+/* Whether a drag about to change `t`'s timing is refused, its layer locked (said why). */
+static bool timing_locked(const Document &doc, const MotionPathTarget &t)
+{
+  const std::string why = motion_path_locked_refusal(doc, t);
+  if (!why.empty()) {
+    report(ReportType::Warning, why);
+  }
+  return !why.empty();
 }
 
 static void blend_apply(Context &C)
@@ -557,6 +568,12 @@ void timeline_path_strip(Context &C, int area, ImVec2 min, ImVec2 max, float key
     for (const auto &k : motion_path_selected_keys(doc, wm.path_channels)) {
       pivots.push_back(k);
     }
+    /* What is on locked layers' paths is left out, said where that is all of it. */
+    const std::vector<std::pair<MotionPathTarget, int>> picked = pivots;
+    std::erase_if(pivots, [&](const auto &k) { return motion_path_target_locked(doc, k.first) != nullptr; });
+    if (pivots.empty() && !picked.empty()) {
+      timing_locked(doc, picked.front().first);
+    }
     if (!pivots.empty()) {
       float sum = 0.0f;
       for (const auto &[t, f] : pivots) {
@@ -662,6 +679,9 @@ void timeline_path_strip(Context &C, int area, ImVec2 min, ImVec2 max, float key
       return;
     }
     if (blending) {
+      if (timing_locked(doc, targets[*lane])) {
+        return;
+      }
       blend_begin(C, 0, targets[*lane], int(std::lround(frame_of(io.MousePos.x))), INT32_MIN / 2, INT32_MAX / 2);
       g_blend.area = area;
       return;
@@ -737,6 +757,10 @@ void timeline_path_strip(Context &C, int area, ImVec2 min, ImVec2 max, float key
     return;
   }
   if (!g.dragging && std::fabs(io.MousePos.x - g.press_x) < 3.0f) {
+    return;
+  }
+  if (!g.dragging && timing_locked(doc, g.target)) {
+    g = {};
     return;
   }
   /* The wheel while dragging sizes the reach, the dots around following at once. */
@@ -1614,7 +1638,9 @@ static void path_timing_graph(Context &C, const MotionPathTarget &t, const Motio
     const char kind = wm.path_graph_transform_request;
     wm.path_graph_transform_request = 0;
     if (editable && !sculpt && !busy) {
-      xform_start(kind, false);
+      if (!timing_locked(doc, t)) {
+        xform_start(kind, false);
+      }
       return;
     }
   }
@@ -1718,6 +1744,10 @@ static void path_timing_graph(Context &C, const MotionPathTarget &t, const Motio
     if (!g.dragging && std::hypot(io.MousePos.x - g.press.x, io.MousePos.y - g.press.y) < 3.0f) {
       return;
     }
+    if (!g.dragging && timing_locked(doc, g.target)) {
+      g = {};
+      return;
+    }
     g.dragging = true;
     /* The mouse's move in the curve's terms: a share of the stretch's time across, the way along up. */
     const float2 move{(frame_at(io.MousePos.x) - frame_at(g.press.x)) / float(g.n), u_at(io.MousePos.y) - u_at(g.press.y)};
@@ -1754,6 +1784,9 @@ static void path_timing_graph(Context &C, const MotionPathTarget &t, const Motio
     return;
   }
   if (sculpt) {
+    if (timing_locked(doc, t)) {
+      return;
+    }
     animation_sync(doc);
     st.active = true;
     st.owner = graph_id;
@@ -1783,6 +1816,9 @@ static void path_timing_graph(Context &C, const MotionPathTarget &t, const Motio
       TimingCurve added = curve;
       const int i = near < 8.0f ? timing_point_insert(added, x) : -1;
       if (i > 0) {
+        if (timing_locked(doc, t)) {
+          return;
+        }
         animation_sync(doc);
         g = {};
         g.active = true;
@@ -1826,7 +1862,7 @@ static void path_timing_graph(Context &C, const MotionPathTarget &t, const Motio
     /* On one of several picked (or a handle of a picked point): they all go with the mouse. */
     const bool with_others = (is_picked(hit->point, hit->side) || is_picked(hit->point, 0)) &&
                              wm.path_timing_picks.size() > 1;
-    if (with_others && !io.KeyAlt) {
+    if (with_others && !io.KeyAlt && !motion_path_target_locked(doc, t)) {
       xform_start('G', true, TimingPick{hit->point, hit->side});
       return;
     }

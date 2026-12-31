@@ -349,6 +349,27 @@ doc.frame_current = 0
 messages({"t": "undo"})
 stroke(wave())
 assert max(abs(a - q[0]) for a, q in zip(there, oanim.data.layers.active.points)) < 1e-3
+# And on a drawing whose points a bone has turned there: kept where the bone's turn brings it, so it shows where it was drawn.
+drawn = [q[:2] for q in oanim.data.layers.active.points]
+doc, _ = fresh()
+art = oanim.data.layers.active.id
+ops.layer.new_bone()
+rig = oanim.data.layers.active
+ops.armature.bone_add(name="B", head_x="-0.5", head_y="0", tail_x="0.5", tail_y="0")
+oanim.data.layers.active = next(l for l in oanim.data.layers.all() if l.id == art)
+assert ops.layer.move_to_group(group=str(rig.id)) == {"FINISHED"}
+assert ops.layer.parent_bone_set(bone="B", deform="POINTS") == {"FINISHED"}
+doc.frame_current = 3
+rig.bone_set("B", angle=40)
+doc.frame_current = 0
+doc.frame_current = 3
+oanim.wm.set_edit_mode("EDIT_FRAME_0")
+messages({"t": "hello", "w": 1600, "h": 900})
+stroke(wave())
+layer = oanim.data.layers.active
+assert layer.id == art and shapes() == 1 and doc.frame_current == 3
+at = [q[:2] for q in layer.shown()[0]]
+assert len(at) == len(drawn) and max(math.dist(p, q) for p, q in zip(at, drawn)) < 5e-3, "drawn where the pen was"
 
 # --- The eraser end erases; the Fill Pen paints ------------------------------------------------------------------------------
 doc, _ = fresh()
@@ -902,6 +923,7 @@ port = ipad.start(0)
 key = ipad.url().split("k=")[1]
 pages = [ws_open(port, key) for _ in range(4)]
 assert all(b"101" in status for _, status in pages), [status for _, status in pages]
+time.sleep(0.3)  # (a page is counted just after it is answered)
 extra, status = ws_open(port, key)
 assert b"503" in status, status
 extra.close()

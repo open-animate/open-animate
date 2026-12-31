@@ -256,9 +256,13 @@ static OpStatus style_copy_from(Context &C, const std::string &what)
     report(ReportType::Error, "No drawing layer to take it from");
     return OpStatus::Cancelled;
   }
-  const bool modified = layer_has_modifier_effect(*C.document, *layer, false);
-  const VectorDrawing shown = modified ? layer_evaluated_drawing(*C.document, *layer, false)
-                                       : layer_drawing(*C.document, *layer);
+  /* As it shows on the frame looked at (Edit Frame 0 has the document on frame 0 meanwhile). */
+  const Document &there = C.document->placed_from && layer_find(*C.document->placed_from, layer->id) ?
+                              *C.document->placed_from :
+                              *C.document;
+  const Layer &seen = *layer_find(there, layer->id);
+  const bool modified = layer_has_modifier_effect(there, seen, false);
+  const VectorDrawing shown = modified ? layer_evaluated_drawing(there, seen, false) : layer_drawing(there, seen);
   if (index < 0 || index >= int(shown.shapes.size())) {
     report(ReportType::Error, "No shape " + op_arg(C, "shape") + " in " + layer->name);
     return OpStatus::Cancelled;

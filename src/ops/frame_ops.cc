@@ -213,6 +213,7 @@ void frame_operators_register()
                      }
                      int made = 0, keyed = 0;
                      std::string refused;
+                     std::vector<uint64_t> locked;
                      for (const uint64_t id : ids) {
                        Layer *found = layer_find(doc, id);
                        if (!found) {
@@ -220,6 +221,10 @@ void frame_operators_register()
                          continue;
                        }
                        Layer &layer = *found;
+                       if (const Layer *it = layer_locked_in(layer)) {
+                         locked.push_back(it->id);
+                         continue;
+                       }
                        if (layer.is_switch()) {
                          int went = 0;
                          if (const std::string why = switch_to_frames(doc, id, &went); !why.empty()) {
@@ -237,15 +242,24 @@ void frame_operators_register()
                        keyed += layer_to_frames(doc, layer);
                        made++;
                      }
+                     if (made == 0 && refused.empty() && locked.size() == 1) {
+                       layer_locked_refused(*layer_find(doc, locked.front()));
+                       return OpStatus::Cancelled;
+                     }
+                     const std::string left = locked.empty() ? "" : layers_locked_left_text(locked.size());
                      if (made == 0) {
-                       report_banner(ReportType::Warning, refused.empty() ? "Needs a vector or raster layer, or a switch" : refused);
+                       report_banner(ReportType::Warning, !refused.empty() ? refused + (left.empty() ? "" : "; " + left) :
+                                                          !left.empty()    ? left :
+                                                                             "Needs a vector or raster layer, or a switch");
                        return OpStatus::Cancelled;
                      }
                      if (keyed > 0) {
-                       report(ReportType::Warning, "The drawing's own animation went (Frame by Frame drawings have no keys)");
+                       report(ReportType::Warning, "The drawing's own animation went (Frame by Frame drawings have no keys)" +
+                                                       (left.empty() ? "" : "; " + left));
                      }
-                     else if (!refused.empty()) {
-                       report(ReportType::Info, refused);
+                     else if (!refused.empty() || !left.empty()) {
+                       report(left.empty() ? ReportType::Info : ReportType::Warning,
+                              refused + (refused.empty() || left.empty() ? "" : "; ") + left);
                      }
                      return OpStatus::Finished;
                    });
@@ -548,6 +562,11 @@ void frame_operators_register()
                    Layer *owner = owner_given(C);
                    if (!owner) {
                      return no_frames();
+                   }
+                   /* (A group's drawing is one of each of its layers.) */
+                   if (const Layer *locked = layer_locked_in(*owner)) {
+                     layer_locked_refused(*locked);
+                     return OpStatus::Cancelled;
                    }
                    Document &doc = *C.document;
                    const int id = drawing_given(C, *owner);

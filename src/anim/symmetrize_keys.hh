@@ -95,7 +95,10 @@ struct SymmetrizeNames {
   std::vector<uint64_t> inside_owners;
   std::string rename(const std::string &name, bool *r_dropped) const;
 };
-SymmetrizeNames symmetrize_action_names(Document &doc, const Layer &source);
+/* (`across`: the bone layers around `source` that aren't around its copy, each with the one there in its place, or null:
+ * their keys go to that one's actions.) */
+SymmetrizeNames symmetrize_action_names(Document &doc, const Layer &source,
+                                        const std::map<uint64_t, const Layer *> &across = {});
 
 /* `copy` (the source copied, its contents mirrored) with its actions under their other side's names, keys of those that
  * have none left out: their names, for the status bar. Its bone layers' lists (actions, how they play, fixes, a

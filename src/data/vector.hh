@@ -19,6 +19,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -1683,12 +1684,29 @@ inline float &color_part(Color &color, size_t part)
 }
 inline constexpr size_t COLOR_PARTS = 4;
 inline constexpr std::array<char, COLOR_PARTS> COLOR_PART_NAMES = {'r', 'g', 'b', 'a'};
+/* `color` with each number in 0 to 1, as it can be shown and kept. */
+inline Color color_in_range(Color color)
+{
+  for (size_t i = 0; i < COLOR_PARTS; i++) {
+    color_part(color, i) = std::clamp(color_part(color, i), 0.0f, 1.0f);
+  }
+  return color;
+}
 
 /* A colour's keys: a channel for each of its numbers, keyed, unkeyed, moved and shown together. Made once the colour is
  * first keyed, as most shapes' never are: until then it is one empty pointer. Copied and compared by what it holds. */
 class ColorKeys {
  public:
-  using Parts = std::array<Channel<float>, COLOR_PARTS>;
+  struct Parts : std::array<Channel<float>, COLOR_PARTS> {
+    /* What the actions add to each now that doesn't show, as a colour stops at 0 and 1: left out of
+     * Channel::from_action_bones, so that taken off what shows leaves the colour's own. An edit is from the whole of what
+     * they add. Never saved, never compared. */
+    std::array<float, COLOR_PARTS> stopped{};
+    bool operator==(const Parts &other) const
+    {
+      return static_cast<const std::array<Channel<float>, COLOR_PARTS> &>(*this) == other;
+    }
+  };
 
   ColorKeys() = default;
   ColorKeys(const ColorKeys &other) : parts_(other.blank() ? nullptr : std::make_unique<Parts>(*other.parts_)) {}
@@ -1712,6 +1730,7 @@ class ColorKeys {
         /* (Else in place: a channel already asked for stays where it is.) */
         parts_ = std::make_unique<Parts>();
       }
+      parts_->stopped = {};
       for (size_t i = 0; i < COLOR_PARTS; i++) {
         Channel<float> &ch = (*parts_)[i];
         ch = Channel<float>::by_hand();
@@ -1722,6 +1741,7 @@ class ColorKeys {
     return *parts_;
   }
   /* Only while made(). */
+  Parts &parts() { return *parts_; }
   Channel<float> &operator[](size_t part) { return (*parts_)[part]; }
   const Channel<float> &operator[](size_t part) const { return (*parts_)[part]; }
   Channel<float> *begin() { return parts_ ? parts_->data() : nullptr; }
@@ -1850,6 +1870,22 @@ struct PointGroup {
   bool operator==(const PointGroup &) const = default;
 };
 
+/* Shapes that became part of another, by id: what the document names them for (a Boolean's picked shape, a deform's, a
+ * driver's) goes on with the one they are in (document_shape_trees_mend, which empties this at the end of the edit).
+ * `fill`, `line`: that one's fill or line look is theirs now. With `split`, the other way round: `into` is a new shape made
+ * of a part of `from`, and goes on as it did. Runtime, so no difference between two drawings. */
+struct ShapesJoined {
+  struct Join {
+    uint64_t from = 0, into = 0;
+    bool fill = false, line = false, split = false;
+  };
+  std::vector<Join> made;
+  /* Points made as copies of others with a shape split, by those others' ids: what a live copy has of its own for one of
+   * those (where it is, its handles, weights), it has for each. */
+  std::map<uint64_t, std::set<uint64_t>> points;
+  bool operator==(const ShapesJoined &) const { return true; }
+};
+
 struct VectorDrawing {
   std::vector<MeshPoint> points;
   std::vector<Curve> curves;
@@ -1864,6 +1900,7 @@ struct VectorDrawing {
   /* The active point's id: the last point clicked, drawn white, whose shape joins take their look from. It counts
    * only while that point is there and selected (drawing_active_point), so a deselect or delete lets it go. */
   uint64_t active_point = 0;
+  ShapesJoined joined;
 
   bool empty() const { return points.empty(); }
   bool operator==(const VectorDrawing &) const = default;
@@ -2164,7 +2201,7 @@ void drawing_reverse_curve(VectorDrawing &drawing, int curve);
  * whose outline stops at a joined end runs on along the new segment (two such shapes, one each
  * side, become one, the first's look kept), and one that now goes all the way round is filled.
  * Returns false (nothing changed) if they aren't two such ends. */
-bool drawing_make_segment(VectorDrawing &drawing, int a, int b);
+bool drawing_make_segment(VectorDrawing &drawing, int a, int b, int frame);
 /* Removes points no curve uses. */
 void drawing_remove_unused_points(VectorDrawing &drawing);
 /* Deletes curve segments (Edges mode delete): curves split where a segment goes, the points they leave on
@@ -2237,8 +2274,10 @@ std::vector<bool> drawing_selected_shapes(const VectorDrawing &drawing);
 /* Join Fills (F with whole loops selected, as Grease Pencil's Join Fills): the shapes
  * all of whose points are selected and that go round become one shape, its loops filling together (a loop
  * inside another a hole, Even-Odd unless it had a rule already), with the look and place of the first of
- * them. Returns how many shapes went into it (0 with fewer than two). */
-int drawing_join_fills(VectorDrawing &drawing);
+ * them, the sub shapes of them all under it. A sub shape picked with the shape it is under goes along with that one, unless
+ * those are all that is picked. One with an Intersect under it stays apart (`r_intersects`: one did): that would cut the
+ * others down to it too. Returns how many shapes went into it (0 with fewer than two). */
+int drawing_join_fills(VectorDrawing &drawing, bool *r_intersects = nullptr);
 /* F on a whole loop (every point of a closed curve selected) with no fill round it, as F makes a face of it, and
  * Create Shape: a line all the way round it (and on nothing else) is filled, else a new shape in `style`
  * fills and outlines it. A loop all of whose segments a filled shape takes in (with holes or other loops too) is filled
@@ -2251,9 +2290,9 @@ int drawing_fill_loops(VectorDrawing &drawing, const Style &style);
  * Returns how many loops it filled. */
 int drawing_fill_bare_loops(VectorDrawing &drawing, const Style &style, const std::vector<bool> &closed);
 /* Separate Fills: each shape all of whose points are selected and that has several runs of edges becomes
- * a shape per run, each with its look, the first keeping its place and number. Returns how many shapes
- * were made. */
-int drawing_separate_fills(VectorDrawing &drawing);
+ * a shape per run, each with its look and the sub shapes that act on it, the first keeping its place and number.
+ * Returns how many shapes were made. `bent`: as for drawing_shapes_split. */
+int drawing_separate_fills(VectorDrawing &drawing, bool bent = false);
 
 /* A shape is a set of connected points (joined by curves). Each point's connected part, by its id: points joined by
  * curves share a number. */
@@ -2267,8 +2306,12 @@ std::map<uint64_t, int> drawing_point_parts(const VectorDrawing &drawing);
 int drawing_shapes_join(VectorDrawing &drawing, uint64_t look = 0, bool at_selected = false);
 /* After a delete: a shape whose points were connected (`before`, from drawing_point_parts) and are now apart keeps its
  * biggest part, each other part becoming a copy with its look named .001 on, just above it. Parts it had apart before
- * (a hole) stay with it. Returns how many shapes were made. */
-int drawing_shapes_split(VectorDrawing &drawing, const std::map<uint64_t, int> &before);
+ * (a hole) stay with it. Its sub shapes go with the parts they act on, copied where that is several; parts one is added over
+ * stay one shape, and so does an Intersect sub shape. A Subtract acts on every part it can come over, one that moves against
+ * it, or that it moves against, by keys of any timeline or by bones; parts an Exclude can come over so stay one shape.
+ * `bent`: other things move the drawing's points apart (a deform, a live copy's own points). Returns how many shapes were
+ * made. */
+int drawing_shapes_split(VectorDrawing &drawing, const std::map<uint64_t, int> &before, bool bent = false);
 /* A shape is its connected points: a segment no shape draws becomes the shape that runs along its curve up to it (one
  * there at both its ends first, else the lowest at either end), again until none is left, so a line grown or closed by
  * an edit that forgot its shape (Extrude on a shape with a fill, then F) is drawn and filled with it. It never spreads

@@ -1095,6 +1095,11 @@ static void key_draw(ImDrawList *dl, ImVec2 c, float r, KeyShape shape, ImU32 fi
   key_draw(dl, c, r, shape, fill, theme_key_rim(fill));
 }
 static void breakdown_draw(ImDrawList *dl, ImVec2 c, float r, bool selected, float a);
+int timeline_selected_key_count(Context &C)
+{
+  return layers_selected_keys(timeline_layers(C)).count;
+}
+
 static void key_type_menu_items(Context &C, const std::function<void()> &prepare)
 {
   const SelectedKeys sel = layers_selected_keys(timeline_layers(C));
@@ -1413,8 +1418,13 @@ class KeyFocusScope {
       }
     }
     for (const auto &[kt, kf] : focus.unkeys) {
-      set(kt, kf, false);
-      unkeys_.push_back({kt, kf});
+      /* (A bone's Angle key picked, not its Transform key on the frame: each as it was.) */
+      std::vector<bool> were;
+      for (bool *flag : motion_path_key_selected_flags(*C.document, kt, kf)) {
+        were.push_back(*flag);
+        *flag = false;
+      }
+      unkeys_.push_back({kt, kf, std::move(were)});
     }
     if ((!keys_.empty() || !unkeys_.empty()) && C.undo) {
       hook_ = C.undo->before_push;
@@ -1456,14 +1466,26 @@ class KeyFocusScope {
       set(kt, kf, false);
     }
     keys_.clear();
-    /* The user's own picks back. */
-    for (const auto &[kt, kf] : unkeys_) {
-      set(kt, kf, true);
+    /* The user's own picks back, the last taken off first: two paths can share a key (an IK End's its bones' angles), and
+     * only the first found it picked. */
+    for (auto it = unkeys_.rbegin(); it != unkeys_.rend(); ++it) {
+      const auto &[kt, kf, were] = *it;
+      const std::vector<bool *> flags = motion_path_key_selected_flags(*C_.document, kt, kf);
+      for (size_t i = 0; i < flags.size(); i++) {
+        /* (Keys made or taken there meanwhile: which is which isn't known, so all.) */
+        *flags[i] = flags.size() != were.size() || were[i];
+      }
     }
     unkeys_.clear();
   }
   Context &C_;
-  std::vector<std::pair<MotionPathTarget, int>> keys_, unkeys_;
+  struct Unkey {
+    MotionPathTarget target;
+    int frame;
+    std::vector<bool> were;
+  };
+  std::vector<std::pair<MotionPathTarget, int>> keys_;
+  std::vector<Unkey> unkeys_;
   void (*hook_)(Document &, const std::function<const Document &()> &, void *) = nullptr;
   void *hook_data_ = nullptr;
   bool hooked_ = false;
@@ -2635,7 +2657,7 @@ static void timeline_header(Area &area, Context &C)
       ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch, 0.6f);
       const rna::PointerRNA ptr{&doc, &Document::rna()};
       const char *path = "oanim.data.document";
-      ImGui::BeginDisabled(!doc.motion_paths);
+      ImGui::BeginDisabled(!motion_paths_shown(C));
       ImGui::BeginDisabled(doc.path_all);
       ui_prop(C, ptr, "path_before", path);
       ui_prop(C, ptr, "path_after", path);
@@ -2668,7 +2690,7 @@ static void timeline_header(Area &area, Context &C)
       ImGui::EndDisabled();
       ImGui::EndTable();
     }
-    if (doc.motion_paths) {
+    if (motion_paths_shown(C)) {
       /* Each path traced now: its colour, a pin, and for a bone which end; with one shown at a time, clicking its
        * name shows it. */
       const std::vector<MotionPathTarget> targets = motion_path_targets_all(C);
@@ -3159,6 +3181,13 @@ static OpArgs row_key_args(const std::vector<Layer *> &layers, const KeyFilter &
               {"picked_bones_or_all", filter.picked_bones_or_all ? "1" : "0"},
               {"path", filter.path},
               {"pinned", filter.pinned_only ? "1" : "0"}};
+  if (filter.pins_of) {
+    std::string of;
+    for (const uint64_t id : *filter.pins_of) {
+      of += (of.empty() ? "" : ",") + std::to_string(id);
+    }
+    args["pins_of"] = of;
+  }
   if (filter.channels) {
     args["summary"] = "1";
   }
@@ -3555,13 +3584,20 @@ static std::vector<ChannelRow> channel_rows_built(const Area &area, const std::v
   /* Summary: everything the rows show, pinned or not. Always its own row, every key shown, never folding: the one
    * view of the whole shot's timing, keying nothing together (a lone layer still gets its own row under it). */
   std::vector<Layer *> all = layers;
-  for (const auto &[l, path] : pinned) {
-    if (std::find(all.begin(), all.end(), l) == all.end()) {
-      all.push_back(l);
+  KeyFilter summed = layer_keys;
+  if (!pinned.empty()) {
+    /* (Of a layer that is here for its pins alone, those: its other keys have no row.) */
+    auto pins_of = std::make_shared<std::set<uint64_t>>();
+    for (const auto &[l, path] : pinned) {
+      if (std::find(all.begin(), all.end(), l) == all.end()) {
+        all.push_back(l);
+        pins_of->insert(l->id);
+      }
     }
+    summed.pins_of = std::move(pins_of);
   }
   if (keyed(all, any_keys) || !pinned.empty() || (show_all && !layers.empty())) {
-    add("Summary", all, layer_keys, 0, "", false, false, 0);
+    add("Summary", all, summed, 0, "", false, false, 0);
     rows.back().summary = true;
     rows.back().picked_frames = picked_frames(all);
   }
@@ -4109,11 +4145,15 @@ std::set<uint64_t> timeline_media_layers_shown(Context &C)
   return shown;
 }
 
-std::shared_ptr<const std::set<const void *>> timeline_summary_channels(Context &C)
+std::shared_ptr<const std::set<const void *>> timeline_summary_channels(Context &C,
+                                                                        std::shared_ptr<const std::set<uint64_t>> *r_pins_of)
 {
   Area area;
   for (const ChannelRow &row : channel_rows(area, shown_layers_now(C), *C.document, timeline_pinned_layer_ids(C), true)) {
     if (row.summary) {
+      if (r_pins_of) {
+        *r_pins_of = row.filter.pins_of;
+      }
       return row.filter.channels;
     }
   }

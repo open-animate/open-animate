@@ -236,4 +236,73 @@ assert vector.shape_brush(0)["stayInsideLineArt"] is True, "a preset given to th
 assert ops.brush.setting_set(setting="stayInsideLineArt", value="0") == {"FINISHED"}
 assert vector.shape_brush(0)["stayInsideLineArt"] is False, "set for the selected lines"
 
+# --- Line art in a hidden group, like line art hidden itself, clips nothing -------------------------------------------------
+for hidden in ("", "its own eye", "its group's"):
+    layer, art, ps = fresh()
+    ops.layer.select_none()
+    oanim.data.layers.active = art
+    assert ops.layer.group() == {"FINISHED"}
+    group = oanim.data.layers.active
+    if hidden:
+        (group if hidden == "its group's" else art).visible = False
+    ops.layer.select_none()
+    oanim.data.layers.active = layer
+    brush(ps)
+    wm.set_draw(stay_inside_line_art=True)
+    stroke(ACROSS, ps)
+    assert alpha(layer, ps, 200, 0) == 1.0, hidden
+    assert alpha(layer, ps, 350, 0) == (1.0 if hidden else 0.0), ("line art hidden by", hidden, alpha(layer, ps, 350, 0))
+    wm.set_draw(stay_inside_line_art=False)
+
+# --- In one hidden group with the line it holds, line art still does: the group may be drawn yet, as a mask ----------------
+layer, art, ps = fresh()
+ops.layer.select_none()
+assert ops.layer.new() == {"FINISHED"}
+vector = oanim.data.layers.active
+brush(ps)
+old_line(ACROSS, ps)
+art.select = vector.select = True
+assert ops.layer.group() == {"FINISHED"}
+group = oanim.data.layers.active
+assert group.id not in (art.id, vector.id)
+oanim.data.layers.active = vector
+for shown in (True, False):
+    group.visible = shown
+    _oanim.traced_line_pictures(vector.id)
+    assert picture_alpha(200, 0) > 0.99 and picture_alpha(350, 0) == 0.0, ("group shown", shown, picture_alpha(350, 0))
+art.visible = False
+_oanim.traced_line_pictures(vector.id)
+assert picture_alpha(350, 0) > 0.99, "line art hidden by its own eye clips nothing there either"
+
+# --- Wherever the lines are: far from the document's middle, and on a layer of many pixels ----------------------------------
+for off, scale in ((3000, 1), (-2000, 1), (400, 4)):
+    layer, art, ps = fresh(kind="vector")
+    if scale != 1:
+        assert ops.raster.resolution_set(percent=str(100 * scale)) == {"FINISHED"}
+    art.location_x = off * ps
+    brush(ps)
+    stroke([(x + off, y) for x, y in ACROSS], ps)
+    assert alpha(layer, ps, 200 + off, 0) == 1.0, (off, scale)
+    assert alpha(layer, ps, 350 + off, 0) == 0.0, ("out of the box, off the middle by", off, "at", scale)
+    # Begun outside, off to its other side: all but the inside.
+    layer, art, ps = fresh(kind="vector")
+    art.location_x = off * ps
+    brush(ps)
+    stroke([(700.0 + off - 10.0 * i, 0.5) for i in range(60)], ps)
+    assert alpha(layer, ps, 600 + off, 0) == 1.0 and alpha(layer, ps, 200 + off, 0) == 0.0, (off, "begun outside")
+# Two boxes too far apart for one window: the one where the camera looks counts.
+for camera in (0, 20000):
+    layer, art, ps = fresh(kind="vector")
+    ops.layer.select_none()
+    oanim.data.layers.active = art
+    art.select = True
+    assert ops.layer.duplicate() == {"FINISHED"}
+    oanim.data.layers.active.location_x = 20000 * ps
+    ops.layer.select_none()
+    oanim.data.layers.active = layer
+    oanim.data.camera.location_x = camera * ps
+    brush(ps)
+    stroke([(x + camera, y) for x, y in ACROSS], ps)
+    assert alpha(layer, ps, 200 + camera, 0) == 1.0 and alpha(layer, ps, 350 + camera, 0) == 0.0, ("camera at", camera)
+
 print("test_line_art: all passed")

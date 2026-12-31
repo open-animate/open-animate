@@ -1,7 +1,9 @@
 """What a press starts in the viewport (in a window, a private copy): in Edit Frame 0 on another frame an IK dot, a base's
 ring, a bendy bone's handle and the Transform Bones box say that bones move in Pose and nothing moves; a pinned foot with no
 keys on its leg yet follows the mouse; a gradient's Squash handle and midpoint tick drag with
-Transform Points as with Select; and Hold to Shape's handle leaves Trim at Line Art as Adjust Last Operation has it.
+Transform Points as with Select; Hold to Shape's handle leaves Trim at Line Art as Adjust Last Operation has it; a click on a
+bendy bone's or a point's handle moves nothing; the Fill Bucket's drag shows its fill in lines a bone moved; and Shift D moves the copy with
+the Transform Layer tool too.
 
 Run with:  OpenAnimate --background --python tests/test_window_drag_starts.py
 """
@@ -175,6 +177,34 @@ def in_a_window():
             assert (now != was) == (mode == "POSE"), (mode, "the box", was, now)
             assert bones() == was, (mode, "the box")
 
+        # --- A click on a bendy bone's handle, or on a picked point's, moves and keys nothing; a drag does
+        for frame in (0, 12):
+            go("ops.wm.tool_select()\ndoc.frame_current = %d\nwm.set_edit_mode('POSE')\nR = L.active\nR.select_bone('thigh')" % frame, 0.4)
+            x, y = places["handle"]
+            for off in ((0, 0), (0, 5), (3, 2)):
+                was, n = bones(), steps()
+                click(x + off[0], y + off[1])
+                now = bones()
+                assert now == was and steps() == n, ("a click on a bone's handle", frame, off, steps(),
+                                                     [(k, a[k], b[k]) for a, b in zip(was, now) for k in a if a[k] != b[k]])
+            let_go(drag_held((x, y), (30, 20)))
+            assert bones() != was and len(steps()) == len(n) + 1, ("a bone's handle dragged", frame, steps())
+            go("ops.ed.undo()", 0.2)
+        for frame in (0, 14):
+            go(NEW + "L.active.add_curve([(.6, 0), (1.6, 0), (1.6, 1), (.6, 1)], closed=True)\nops.mesh.select_all()\n"
+                     "doc.frame_current = %d\nops.wm.tool_select()" % frame, 0.5)
+            handles = "[[list(a), list(b)] for t, a, b in L.active.curve_handles(0)]"
+            for place in [h for pair in get(handles) for h in pair]:
+                was, n, keys = get(handles), steps(), get("[r['frames'] for r in wm.timeline_row_details(True)]")
+                click(*screen(*place))
+                now = (get(handles), steps(), get("[r['frames'] for r in wm.timeline_row_details(True)]"))
+                # (What was picked did change: its step.)
+                assert now[0] == was and now[2] == keys and now[1][len(n):] in ([], ["Select"]), (
+                    "a click on a point's handle", frame, place, now[1])
+                go("ops.mesh.select_all()", 0.1)
+            let_go(drag_held(screen(*place), (25, 15)))
+            assert get(handles) != was and steps()[-1] == "Move Handle", ("a point's handle dragged", frame, steps())
+
         # --- A pinned foot dragged, its leg not keyed yet and the hip it hangs from moving: under the mouse, as it is let go
         go(NEW + "ops.layer.new_bone()\nR = L.active\n"
                  "for name, x, y, to_x, to_y, parent in (('hip', 0, 0, 0, .4, ''), ('thigh', .1, 0, .25, -.6, 'hip'), "
@@ -229,6 +259,43 @@ def in_a_window():
         assert far() > .38, far()
         let_go(drag_held(screen(-.5, -.1), (0, .15 * scale)))
         assert far() > .38, ("trimmed again", far(), steps())
+
+        # --- The Fill Bucket dragged sideways in Edit Frame 0 on frame 10: shows the fill in lines a bone turned there
+        shapes = "len(next(l for l in L.all() if l.name == 'Paint').shape_ids)"
+        for target in ("new", "new_raster"):
+            go(NEW + "ring = L.active\nring.add_primitive('BOX', [(-.5, -.25), (.5, .25)], fill=False)\n"
+                     "ring.set_shape_style(0, has_outline=True, line=(0, 0, 0, 1), line_width=.03)\nring.line_art = True\n"
+                     "ops.layer.new_bone()\nrig = L.active\n"
+                     "ops.armature.bone_add(name='arm', head_x='-.9', head_y='0', tail_x='0', tail_y='0')\n"
+                     "ops.layer.select_none()\nL.active = ring\nops.layer.move_to_group(group=str(rig.id))\n"
+                     "L.active = ring\nops.layer.parent_bone_set(bone='arm')\n"
+                     "ops.layer.select_none()\nops.layer.%s()\nL.active.name = 'Paint'\n"
+                     "doc.frame_current = 10\nrig.bone_set('arm', angle=.8)\nops.anim.keyframe_insert()\n"
+                     "wm.set_edit_mode('EDIT_FRAME_0')" % target, 0.6)
+            go("ops.wm.tool_draw(mode='FILL_BUCKET')", 0.3)
+            # (Going by line art, as the fill before it did.)
+            go("ops.draw.fill_bucket(x='10', y='10', sample='LINE_ART', close_gaps='0')", 0.2)
+            assert get(shapes) == 0, "nothing closes the corner"
+            # (Its middle: .9 from the bone's head.)
+            held = drag_held(screen(-.9 + .9 * math.cos(.8), .9 * math.sin(.8)), (12, 0))
+            time.sleep(0.2)
+            shown = get("_oanim.fill_bucket_shown()")
+            let_go(held, "Escape")
+            assert 120000 < shown < 150000, ("the drag shows its fill", target, shown)
+
+        # --- Shift D with the Transform Layer tool: the copy moves, not the layer
+        for tool in ("select", "transform_layer"):
+            go(NEW + "ops.layer.new()\nL.active.add_curve([(-.3, -.2), (.3, -.2), (0, .3)], closed=True)\n"
+                     "ops.wm.tool_%s()\nops.mesh.select_all()" % tool, 0.5)
+            x, y = screen(0, 0)
+            mouse(x, y)
+            key("D", shift=True)
+            mouse(x + .2 * scale, y)
+            mouse(x + .4 * scale, y)
+            click(x + .4 * scale, y)
+            at = get("[p[0] for p in L.active.points]")
+            assert len(at) == 6 and abs(at[3] - at[0] - .4) < .03, (tool, at)
+            assert get("L.active.location_x") == 0.0, tool
 
         print("in a window", flush=True)
     finally:

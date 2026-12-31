@@ -6,6 +6,7 @@
 #include "core/log.hh"
 #include "data/document.hh"
 #include "data/text.hh"
+#include "ops/edit_ops.hh"
 #include "ops/operator.hh"
 #include "text/text_layer.hh"
 #include "text/text_outline.hh"
@@ -55,6 +56,9 @@ void text_operators_register()
       [](Context &C) { return active_text_layer(C) != nullptr; },
       [](Context &C) {
         Layer *layer = active_text_layer(C);
+        if (layer_locked_refused(*layer)) {
+          return OpStatus::Cancelled;
+        }
         const std::string split = op_arg(C, "split", "NONE");
         if (!text_layer_convert_to_vectors(*C.document, layer->id, split)) {
           return OpStatus::Cancelled;
@@ -70,6 +74,9 @@ void text_operators_register()
       [](Context &C) { return active_text_layer(C) != nullptr; },
       [](Context &C) {
         Layer &layer = *active_text_layer(C);
+        if (layer_locked_refused(layer)) {
+          return OpStatus::Cancelled;
+        }
         const int length = text_length(layer.text);
         const int start = std::clamp(op_arg_int(C, "start", 0), 0, length);
         const int end = std::clamp(op_arg_int(C, "end", length), 0, length);

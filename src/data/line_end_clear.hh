@@ -9,6 +9,12 @@
 
 namespace oanim {
 
+/* The end of a Joint Patch's crease: where it is, the way the line runs there, and whether it is cut straight. */
+struct LineTip {
+  float2 at{0.0f, 0.0f}, way{1.0f, 0.0f};
+  bool flat = false;
+};
+
 /* Whether a round end with its middle at `p` sits right, given `clear` (its radius times 1 - 2 Reach): from 0 up,
  * the disc of that radius round it shows whole, so the end's tip stays that far off the edge (Reach 0: its radius,
  * touching it); below 0, some of the disc of -clear shows, so its middle is within that of what shows and reaches that

@@ -38,9 +38,11 @@
 #include "anim/controller.hh"
 #include "anim/animation.hh"
 #include "anim/frame_by_frame.hh"
+#include "anim/joint_patch.hh"
 #include "data/material.hh"
 #include "core/log.hh"
 #include "core/parallel.hh"
+#include "gpu/brush_dabs.hh"
 #include "anim/deform.hh"
 #include "anim/switch.hh"
 #include "anim/vector_deform.hh"
@@ -953,6 +955,9 @@ static json layer_to_json(const Layer &layer, bool children = true)
   if (!layer.selectable) {
     j["selectable"] = false;
   }
+  if (layer.patch_shape) {
+    j["patch_shape"] = true;
+  }
   if (layer.shear.x != 0.0f || layer.shear.y != 0.0f) {
     j["shear"] = float2_to_json(layer.shear);
   }
@@ -973,8 +978,18 @@ static json layer_to_json(const Layer &layer, bool children = true)
   if (layer.parent_bone != 0) {
     j["parent_bone"] = layer.parent_bone;
   }
-  /* Always written: Points is the default now, and a file without it was saved when Layer was. */
-  j["parent_bone_deform"] = !layer.parent_bone_points ? "LAYER" : layer.parent_bone_curve ? "CURVE" : "POINTS";
+  /* Always written: Curve is the default now, and a file without it was saved when Layer was. "POINTS" is what earlier
+   * versions read for a drawing that moves with one bone. */
+  const bool along = layer.parent_bone_chain_end != 0 || layer.parent_bone_head > 0.0f || layer.parent_bone_tail > 0.0f;
+  j["parent_bone_deform"] = !layer.parent_bone_points                ? "LAYER" :
+                            along && !layer.attached_to_end()        ? "CURVE" :
+                                                                       "POINTS";
+  if (layer.parent_bone_head > 0.0f) {
+    j["parent_bone_head"] = num(layer.parent_bone_head);
+  }
+  if (layer.parent_bone_tail > 0.0f) {
+    j["parent_bone_tail"] = num(layer.parent_bone_tail);
+  }
   if (layer.parent_bone_chain_end != 0) {
     j["parent_bone_chain_end"] = layer.parent_bone_chain_end;
   }
@@ -1058,6 +1073,9 @@ static json layer_to_json(const Layer &layer, bool children = true)
                  {"show_expanded", card.show_expanded}};
       if (card.kind != MaskKind::Shape) {
         mj["kind"] = mask_kind_identifier(card.kind);
+      }
+      if (card.follow_order) {
+        mj["follow_order"] = true;
       }
       put_keys(mj, "line_reach_keys", card.line_reach_keys);
       masks.push_back(std::move(mj));
@@ -1154,6 +1172,10 @@ static json layer_to_json(const Layer &layer, bool children = true)
         if (m.type == ModifierType::CurveDeform) {
           mj["curve_method"] = curve_method_id(m.deform_curve_method);
         }
+        /* (A Cage Deform keeps it, for when its shape is an open line again.) */
+        if (m.type == ModifierType::CurveDeform || m.type == ModifierType::CageDeform) {
+          mj["even_spacing"] = m.deform_even_spacing;
+        }
         if (m.type == ModifierType::FollowDeform) {
           mj["point"] = {num(m.deform_point.x), num(m.deform_point.y)};
           mj["point2"] = {num(m.deform_point2.x), num(m.deform_point2.y)};
@@ -1227,7 +1249,8 @@ static json layer_to_json(const Layer &layer, bool children = true)
         bj["outer_setup"] = {f.a, f.b, f.c, f.d, f.tx, f.ty};
       }
       if (b.inherit_scale != InheritScale::Full) {
-        bj["inherit_scale"] = b.inherit_scale == InheritScale::Uniform ? "UNIFORM" : "NONE";
+        bj["inherit_scale"] = b.inherit_scale == InheritScale::Stretch ? "STRETCH" :
+                              b.inherit_scale == InheritScale::Uniform ? "UNIFORM" : "NONE";
       }
       if (!b.local_location) {
         bj["local_location"] = false;
@@ -1414,6 +1437,8 @@ static json layer_to_json(const Layer &layer, bool children = true)
                      {"child_scale", c.child_scale},
                      {"weight", num(c.weight)},
                      {"wind_catch", num(c.wind_catch)},
+                     {"push_position", num(c.push_position)},
+                     {"push_rotation", num(c.push_rotation)},
                      {"own_gravity", c.own_gravity},
                      {"own_wind", c.own_wind},
                      {"own_gravity_set", c.own_gravity_set},
@@ -1435,6 +1460,8 @@ static json layer_to_json(const Layer &layer, bool children = true)
           put_keys(cj, "follow_shift3_keys", c.follow_shift3_keys);
           put_keys(cj, "weight_keys", c.weight_keys);
           put_keys(cj, "wind_catch_keys", c.wind_catch_keys);
+          put_keys(cj, "push_position_keys", c.push_position_keys);
+          put_keys(cj, "push_rotation_keys", c.push_rotation_keys);
           put_keys(cj, "gravity_keys", c.gravity_keys);
           put_keys(cj, "wind_keys", c.wind_keys);
           put_keys(cj, "wind_direction_keys", c.wind_direction_keys);
@@ -1812,6 +1839,29 @@ static json document_root(const Document &doc, bool with_layers)
               return links;
             }()},
            {"next_switch_link", doc.next_switch_link},
+           {"joint_patches", [&] {
+              json list = json::array();
+              for (const JointPatch &p : doc.joint_patches) {
+                const JointSettings s = joint_settings(doc, p);
+                json pj = {{"id", p.id},
+                           {"layers", {p.a, p.b}},
+                           {"crease", joint_crease_identifier(p.crease)},
+                           {"length", num(s.length)},
+                           {"side", num(s.side)},
+                           {"flat", p.flat},
+                           {"enabled", p.enabled},
+                           {"render", p.render},
+                           {"show_expanded", p.show_expanded}};
+                if (p.shape) {
+                  pj["shape"] = p.shape;
+                }
+                put_keys(pj, "length_keys", s.length_keys);
+                put_keys(pj, "side_keys", s.side_keys);
+                list.push_back(std::move(pj));
+              }
+              return list;
+            }()},
+           {"next_joint_patch", doc.next_joint_patch},
            {"poses", [&] {
               json list = json::array();
               for (const PoseAsset &p : doc.poses) {
@@ -2275,6 +2325,8 @@ bool brush_dynamics_from_json(const std::string &text, BrushDynamicsSet *r_set)
 
 /* The file being read: its format version. */
 static int g_loading_version = OANIM_FILE_VERSION;
+/* The layers a file from before format 10 has with Deform: Curve. */
+static std::vector<uint64_t> g_loading_curves;
 
 /* A brush saved with Spray (before Scattering took its place, 2026-11-26), read into Scattering's Spray mode as it
  * was: the particles a share of the brush's size (its Follow Size is Percent) or their
@@ -4350,6 +4402,7 @@ static Layer layer_from_json(const json &j, int depth)
   layer.type = get_enum(j, "type", LayerType::Vector);
   layer.visible = get_bool(j, "visible", true);
   layer.render_visible = get_bool(j, "render_visible", true);
+  layer.patch_shape = get_bool(j, "patch_shape", false);
   layer.locked = get_bool(j, "locked", false);
   layer.selectable = get_bool(j, "selectable", true);
   layer.edit_with_bones = get_bool(j, "edit_with_bones", false);
@@ -4393,15 +4446,36 @@ static Layer layer_from_json(const json &j, int depth)
   const std::string deform = get_string(j, "parent_bone_deform", "");
   layer.parent_bone_points = j.contains("parent_bone_deform") ? deform == "POINTS" || deform == "CURVE"
                                                               : !j.contains("parent_bone");
-  layer.parent_bone_curve = deform == "CURVE";
   /* Before format 11 a group moved as a whole whatever Deform said (and new groups said Points). */
   if (g_loading_version < 11 && layer.is_group()) {
     layer.parent_bone_points = false;
-    layer.parent_bone_curve = false;
   }
   layer.parent_bone_chain_end = get_id(j, "parent_bone_chain_end");
   const std::string attach = get_string(j, "parent_bone_attach", "BODY");
   layer.parent_bone_attach = attach == "HEAD" ? BoneAttach::Head : attach == "TAIL" ? BoneAttach::Tail : BoneAttach::Body;
+  layer.parent_bone_head = get_setup_float(j, "parent_bone_head", 0.0f, 0.0f, 1.0f);
+  layer.parent_bone_tail = bone_end_amount_beside(layer.parent_bone_head,
+                                                  get_setup_float(j, "parent_bone_tail", 0.0f, 0.0f, 1.0f));
+  if (layer.has_drawing() || layer.is_group()) {
+    const bool curve = deform == "CURVE" && layer.parent_bone_points;
+    /* Points once left a chain set for Curve waiting. */
+    if (layer.parent_bone_points && !curve) {
+      layer.parent_bone_chain_end = 0;
+    }
+    /* An end could once be bent along from (Attached To with Deform Curve): all of the bone is that end's now.
+     * Points attached to an end moved as a whole there. */
+    if (layer.parent_bone_attach != BoneAttach::Body && curve) {
+      layer.parent_bone_head = layer.parent_bone_attach == BoneAttach::Head ? 1.0f : 0.0f;
+      layer.parent_bone_tail = layer.parent_bone_attach == BoneAttach::Tail ? 1.0f : 0.0f;
+      layer.parent_bone_attach = BoneAttach::Body;
+    }
+    else if (layer.parent_bone_attach != BoneAttach::Body) {
+      layer.parent_bone_points = false;
+    }
+    if (curve && g_loading_version < 10) {
+      g_loading_curves.push_back(layer.id);
+    }
+  }
   const std::string turn = get_string(j, "parent_bone_turn", "BONE");
   layer.parent_bone_turn = turn == "HALF" ? BoneAttachTurn::Half : turn == "NONE" ? BoneAttachTurn::None : BoneAttachTurn::Bone;
   layer.armature_removed = get_bool(j, "armature_removed", false);
@@ -4549,6 +4623,7 @@ static Layer layer_from_json(const json &j, int depth)
       if (!curve_method_from_id(get_string(mj, "curve_method", "SMOOTH"), m.deform_curve_method)) {
         m.deform_curve_method = CurveMethod::Smooth;
       }
+      m.deform_even_spacing = get_bool(mj, "even_spacing", false);
       /* Influence's Capsule (and its sizes) was taken out 2026-12-08: a deform saved with it reaches everywhere. */
       /* Envelope Deform, a modifier of its own until 2026-11-03: Curve Deform on an open line, Cage Deform on a
        * closed shape, either with the Envelope method and every setting it had (vector_deform_resolve_legacy picks
@@ -4700,7 +4775,7 @@ static Layer layer_from_json(const json &j, int depth)
     b.local_location = get_bool(bj, "local_location", true);
     if (const auto it = bj.find("inherit_scale"); it != bj.end() && it->is_string()) {
       const std::string s = it->get<std::string>();
-      b.inherit_scale = s == "UNIFORM" ? InheritScale::Uniform : s == "NONE" ? InheritScale::None : InheritScale::Full;
+      b.inherit_scale = s == "STRETCH" ? InheritScale::Stretch : s == "UNIFORM" ? InheritScale::Uniform : s == "NONE" ? InheritScale::None : InheritScale::Full;
     }
     b.selected = get_bool(bj, "selected", false);
     b.select_head = get_bool(bj, "select_head", false);
@@ -4920,14 +4995,18 @@ static Layer layer_from_json(const json &j, int depth)
       const bool own_forces = get_bool(cj, "own_forces", false);
       c.own_gravity = get_bool(cj, "own_gravity", own_forces);
       c.own_wind = get_bool(cj, "own_wind", own_forces);
-      c.wind_catch = get_setup_float(cj, "wind_catch", 1.0f, 0.0f, 10.0f);
+      c.wind_catch = get_setup_float(cj, "wind_catch", 1.0f, 0.0f, 1e6f);
       get_keys(cj, "wind_catch_keys", c.wind_catch_keys);
+      c.push_position = get_setup_float(cj, "push_position", 1.0f, -1e6f, 1e6f);
+      get_keys(cj, "push_position_keys", c.push_position_keys);
+      c.push_rotation = get_setup_float(cj, "push_rotation", 1.0f, -1e6f, 1e6f);
+      get_keys(cj, "push_rotation_keys", c.push_rotation_keys);
       c.gravity = get_float(cj, "gravity", 0.0f);
       c.wind = get_float(cj, "wind", 0.0f);
       c.wind_direction = get_float(cj, "wind_direction", 0.0f);
-      c.wind_gusts = get_setup_float(cj, "wind_gusts", 0.0f, 0.0f, 2.0f);
-      c.wind_gust_speed = get_setup_float(cj, "wind_gust_speed", 1.0f, 0.05f, 10.0f);
-      c.wind_turbulence = get_setup_float(cj, "wind_turbulence", 0.0f, 0.0f, 2.0f);
+      c.wind_gusts = get_setup_float(cj, "wind_gusts", 0.0f, 0.0f, 1e6f);
+      c.wind_gust_speed = get_setup_float(cj, "wind_gust_speed", 1.0f, 0.05f, 1e6f);
+      c.wind_turbulence = get_setup_float(cj, "wind_turbulence", 0.0f, 0.0f, 1e6f);
       /* Older files: it had its own if they were ticked. */
       const bool own_set = get_bool(cj, "own_forces_set", own_forces);
       c.own_gravity_set = get_bool(cj, "own_gravity_set", own_set);
@@ -5108,6 +5187,7 @@ static Layer layer_from_json(const json &j, int depth)
       card.line_reach = get_setup_float(mj, "line_reach", 0.0f, -2.0f, 2.0f);
       get_keys(mj, "line_reach_keys", card.line_reach_keys);
       card.show_expanded = get_bool(mj, "show_expanded", true);
+      card.follow_order = get_bool(mj, "follow_order", false);
       for (const json &sj : get_array(mj, "steps")) {
         if (!sj.is_object()) {
           continue;
@@ -5300,6 +5380,7 @@ static Layer layer_from_json(const json &j, int depth)
   {
     drawing_shape_tree_mend(layer.drawing);
   }
+  layer_line_seeds_keep(layer);
   return layer;
 }
 
@@ -5660,7 +5741,11 @@ bool oanim_document_from_json(const std::string &text, Document &r_doc, std::str
   g_loading_version = version;
   /* Keys read after this file (pasted, another file) go by their own format, however it ends. */
   struct VersionReset {
-    ~VersionReset() { g_loading_version = OANIM_FILE_VERSION; }
+    ~VersionReset()
+    {
+      g_loading_version = OANIM_FILE_VERSION;
+      g_loading_curves.clear();
+    }
   } version_reset;
   if (version < 1 || version > OANIM_FILE_VERSION) {
     *r_error = "The file was saved by a newer Open Animate (format " + std::to_string(version) +
@@ -6009,6 +6094,37 @@ bool oanim_document_from_json(const std::string &text, Document &r_doc, std::str
       doc.switch_links.push_back(std::move(l));
     }
   }
+  doc.next_joint_patch = std::max<uint64_t>(get_or(j, "next_joint_patch", uint64_t(1)), 1);
+  for (const json &pj : get_array(j, "joint_patches")) {
+    const json layers = pj.is_object() ? pj.value("layers", json::array()) : json::array();
+    if (!layers.is_array() || layers.size() != 2 || !layers[0].is_number_unsigned() || !layers[1].is_number_unsigned()) {
+      continue;
+    }
+    JointPatch p;
+    p.id = get_or(pj, "id", uint64_t(0));
+    p.a = layers[0].get<uint64_t>();
+    p.b = layers[1].get<uint64_t>();
+    /* (STRAND and "overlap": their names before.) */
+    const std::string crease = get_string(pj, "crease");
+    p.crease = crease == "ALWAYS" || crease == "STRAND" ? JointCrease::Always :
+               crease == "SHAPE"                        ? JointCrease::Shape :
+                                                          JointCrease::WhenBent;
+    p.shape = get_or(pj, "shape", uint64_t(0));
+    p.flat = get_bool(pj, "flat", false);
+    p.enabled = get_bool(pj, "enabled", true);
+    p.render = get_bool(pj, "render", true);
+    p.show_expanded = get_bool(pj, "show_expanded", true);
+    if (p.id && p.a != p.b) {
+      doc.next_joint_patch = std::max(doc.next_joint_patch, p.id + 1);
+      doc.joint_patches.push_back(p);
+      if (JointSettings *s = joint_settings_of(doc, p)) {
+        s->length = std::clamp(get_setup_float(pj, "length", get_float(pj, "overlap", 1.0f), 0.0f, 1.0f), 0.0f, 1.0f);
+        s->side = get_setup_float(pj, "side", 0.5f, 0.0f, 1.0f);
+        get_keys(pj, "length_keys", s->length_keys);
+        get_keys(pj, "side_keys", s->side_keys);
+      }
+    }
+  }
   doc.next_switch_link = std::max<uint64_t>(get_or(j, "next_switch_link", uint64_t(1)), 1);
   for (const SwitchLink &l : doc.switch_links) {
     doc.next_switch_link = std::max(doc.next_switch_link, l.id + 1);
@@ -6205,8 +6321,9 @@ bool oanim_document_from_json(const std::string &text, Document &r_doc, std::str
   }
   if (g_loading_version < 10) {
     /* And the bones drawings bend along with Deform: Curve. */
-    for (const Layer *layer : document_layers_flat(doc)) {
-      if (const Layer *armature = layer->parent_bone_curve ? layer_armature(doc, layer->id) : nullptr) {
+    for (const uint64_t id : g_loading_curves) {
+      const Layer *layer = layer_find(doc, id);
+      if (const Layer *armature = layer ? layer_armature(doc, id) : nullptr) {
         layer_curve_bones_bendy(*layer_find(doc, armature->id), *layer);
       }
     }

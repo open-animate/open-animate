@@ -370,7 +370,7 @@ for m in (40, 100, 128, 129, 170, 215):
         fanned.append((at[0] + off[0], at[1] + off[1]))
         place = turned_about((0.0, 0.0), turn, bezier(arc_now, m / 256))(off)
         fanned_want.append(place)
-fanned_art = bent_by(half_circle, "Fanned", fanned, kind="CURVE_DEFORM")
+fanned_art = bent_by(half_circle, "Fanned", fanned, kind="CURVE_DEFORM", even_spacing=False)
 doc.frame_current = 6
 half_circle.set_point(0, arc_now[0])
 half_circle.set_point(1, arc_now[3])

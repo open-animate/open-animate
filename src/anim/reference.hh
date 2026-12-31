@@ -12,6 +12,7 @@
  * layer. */
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "core/math.hh"
@@ -30,10 +31,19 @@ VectorDrawing reference_build(const Document &doc, const Layer &ref, bool setup)
 /* Builds every reference's drawing anew (what was picked stays picked). A reference whose original
  * is gone becomes an ordinary layer, keeping what it showed. */
 void references_build(Document &doc);
+/* Colours and line widths drivers just gave the shapes of references, taken as the references' own, so that building them again
+ * shows them on the frame they are for. */
+void references_driven_looks(Document &doc);
 /* Turns edits made to references' drawings since they were built into their overrides (undoing,
  * with a message, what can't be kept), then builds them again. A layer channel edited is the reference's own, until the edit
  * is recorded only while it differs: a number dragged and given up follows the original as before. */
 void references_capture(Document &doc);
+/* A copy's channel that followed its original's until it was keyed: its frame 0 stays what the original's shows there, not
+ * what that showed on the frame keyed. After an edit is keyed (one keyed any other way is seen to by the two above). */
+void references_first_keys(Document &doc);
+/* What a channel the copy `ref` still follows its original's in rests at: the original's on frame 0, whatever the frame shown
+ * (a single number as the first of the two). Null for one that is its own, or where a driver works the original's out. */
+std::optional<float2> reference_followed_rest(const Document &doc, const Layer &ref, const std::string &name);
 /* The edit is recorded: the channels taken over in it are the references' own from now on. */
 void references_taken_keep(Document &doc);
 

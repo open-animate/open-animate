@@ -170,6 +170,10 @@ void properties_text_tab(Context &C)
     ImGui::TextDisabled("Select a text layer.");
     return;
   }
+  if (found->locked) {
+    ImGui::TextDisabled("The layer is locked.");
+    return;
+  }
   Layer &layer = *found;
   ShownTab &tab = tab_drawn();
   const rna::PointerRNA ptr{&layer, &Layer::rna()};

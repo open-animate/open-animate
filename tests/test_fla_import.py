@@ -549,9 +549,10 @@ assert label.text_body == 'Hello' and abs(label.text_runs[0]['size'] - 20 * k) <
 
 # --- The word "Symbol " in the library's own text is not an item, and doesn't hang the import.
 faulthandler.dump_traceback_later(20, exit=True)
-info = io_fla.read_contents(contents + u8(3) + 'Symbol of peace'.encode('utf-16le') + b'\x00' * 8)
+for text in (u8(3) + 'Symbol of peace'.encode('utf-16le') + b'\x00' * 8, u8(3) + b'Symbol 2 is a word here' + b' and so on' * 20):
+    info = io_fla.read_contents(contents + text)
+    assert info['names'] == {'Symbol 1': 'Blue Box'}, info['names']
 faulthandler.cancel_dump_traceback_later()
-assert info['names'] == {'Symbol 1': 'Blue Box'}, info['names']
 # The background and rate are found by where they are, the grid's colour not the usual grey.
 white = contents.replace(bytes((255, 255, 255, 255, 0xC0, 0xC0, 0xC0, 0xFF)), b'')
 at = white.index(b'\x14\x00\x05\x00\x00') + 1 + 57

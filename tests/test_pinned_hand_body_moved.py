@@ -443,6 +443,48 @@ for mode in ("ON", "REPLACE", "OFF"):
         assert math.dist(wrist, ends(arm, "Hand")[0]) < 1e-3, (mode, part, to_x, to_y, wrist, ends(arm, "Hand")[0])
         doc.auto_key, doc.auto_key_mode = True, "ADD_REPLACE"
 
+# The upper arm dragged by its base with Alt alone: the forearm and the hand stay, the hand in the arm's bone layer or in one of its own.
+# What IK had turned the arm by goes into its own values, or the hand kept at its angle turns back by it with nothing to turn back from
+for own in (False, True):
+    for frame in (5, 8, 12, 15):
+        for by in ((.06, .11), (-.05, .04)):
+            assert ops.wm.read_homefile(confirmed="1") == DONE
+            doc.frame_current = 0
+            ops.layer.select_none()
+            assert ops.layer.new_bone() == DONE
+            layers.active.name = "Body"
+            for name, head, tail, parent in (("Hips", (0, -.6), (0, 0), ""), ("Chest", (0, 0), (0, .6), "Hips"),
+                                             ("Up", (.1, .6), (.6, .8), "Chest"), ("Fore", (.6, .8), (1.1, .6), "Up")):
+                bone("Body", name, head, tail, parent)
+            home = "Body"
+            if own:
+                home = "Hand"
+                assert ops.layer.new_bone() == DONE
+                layers.active.name = home
+                if layers[home].parent is None:
+                    assert ops.layer.move_to_group(group=str(layers["Body"].id)) == DONE
+            bone(home, "Hand", (1.1, .6), (1.4, .6), "" if own else "Fore")
+            if own:
+                assert ops.armature.bone_parent_set(bone="Hand", parent="Fore", parent_layer=str(layers["Body"].id)) == DONE
+            layers.active = layers["Body"]
+            ops.armature.select_none()
+            assert ops.armature.ik_base_add(bone="Up") == DONE
+            ops.armature.select_none()
+            assert ops.armature.ik_end_add(bone="Fore") == DONE
+            assert ops.armature.ik_pin_set(bone="Fore", type="IK_END", to="SCENE") == DONE
+            for at, hips, chest in ((5, .237, -.091), (12, -.24, -.197)):
+                turn("Body", "Hips", hips, at)
+                turn("Body", "Chest", chest, at)
+            go(frame)
+            pick("Body", "Up")
+            was = [ends("Body", "Fore"), ends(home, "Hand")]
+            x, y = ends("Body", "Up")[0]
+            assert ops.armature.bone_drag(bone="Up", part="HEAD", stretch="1", x=repr(x), y=repr(y), to_x=repr(x + by[0]),
+                                          to_y=repr(y + by[1])) == DONE
+            assert math.dist((x, y), ends("Body", "Up")[0]) > .03, (own, frame, by)
+            for a, b in zip(was, [ends("Body", "Fore"), ends(home, "Hand")]):
+                assert apart(a, b) < 1e-3, (own, frame, by, a, b)
+
 # (With Auto-Freeze Keys off the chest's new key moves the body on the arm's later one too, and so the way there: the drag leaves
 # the arm a key of its own to stand on.)
 arm = scene()

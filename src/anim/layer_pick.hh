@@ -8,9 +8,11 @@
 
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <vector>
 
 #include "core/math.hh"
+#include "data/line_end_clear.hh"
 #include "data/layer.hh"
 
 namespace oanim {
@@ -51,6 +53,8 @@ struct LineCutter {
     bool area = false;
     bool line = false;
     float half = 0.0f;
+    /* Joint Patches': whether the line is drawn from each place of the outline to the next (hidden edges); none: `line` says. */
+    std::vector<bool> lined;
     /* A shape whose loops fill together: all its closed loops (document space) and its fill rule, which
      * then say what is inside rather than the outline alone. */
     std::vector<std::vector<float2>> fill_loops;
@@ -76,6 +80,47 @@ struct LineCutter {
     /* Show All or Hide All. */
     bool whole = false;
   };
+  /* What Joint Patches do (anim/joint_patch.hh): the line shows where its middle is outside the other pieces' fills, and
+   * along the creases it keeps. */
+  struct Joint {
+    /* One other piece, and where the two are joined (`zoned`: inside its patch's shape alone). */
+    struct Cover {
+      std::vector<Piece> pieces;
+      std::vector<Piece> zone;
+      bool zoned = false;
+    };
+    /* A stretch of the line, from a corner (its place `from`: before it, as far back as its end's taper starts) to where
+     * it ends: `widths` how much of the line's width it has at each point, on places `within` that of it. */
+    struct Crease {
+      std::vector<float2> points;
+      std::vector<float> widths;
+      float within = 0.0f;
+      /* The line stops at the last point, rather than going on under something. */
+      bool ends = false;
+      size_t from = 0;
+      uint64_t patch = 0;
+      /* Half the line's width (document units). */
+      float half = 0.0f;
+    };
+    /* A corner where this line ends at one in front that is narrower than itself there: no wider than reaches that one's
+     * far side, or its end would stick out of it. `widths`: half that one's width along `points`, `half` half this one's. */
+    struct Corner {
+      std::vector<float2> points;
+      std::vector<float> widths;
+      float2 at;
+      float half = 0.0f;
+    };
+    bool on = false;
+    /* It is the front one of a patch. */
+    bool front = false;
+    std::vector<Cover> covers;
+    std::vector<Crease> creases;
+    std::vector<Corner> corners;
+    std::vector<LineTip> tips;
+  };
+  Joint joint;
+  /* Drawn again over a piece it is joined to: only in the patch's shape, where it has one. */
+  std::vector<Piece> only_in;
   /* The steps of each card that ends lines, the layer's, then its groups' (each level must show). */
   std::vector<std::vector<Row>> levels;
   /* Ends: Flat (cut straight) rather than Brush (the brush's own taper and fade). */
@@ -83,13 +128,29 @@ struct LineCutter {
   /* Brush ends' Reach (LayerMask::line_reach, the first card with Brush ends): line widths past
    * the edge. */
   float reach = 0.0f;
-  bool empty() const { return levels.empty(); }
+  bool empty() const { return levels.empty() && !joint.on && only_in.empty(); }
 };
 /* The cutter for `layer` (empty when no card of it or its groups has End Lines at Edge). `render`:
- * cards on in renders rather than in the viewport. */
-LineCutter line_cutter(const Document &doc, const Layer &layer, bool render);
+ * cards on in renders rather than in the viewport. `over`: its lines drawn again over that layer. `only`: the layers
+ * drawn (Local View's), null for all that show. */
+LineCutter line_cutter(const Document &doc, const Layer &layer, bool render, uint64_t over = 0,
+                       const std::set<uint64_t> *only = nullptr);
 /* Whether a line shows at `at` (document space) by those rows. */
 bool line_cutter_shows(const LineCutter &cutter, float2 at);
+/* How much of its width a line has at `at` by Joint Patches, 0 to 1. */
+float line_cutter_width(const LineCutter &cutter, float2 at);
+float line_joint_width(const LineCutter::Joint &joint, float2 at);
+/* Whether one of a patch's pieces covers `at`. */
+bool line_joint_covers(const LineCutter::Joint::Cover &cover, float2 at);
+/* A line's samples (as line_runs takes them) with more where a crease narrows, and their half widths as the creases have
+ * them. `opacity`: one a sample, or none. */
+void line_joint_widths(const LineCutter &cutter, const Transform2D &to_document, std::vector<float2> &outline,
+                       std::vector<float> &radii, std::vector<bool> &visible, std::vector<StrokeJoin> &joins, bool closed,
+                       std::vector<float> *opacity = nullptr);
+/* The same by the masks' cards alone, without Joint Patches. */
+bool line_cutter_levels_show(const LineCutter &cutter, float2 at);
+/* Whether a piece's fill has `at` in it. */
+bool line_piece_fills(const LineCutter::Piece &piece, float2 at);
 
 /* A line's samples (shape_outline's: layer space, each point's half width, whether the outline runs on from it,
  * its join) as the runs that draw, each handed to `stroke` (points, half widths, closed, joins): the whole line,

@@ -62,7 +62,7 @@ def rig(body_joined=False):
         if name != "One":
             assert ops.layer.parent_bone_set(chain_end="Hand") == FIN
         if name == "End":
-            assert ops.layer.parent_bone_set(attached_to="TAIL") == FIN
+            assert ops.layer.parent_bone_set(tail="1") == FIN
     layers.active = named("Rig")
 
 
@@ -214,12 +214,14 @@ for name in DRAWINGS:
 later = shows(BENT)
 same(rest, later, "flipped on frame 0, a later frame the same")
 
-# --- Stretched, longer or thinner, nothing flips ----------------------------------------------------------------------
+# --- Stretched, longer and thinner, nothing flips: as wide as its bone ----------------------------------------------------------------------
 rig()
 flip("Arm", (0.4, 1.5))
 wide = shows(BENT)
 for name in DRAWINGS:
     for p, q in zip(SHAPE, wide[name]):
-        assert abs(p[1] - q[1]) < 1e-4, ("stretched, each point as far from the bone as it was", name, p, q)
+        assert p[1] * q[1] > 0 and abs(q[1]) < abs(p[1]) + 1e-4, ("stretched, on the side of the bone it was", name, p, q)
+        if name == "One":
+            assert abs(0.4 * p[1] - q[1]) < 1e-4, ("as far from the bone as its width takes it", p, q)
 
 print("ok")

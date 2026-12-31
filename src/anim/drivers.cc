@@ -9,12 +9,15 @@
 #include <functional>
 #include <tuple>
 #include <map>
+#include <optional>
 #include <mutex>
 #include <set>
 #include <type_traits>
 
 #include "anim/animation.hh"
 #include "anim/expression.hh"
+#include "anim/joint_patch.hh"
+#include "anim/reference.hh"
 #include "data/bones.hh"
 #include "data/document.hh"
 #include "data/material.hh"
@@ -616,6 +619,68 @@ std::vector<DriverRef> driver_field_refs(Document &doc, uint64_t layer, const st
   return refs;
 }
 
+static std::string shape_path_start(uint64_t shape)
+{
+  return "shapes[" + std::to_string(shape) + "].";
+}
+
+/* `ref`, to a setting of shape `join.from` of one of `layers`, as one to `join.into`'s. */
+static std::optional<DriverRef> shape_ref_moved(const DriverRef &ref, const std::set<uint64_t> &layers,
+                                                const ShapesJoined::Join &join)
+{
+  const std::string from = shape_path_start(join.from);
+  if (!layers.contains(ref.layer) || !ref.path.starts_with(from)) {
+    return std::nullopt;
+  }
+  DriverRef to = ref;
+  to.path = shape_path_start(join.into) + ref.path.substr(from.size());
+  return to;
+}
+
+bool drivers_shape_split(Document &doc, const std::set<uint64_t> &layers, const ShapesJoined::Join &split)
+{
+  bool any = false;
+  for (size_t i = 0; i < doc.drivers.size(); i++) {
+    const std::optional<DriverRef> to = shape_ref_moved(doc.drivers[i].target, layers, split);
+    if (!to) {
+      continue;
+    }
+    any = true;
+    if (!driver_find(doc, *to)) {
+      Driver both = doc.drivers[i];
+      both.target = *to;
+      doc.drivers.insert(doc.drivers.begin() + std::ptrdiff_t(i) + 1, std::move(both));
+    }
+  }
+  return any;
+}
+
+void drivers_shape_joined(Document &doc, const std::set<uint64_t> &layers, const ShapesJoined::Join &join)
+{
+  /* (Any setting of a shape's, "shapes[<id>].line_width" too, not only those parse_shape_path knows.) */
+  const std::string into = shape_path_start(join.into);
+  const auto joined = [&](const DriverRef &ref) { return shape_ref_moved(ref, layers, join); };
+  /* (Driven alike, as two parts of one shape split are: one does.) */
+  std::erase_if(doc.drivers, [&](const Driver &d) {
+    const std::optional<DriverRef> to = joined(d.target);
+    const Driver *there = to ? driver_find(doc, *to) : nullptr;
+    return there && there->same_setup(d);
+  });
+  for (Driver &d : doc.drivers) {
+    if (const std::optional<DriverRef> to = joined(d.target)) {
+      const std::string what = to->path.substr(into.size());
+      const bool fill = what == "fill" || what == "has_fill";
+      const bool line = what == "line" || what == "has_outline" || what == "line_width";
+      if (((fill && join.fill) || (line && join.line)) && !driver_find(doc, *to)) {
+        d.target = *to;
+      }
+    }
+    for (DriverVar &v : d.vars) {
+      v.source = joined(v.source).value_or(v.source);
+    }
+  }
+}
+
 std::string driver_shape_color_path(uint64_t shape_id, bool fill)
 {
   return "shapes[" + std::to_string(shape_id) + "]" + (fill ? ".fill" : ".line");
@@ -710,12 +775,18 @@ static void channel_range(const std::string &path, float *r_lo, float *r_hi)
   static const Range RANGES[] = {
       {"opacity", 0.0f, 1.0f},        {"visible", 0.0f, 1.0f},      {"influence", 0.0f, 1.0f},
       {"wind_catch", 0.0f, 1.0f},     {"bounce", 0.0f, 0.9f},       {"settle_speed", 0.05f, 20.0f},
+      {"push_position", -100.0f, 100.0f}, {"push_rotation", -100.0f, 100.0f},
       {"inertia", 0.0f, 2.0f},        {"stretch", 0.0f, 2.0f},      {"limit", 0.0f, FLT_MAX},
       {"weight", 0.0f, FLT_MAX},      {"gravity", -100.0f, 100.0f}, {"wind", -100.0f, 100.0f},
       {"wind_gusts", 0.0f, 2.0f},     {"wind_gust_speed", 0.05f, 10.0f}, {"wind_turbulence", 0.0f, 2.0f},
       {"reach", -2.0f, 2.0f},         {"strength", 0.0f, 1.0f},     {"smoothing", 0.0f, SHAPE_SMOOTHING_MAX},
       {"amount", 0.0f, FLT_MAX},      {"depth", 1e-4f, FLT_MAX},
   };
+  if (path.rfind("joint_patches[", 0) == 0) {
+    *r_lo = 0.0f;
+    *r_hi = 1.0f;
+    return;
+  }
   *r_lo = -FLT_MAX;
   *r_hi = FLT_MAX;
   for (const Range &r : RANGES) {
@@ -1045,6 +1116,9 @@ static bool ref_follow(Document &doc, DriverRef &ref)
     const size_t at = path.find("].steps[");
     return !card || at == std::string::npos || follow_item(card->steps, ref, ref.part, at + 2, "steps[");
   }
+  if (path.rfind("joint_patches[", 0) == 0) {
+    return joint_settings_find(*layer, std::strtoull(path.c_str() + 14, nullptr, 10)) != nullptr;
+  }
   return true;
 }
 
@@ -1188,6 +1262,10 @@ float driver_field_rest(Document &doc, const DriverRef &ref)
     if (ch.vector && ch.vector->animated() && (ref.component == 0 || ref.component == 1)) {
       const float2 v = ch.vector->evaluate(0);
       return ref.component == 0 ? v.x : v.y;
+    }
+    /* (A live copy shows its original's of the frame it is on.) */
+    if (const std::optional<float2> followed = reference_followed_rest(doc, *layer, ref.path)) {
+      return ref.component == 1 ? followed->y : followed->x;
     }
   }
   float value = 0.0f;
@@ -1904,7 +1982,18 @@ void TwoWayKeys::finish(Document &doc) const
     if (keys.empty() || std::fabs(k) < 1e-9f || !slot_find(doc, target, &ts) || !slot_find(doc, source, &ss)) {
       continue;
     }
-    for (const auto &[frame, value] : keys) {
+    if (!layer_keys_editable(doc, source.layer)) {
+      /* Outside the open action's bone layer: its keys are another timeline's, where this edit isn't. */
+      moved.push_back(target);
+      continue;
+    }
+    Layer *driven = layer_find(doc, target.layer);
+    ChannelRef own;
+    const bool posed = driven && layer_channel(*driven, target.path, &own) &&
+                       (own.scalar ? own.scalar->posed() : own.vector->posed());
+    for (const auto &[on, value] : keys) {
+      /* Frame 0's is the setup's, but keyed in Pose the pose there. */
+      const int frame = on == 0 && posed ? FRAME_POSE : on;
       if (frame == 0) {
         continue;
       }

@@ -217,6 +217,33 @@ was = len(art.evaluated()[0])
 assert was > 4
 assert ops.mesh.point_group_set(index="0", name="Edges") == FIN
 assert art.modifiers[0]["group"] == "Edges" and len(art.evaluated()[0]) == was
+# Resample's group too, and the modifiers of a live copy's own, which has the drawing's groups; a layer of its own with a group
+# of the name keeps it.
+for kind, settings in (("RESAMPLE", {}), ("BEVEL", {"amount": 0.2, "limit": "GROUP"})):
+    for where in ("its own", "a copy's", "a copy's copy's"):
+        fresh()
+        art = drawing("Art")
+        art.select_points([0, 1])
+        assert ops.mesh.point_group_add(name="Corners") == FIN and ops.mesh.point_group_assign() == FIN
+        other = drawing("Other")
+        other.select_points([0, 1])
+        assert ops.mesh.point_group_add(name="Corners") == FIN and ops.mesh.point_group_assign() == FIN
+        assert ops.object.modifier_add(type=kind) == FIN
+        other.modifier_set(0, group="Corners", **settings)
+        ops.layer.select_none()
+        layers.active = held = art
+        for _ in range({"its own": 0, "a copy's": 1, "a copy's copy's": 2}[where]):
+            assert ops.layer.make_reference() == FIN and ops.layer.reference_set(match_original="0") == FIN
+            held = layers.active
+        assert ops.object.modifier_add(type=kind) == FIN
+        held.modifier_set(0, group="Corners", **settings)
+        was = len(held.evaluated()[0])
+        assert was > 4, (kind, where, was)
+        ops.layer.select_none()
+        layers.active = art
+        assert ops.mesh.point_group_set(index="0", name="Edges") == FIN
+        assert held.modifiers[0]["group"] == "Edges" and len(held.evaluated()[0]) == was, (kind, where, held.modifiers[0])
+        assert other.modifiers[0]["group"] == "Corners", (kind, where)
 
 # --- Separate: the piece moves on as the layer it came from does ----------------------------------------------------------------
 fresh()

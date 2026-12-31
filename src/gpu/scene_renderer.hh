@@ -21,6 +21,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "anim/layer_pick.hh"
@@ -448,6 +449,10 @@ class SceneRenderer {
   size_t signature_low_ = SIZE_MAX;
   uint64_t layer_signature(const Document &doc, const Layer &layer);
   uint64_t masks_signature(const Document &doc, const Layer &layer);
+  /* What a group drawn as one image draws, in the order it does: its own layers' order (Draw Order moves them), and
+   * the pieces of layers outside it that lie on a layer in it (LayerMask::follow_order), which layer_signature, going by
+   * its children, doesn't see: moved alone, such a layer kept its old picture. */
+  uint64_t group_steps_signature(const Document &doc, const Layer &group);
   uint64_t step_signature(const Document &doc, const DrawStep &step);
   /* step_signature without the layer's drawing: what else of it is drawn (shown, opacity, place, masks). */
   uint64_t step_rest_signature(const Document &doc, const DrawStep &step);
@@ -456,6 +461,11 @@ class SceneRenderer {
    * last render's were. */
   Ghosts ghosts_;
   const Layer *ghosts_under_ = nullptr;
+  /* Which of its steps: a layer drawn in pieces (Follow Draw Order) has several. */
+  uint64_t ghosts_step_ = 0;
+  bool ghosts_before(const DrawStep &step) const;
+  /* What `layers` draw, bottom first (draw_order_steps, by what this render shows). */
+  std::vector<DrawStep> steps_of(const Document &doc, const std::vector<Layer> &layers) const;
   uint64_t last_ghosts_ = 0;
   void draw_ghosts(Target *target);
   /* `signatures`: each step's (empty: worked out here). `partial`: only part of the image is drawn (limit_), so no
@@ -613,6 +623,9 @@ class SceneRenderer {
   /* Line: Under with no image (GPU Geometry, a solid layer, no Alpha Masks pictured): the layer drawn as any other,
    * where it shows marked in a free stencil bit, and the masking layers' lines drawn only there. */
   bool under_marked(const Document &doc, const Layer &layer, float opacity, const std::vector<uint64_t> &under) const;
+  /* Whether `other`'s line, drawn again over `layer`, would be seen twice beside `layer`'s fill: a see-through one with
+   * nothing between the two. */
+  bool lines_twice_show(const Document &doc, const Layer &layer, const Layer &other);
   void draw_under_marked(const Document &doc, const Layer &layer, Target *target, float opacity,
                          const std::vector<uint64_t> &under);
   /* An image (one sample a pixel) holding in its red where `cards` show the layer, 0 to 1: each card worked out from
@@ -656,7 +669,7 @@ class SceneRenderer {
   /* One area (a group's worked out first, from nothing) painted onto the mask image `into` by its verb. */
   AlphaMaskImage alpha_mask_area(const Document &doc, const MaskStep &step, const PixelRect &region);
   /* A layer drawn as it is, shown or hidden, without its own masks, into `into` (cleared first). */
-  void draw_alpha_source(const Document &doc, uint64_t id, const std::vector<uint64_t> &left_out, Target *into);
+  void draw_alpha_source(const Document &doc, uint64_t id, const MaskStep &area, Target *into);
   /* Clip to Below's base drawn as it shows (hidden, nothing), its own masks on it, into `into` (cleared first);
    * `fills_only`: its lines left out (`fills_only_`). */
   void draw_clip_source(const Document &doc, uint64_t id, bool fills_only, Target *into);
@@ -681,6 +694,8 @@ class SceneRenderer {
   /* The layers left out of the masking group being drawn (MaskStep::left_out). */
   const std::vector<uint64_t> *alpha_left_out_ = nullptr;
   bool lines_only_ = false;
+  /* The layer a patched piece's lines are drawn again over, only inside their patch's shape; 0 for all of them. */
+  uint64_t lines_over_ = 0;
   bool fills_only_ = false;
   /* The layers whose pictures are being made. */
   std::vector<uint64_t> clip_busy_;
@@ -695,6 +710,9 @@ class SceneRenderer {
     bool anywhere = false;
   };
   std::unordered_map<uint64_t, LayerBounds> layer_bounds_;
+  /* Those noted from nothing in this render: drawn again in it (for a mask's area, with parts of it left out), a layer adds
+   * to its place. */
+  std::unordered_set<uint64_t> bounds_begun_;
   uint64_t bounds_layer_ = 0;
   bool layer_shown_through_parents(const Document &doc, const Layer &layer) const;
   float layer_opacity_through_parents(const Document &doc, const Layer &layer) const;
@@ -746,6 +764,8 @@ class SceneRenderer {
   bool wait_for_media_ = false;
   /* Local View's layers with everything inside them and every group holding them; empty: all. */
   std::set<uint64_t> local_view_;
+  /* Those, or null where every layer that shows is drawn. */
+  const std::set<uint64_t> *layers_drawn() const;
   std::set<uint64_t> force_shown_;
   /* Drawing a mask's coverage into the stencil (no colour): brush dabs count where they're
    * at least half covered. */
@@ -779,13 +799,10 @@ class SceneRenderer {
     BrushDabs dabs;
     std::vector<gpu::Mesh> meshes;
     uint64_t used = 0;
-    /* Which filling of it a line being drawn has (live_dabs_take: the same memory taken again), else 0. */
-    uint64_t filled = 0;
   };
   /* A line being drawn: its stamps go into memory a frame before it is done with, not into new memory each frame (made,
    * cleared and copied over, a long line's took half its frame). Any of these nothing else holds is free. */
   std::vector<std::shared_ptr<SharedDabs>> live_dabs_;
-  uint64_t live_dabs_filled_ = 0;
   std::shared_ptr<SharedDabs> live_dabs_take();
   /* The stamps draw_dabs is drawing, for live_kept_draw to hold. */
   std::shared_ptr<const SharedDabs> live_shared_;
@@ -916,6 +933,8 @@ class SceneRenderer {
   PixelRect layer_region(const Document &doc, const Layer &layer);
   /* (As drawn, and [1] as an Alpha Mask's masking layer, which counts hidden layers too: shown().) */
   std::unordered_map<uint64_t, PixelRect> regions_[2];
+  /* The same while drawn for an Alpha Mask's area of only some of what they draw, or of it grown. */
+  std::unordered_map<uint64_t, PixelRect> area_regions_;
   /* While it lives, what shows goes by the eyes alone, not by Local View's layers: a layer looked at by itself (its ghost, its
    * tile) is still clipped to the one below it. */
   class LocalViewAway {
@@ -1080,9 +1099,15 @@ class SceneRenderer {
     bool exclude_fills = false;
     /* Fills cut at their lines' inner edge (a mask's Inside the Stroke, with Fills Only). */
     bool inside_stroke = false;
+    /* An Alpha Mask's (MaskRow::as_drawn): with `inside_stroke`, a Grow outwards takes that much of the line in. */
+    bool as_drawn = false;
+    /* In colour, for an Alpha Mask's picture: only the parts its area takes, `filled` and `grow` as in a coverage. */
+    bool area = false;
     /* Lines placed Inside over their own fill (line_covered) as plain solid lines, not their stamps (Line Under's
      * mark, draw_under_marked). */
     bool covered_lines_plain = false;
+    /* The line where Joint Patches leave it, not all of it (draw_under_marked). */
+    bool joint_cut = false;
   };
   /* What a drawing's steps are made from (make_steps). */
   struct MakeArgs {

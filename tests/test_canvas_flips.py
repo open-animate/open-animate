@@ -207,6 +207,13 @@ def in_a_window():
                     want = ((b[0] - a[0]) * flip[0], (b[1] - a[1]) * flip[1])
                     assert math.dist(want, (d[0] - c[0], d[1] - c[1])) < 1e-3, (place, name, was, now)
                 assert math.dist(was[0], now[0]) > 1e-3, (place, name, "nothing flipped")
+                # Pressed again, and twice more: back where it was, not beside it.
+                for press in (2, 3, 4):
+                    for more in ("", "", ", 0, True", ", 0, False"):
+                        go("wm.mouse_simulate(%f, %f%s)" % ((x0 + x1) / 2, (y0 + y1) / 2, more), 0.05)
+                    time.sleep(0.15)
+                    there, back = seen(), was if press % 2 == 0 else now
+                    assert max(math.dist(p, q) for p, q in zip(there, back)) < 1e-4, (place, name, press, back, there)
     finally:
         proc.kill()
         proc.wait()

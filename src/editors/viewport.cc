@@ -463,7 +463,7 @@ static AreasDrawn g_viewports_drawn;
 static ModalTransform g_modal;
 /* A G/R/S/E request waiting for a click in progress to finish, and the area it's for. */
 static char g_pending_transform = 0;
-/* The pending move follows Duplicate Bones (WindowManager::transform_from_duplicate). */
+/* The pending move follows Duplicate or Duplicate Bones (WindowManager::transform_from_duplicate). */
 static bool g_pending_duplicate = false;
 static int g_pending_area = 0;
 static ToolDrag g_drag;
@@ -1197,6 +1197,20 @@ static bool path_edit_refused(const Document &doc, const std::vector<std::pair<M
   return false;
 }
 
+/* Leaves out of `moved` what is on locked layers' paths, saying so where that was all of it (a modal about to begin). */
+static void path_locked_left_out(const Document &doc, std::vector<std::pair<MotionPathTarget, int>> &moved)
+{
+  std::string why;
+  std::erase_if(moved, [&](const auto &m) {
+    const std::string locked = motion_path_locked_refusal(doc, m.first);
+    why = why.empty() ? locked : why;
+    return !locked.empty();
+  });
+  if (moved.empty() && !why.empty()) {
+    report(ReportType::Warning, why);
+  }
+}
+
 /* Ends a drag, a slide or a modal: the paths may take a new range again. */
 static void path_drag_finish()
 {
@@ -1600,13 +1614,16 @@ static void motion_path_tool_input(Context &C, Area &area, const ViewMapping &vi
   }
   g.moved_at = io.MousePos;
   g.moved_keys = keys;
-  if (!g.dragging && g.control < 0) {
-    if (const std::string why = motion_path_edit_refusal(doc, g.target); !why.empty()) {
+  if (!g.dragging) {
+    const std::string why = g.control < 0 ? motion_path_edit_refusal(doc, g.target) : motion_path_locked_refusal(doc, g.target);
+    if (!why.empty()) {
       report(ReportType::Warning, why);
       g_path_select_on_release.reset();
       path_drag_finish();
       return;
     }
+  }
+  if (!g.dragging && g.control < 0) {
     /* A path an action moves edited as it shows (motion_path_edit_prepare), a handle's key added where it has none;
      * Esc goes back to the snapshot, before. */
     motion_path_edit_prepare(doc, g.target, g.handle ? g.frame : -1);
@@ -1779,6 +1796,7 @@ static bool motion_path_edit_modals(Context &C, const Area &area, const ViewMapp
   if (hovered && wm.path_scale_request) {
     wm.path_scale_request = false;
     std::vector<std::pair<MotionPathTarget, int>> pivots = path_edit_selection(C);
+    path_locked_left_out(doc, pivots);
     if (idle && !pivots.empty()) {
       sc.active = true;
       sc.again = false;
@@ -1804,9 +1822,15 @@ static bool motion_path_edit_modals(Context &C, const Area &area, const ViewMapp
     std::vector<MotionPathHandlePick> handles;
     for (const MotionPathHandlePick &hp : wm.path_handle_picks) {
       float2 k, hi, ho;
-      if (motion_path_handles(doc, hp.target, hp.frame, k, hi, ho)) {
+      if (!motion_path_target_locked(doc, hp.target) && motion_path_handles(doc, hp.target, hp.frame, k, hi, ho)) {
         handles.push_back(hp);
       }
+    }
+    if (handles.empty()) {
+      path_locked_left_out(doc, keys);
+    }
+    else {
+      std::erase_if(keys, [&](const auto &k) { return motion_path_target_locked(doc, k.first) != nullptr; });
     }
     /* Control points picked with keys (L, Shift click): all together, about the middle of them all. */
     const bool together = !handles.empty() && !keys.empty() && motion_path_picks_with_keys(handles);
@@ -1854,14 +1878,15 @@ static bool motion_path_edit_modals(Context &C, const Area &area, const ViewMapp
   }
   if (hovered && wm.path_dots_request) {
     wm.path_dots_request = false;
-    const std::vector<std::pair<MotionPathTarget, int>> picked = motion_path_dots_on_paths(wm);
-    if (idle && !picked.empty() && !path_edit_refused(doc, picked)) {
+    std::vector<std::pair<MotionPathTarget, int>> dots = motion_path_dots_on_paths(wm);
+    path_locked_left_out(doc, dots);
+    if (idle && !dots.empty() && !path_edit_refused(doc, dots)) {
       gd.dots.clear();
       gd.snapshot = doc;
       gd.base = doc;
       gd.prepared = false;
       std::vector<MotionPathTarget> prepared;
-      for (const auto &[t, f] : picked) {
+      for (const auto &[t, f] : dots) {
         if (std::none_of(prepared.begin(), prepared.end(), [&](const MotionPathTarget &o) { return o.same(t); })) {
           prepared.push_back(t);
           gd.prepared |= motion_path_edit_prepare(gd.base, t);
@@ -2333,17 +2358,16 @@ static void motion_path_brush_input(Context &C, Area &area, const ViewMapping &v
   }
   const float radius = bs.radius / std::max(view.zoom, 1e-9f);
   const float2 mouse = view.to_document(io.MousePos);
-  /* A brush that shapes the path leaves out one that loops, which it can't put On Path. */
+  /* A brush leaves out a path on a locked layer, and one that shapes the path one that loops, which it can't put On Path. */
   std::string loops;
   const auto brushed = [&]() {
     std::vector<MotionPathTarget> out = motion_path_targets(C);
-    if (!path_brush_is_timing(brush)) {
-      std::erase_if(out, [&](const MotionPathTarget &t) {
-        const std::string why = motion_path_edit_refusal(doc, t);
-        loops = why.empty() ? loops : why;
-        return !why.empty();
-      });
-    }
+    std::erase_if(out, [&](const MotionPathTarget &t) {
+      const std::string why = path_brush_is_timing(brush) ? motion_path_locked_refusal(doc, t) :
+                                                            motion_path_edit_refusal(doc, t);
+      loops = why.empty() ? loops : why;
+      return !why.empty();
+    });
     return out;
   };
   const auto dab = [&]() {
@@ -2402,15 +2426,15 @@ static void motion_path_brush_input(Context &C, Area &area, const ViewMapping &v
     if (g.pending) {
       return;
     }
-    if (!path_brush_is_timing(brush)) {
-      const std::vector<MotionPathTarget> targets = brushed();
-      if (!loops.empty()) {
-        report(ReportType::Warning, loops);
-        if (targets.empty()) {
-          finish();
-          return;
-        }
+    const std::vector<MotionPathTarget> targets = brushed();
+    if (!loops.empty() && (targets.empty() || !path_brush_is_timing(brush))) {
+      report(ReportType::Warning, loops);
+      if (targets.empty()) {
+        finish();
+        return;
       }
+    }
+    if (!path_brush_is_timing(brush)) {
       /* Paths an action moves edited as they show (motion_path_edit_prepare); Esc goes back to the snapshot. */
       for (const MotionPathTarget &t : targets) {
         g.changed |= motion_path_edit_prepare(doc, t);
@@ -2459,6 +2483,11 @@ static void motion_path_brush_input(Context &C, Area &area, const ViewMapping &v
     }
     g.pending = false;
     g.last = io.MousePos;
+    if (brushed().empty() && !loops.empty()) {
+      report(ReportType::Warning, loops);
+      finish();
+      return;
+    }
     dab();
     return;
   }
@@ -2771,7 +2800,7 @@ static void draw_motion_paths(Context &C, Area &area, const ViewMapping &view, I
   if (g_path_dot_under == area.id || !g_viewports_drawn.elsewhere(g_path_dot_under, area.id)) {
     g_path_dot_under = 0;
   }
-  if (!doc.motion_paths && !tool) {
+  if (!motion_paths_shown(C)) {
     return;
   }
   /* With any brush, Alt click on a bone or a point picks it, Alt Shift adds it, as the Select tool's click does: its
@@ -4836,6 +4865,7 @@ static void tb_menu_draw(Context &C, float k)
     m.open = false;
     return;
   }
+  ui_popup_is_menu();
   /* Esc or a click anywhere but on it closes it, as any menu, its own button too (which can't see the click while the
    * menu is open over the toolbar). It is opened again each frame while open, so ImGui's own closing on a click outside
    * doesn't count: the click that opened it is left out. */
@@ -9486,6 +9516,9 @@ static void header_draw(Area &area, Context &C, ImVec2 origin, float width)
  * Modal transform (G, R, S, E)
  */
 
+using ModalLayers = std::map<uint64_t, std::pair<Layer *, Transform2D>>;
+static bool modal_layers(Context &C, const ModalTransform &modal, ModalLayers &r_layers);
+static bool modal_flat(const ModalTransform::Item &item, const Transform2D &to_layer);
 /* The points and handles a transform moves, gathered into `modal` (as modal_start does, without
  * starting the modal: the Transform Points gizmo uses it too). False when nothing can move; then the
  * document is as it was. */
@@ -9796,6 +9829,29 @@ static bool modal_collect(Context &C, Area &area, char kind, float2 mouse_docume
     }
   }
   layer_index.reset();
+  /* What lies flat stays as it is; with nothing else picked there is nothing to move. */
+  if (counted > 0) {
+    std::string flat_name;
+    bool any_moves = false;
+    ModalLayers layers;
+    if (modal_layers(C, modal, layers)) {
+      for (const ModalTransform::Item &item : modal.items) {
+        const auto &[layer, to_layer] = layers[item.layer];
+        if (modal_flat(item, to_layer)) {
+          flat_name = item.proportional ? flat_name : layer->name;
+        }
+        else {
+          any_moves = any_moves || !item.proportional;
+        }
+      }
+    }
+    if (!flat_name.empty()) {
+      report_banner(ReportType::Warning, squashed_flat_text(*C.document, flat_name));
+      if (!any_moves && !modal.extrude) {
+        counted = 0;
+      }
+    }
+  }
   if (counted == 0) {
     if (whole_snapshot) {
       document_restore(*C.document, std::move(modal.snapshot));
@@ -9857,7 +9913,6 @@ static bool modal_key_take(Context &C, const char *type, bool any_modifiers)
 }
 
 /* Each moved item's layer, and its way from document space into that layer. False when one is gone. */
-using ModalLayers = std::map<uint64_t, std::pair<Layer *, Transform2D>>;
 static bool modal_layers(Context &C, const ModalTransform &modal, ModalLayers &r_layers)
 {
   /* Every frame of a drag, for each moving layer: found by an index (this changes no layers). */
@@ -9874,6 +9929,14 @@ static bool modal_layers(Context &C, const ModalTransform &modal, ModalLayers &r
   return true;
 }
 
+/* Whether an item's layer or bones are squashed flat: where it would go says nothing about where it rests, so it stays. */
+static bool modal_flat(const ModalTransform::Item &item, const Transform2D &to_layer)
+{
+  /* (Ways back: none at all, or one far too long.) */
+  const Transform2D back = item.unskin * to_layer;
+  return !(back.scale() > 0.0f) || !(back.most_scale() * SQUASHED_FLAT <= std::min(1.0f, 10.0f * back.least_scale()));
+}
+
 /* Places one moved point or handle at a document-space position. Points come first in the list, so
  * a handle is placed relative to where its point now is. */
 static void modal_place(ModalLayers &layers, const ModalTransform::Item &item, float2 p)
@@ -9882,6 +9945,9 @@ static void modal_place(ModalLayers &layers, const ModalTransform::Item &item, f
     return; /* Placed from its source afterwards. */
   }
   const auto &[layer, to_layer] = layers[item.layer];
+  if (modal_flat(item, to_layer)) {
+    return;
+  }
   VectorDrawing &drawing = layer->drawing;
   const float2 stored = item.unskin.apply(to_layer.apply(p));
   if (item.curve < 0) {
@@ -9951,7 +10017,7 @@ static void modal_mirror_partners(Context &C, const ModalTransform &modal, Modal
   for (auto &[id, entry] : layers) {
     const Layer *was = layer_find(modal.snapshot, id);
     Layer *partner = layer_mirror_partner(*C.document, id);
-    if (!was || !partner || !entry.first->mirror_x) {
+    if (!was || !partner || partner->locked || !entry.first->mirror_x) {
       continue;
     }
     if (!layers.count(partner->id)) {
@@ -10097,6 +10163,9 @@ static void modal_apply(Context &C, const ModalTransform &modal, ModalLayers &la
       to = c + float2(d.x * (1.0f + (scale.x - 1.0f) * w), d.y * (1.0f + (scale.y - 1.0f) * w));
     }
     modal_place(layers, item, to);
+    if (modal_flat(item, layers[item.layer].second)) {
+      continue;
+    }
     if (item.curve < 0 && item.mirror_source < 0) {
       const Transform2D &to_layer = layers[item.layer].second;
       targets[item.layer].push_back({item.point, to_layer.apply(to), item.unskin,
@@ -10303,6 +10372,13 @@ static std::string modal_update(Context &C, const ViewMapping &view)
   if (!ImGui::IsMousePosValid()) {
     if (confirm) {
       modal_end(C, true);
+    }
+    return "";
+  }
+  /* A click on a handle picks it and moves nothing. */
+  if (g_modal.tweak && !g_modal.tweak_points && io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] <= 9.0f) {
+    if (confirm) {
+      modal_end(C, false);
     }
     return "";
   }
@@ -12065,7 +12141,7 @@ static bool gradient_press(Context &C, Area &area, const ViewMapping &view)
 {
   const Tool tool = C.wm->tool_settings.tool;
   Layer *layer = gradient_active(C);
-  if (!layer || (tool != Tool::Select && tool != Tool::TransformPoints) || !C.document->overlays.show) {
+  if (!layer || layer->locked || (tool != Tool::Select && tool != Tool::TransformPoints) || !C.document->overlays.show) {
     return false;
   }
   const GradientHandles h = gradient_handles(*C.document, *layer, view);
@@ -14708,6 +14784,8 @@ struct BoneCounter {
     std::vector<float2> shown;
     std::vector<Transform2D> skins;
     std::vector<std::array<float2, 2>> handles;
+    /* Bent by a deform: how its lines showed between the points. */
+    std::vector<SegmentShown> lines;
     /* Following a bone as a whole: its world transform then, and its own transform. */
     bool follows = false;
     Transform2D world;
@@ -14715,8 +14793,8 @@ struct BoneCounter {
     float rotation = 0.0f;
   };
   std::vector<LayerState> layers;
-  /* The bone layer whose bones move. */
-  uint64_t armature = 0;
+  /* The bone layer whose bones move, and those inside with bones hung from them, whose drawings they carry too. */
+  std::vector<uint64_t> armatures;
 };
 
 static bool same_transform(const Transform2D &a, const Transform2D &b)
@@ -14729,10 +14807,12 @@ static bool same_transform(const Transform2D &a, const Transform2D &b)
 static BoneCounter bone_counter_capture(Document &doc, uint64_t armature)
 {
   BoneCounter counter;
-  counter.armature = armature;
-  for (const Layer *l : document_layers_flat(doc)) {
+  counter.armatures = HungChildrenKeep(doc, {armature}).layers();
+  counter.armatures.insert(counter.armatures.begin(), armature);
+  for (const Layer *flat : document_layers_flat(doc)) {
+    Layer *l = layer_find(doc, flat->id);
     const Layer *owner = layer_armature(doc, l->id);
-    if (!owner || owner->id != armature) {
+    if (!owner || std::find(counter.armatures.begin(), counter.armatures.end(), owner->id) == counter.armatures.end()) {
       continue;
     }
     BoneCounter::LayerState st;
@@ -14755,12 +14835,57 @@ static BoneCounter bone_counter_capture(Document &doc, uint64_t armature)
         }
       }
     }
+    if (!st.skins.empty() && layer_is_deformed(doc, *l)) {
+      OANIM_PROFILE("only_bones_capture");
+      st.lines = layer_segments_shown(doc, *l);
+    }
     counter.layers.push_back(std::move(st));
   }
   return counter;
 }
 
-static void bone_counter_apply(Document &doc, const BoneCounter &counter)
+/* The captured layers in the order they are put back: parents before children (the flat order), so a group put back
+ * carries what's inside it, and the shapes deforms bend by before the drawings they bend (its own deforms and those of the
+ * groups around it), which show where they did only once their cage does. */
+static std::vector<const BoneCounter::LayerState *> bone_counter_order(Document &doc, const BoneCounter &counter)
+{
+  std::map<uint64_t, const BoneCounter::LayerState *> waiting;
+  for (const BoneCounter::LayerState &st : counter.layers) {
+    waiting[st.id] = &st;
+  }
+  std::vector<const BoneCounter::LayerState *> order;
+  std::set<uint64_t> seen;
+  const auto visit = [&](auto &&self, uint64_t id) -> void {
+    if (id == 0 || !seen.insert(id).second) {
+      return;
+    }
+    const Layer *l = layer_find(doc, id);
+    if (!l) {
+      return;
+    }
+    if (const Layer *parent = layer_parent(doc, id)) {
+      self(self, parent->id);
+    }
+    for (const Layer *by = l; by; by = layer_parent(doc, by->id)) {
+      for (const Modifier &m : by->modifiers) {
+        if (m.show && modifier_is_deform(m.type)) {
+          self(self, m.deform_layer);
+        }
+      }
+    }
+    if (const auto it = waiting.find(id); it != waiting.end()) {
+      order.push_back(it->second);
+    }
+  };
+  for (const BoneCounter::LayerState &st : counter.layers) {
+    visit(visit, st.id);
+  }
+  return order;
+}
+
+/* `dragging`: each update of a drag, the points and handles alone put back, which is quick; the lines between them under a
+ * deform as the drag ends, by the operator that does it again. */
+static void bone_counter_apply(Document &doc, const BoneCounter &counter, bool dragging = false)
 {
   /* Dynamic bones swing to somewhere else once the bones they hang from have moved: the bend to undo
    * is the one they have now, worked out for the new pose as it will be keyed (recorded first: an
@@ -14768,9 +14893,12 @@ static void bone_counter_apply(Document &doc, const BoneCounter &counter)
    * from it. */
   animation_record(doc);
   dynamics_update(doc);
-  dynamics_live_quiet(doc, counter.armature);
-  /* Parents before children (the flat order), so a group put back carries what's inside it. */
-  for (const BoneCounter::LayerState &st : counter.layers) {
+  for (const uint64_t armature : counter.armatures) {
+    dynamics_live_quiet(doc, armature);
+  }
+  bone_outer_parents_update(doc);
+  for (const BoneCounter::LayerState *state : bone_counter_order(doc, counter)) {
+    const BoneCounter::LayerState &st = *state;
     Layer *l = layer_find(doc, st.id);
     if (!l) {
       continue;
@@ -14796,21 +14924,34 @@ static void bone_counter_apply(Document &doc, const BoneCounter &counter)
       continue;
     }
     l->drawing = st.drawing;
-    const std::vector<Transform2D> skins = layer_point_skins(doc, *l);
+    std::vector<Transform2D> skins = layer_point_skins(doc, *l);
+    std::vector<bool> bent(l->drawing.points.size(), false);
+    std::vector<PointTarget> targets;
     for (size_t i = 0; i < l->drawing.points.size() && i < skins.size() && i < st.skins.size(); i++) {
       MeshPoint &p = l->drawing.points[i];
       /* Points the move doesn't bend stay as they are (no keys). */
       if (same_transform(skins[i], st.skins[i])) {
         continue;
       }
-      p.pos = skins[i].inverted().apply(st.shown[i]);
+      const float2 was = p.pos;
+      const Transform2D undo = skins[i].inverted();
+      p.pos = undo.apply(st.shown[i]);
+      bent[i] = true;
+      targets.push_back({int(i), st.shown[i], undo, length(p.pos - was), was, true});
+    }
+    /* A deform isn't straight: the points go on until they show where they did, and each handle is undone by the bend
+     * where its point is stored now (another part of the deform than before, which turns and stretches otherwise: the
+     * line kinked at its points). */
+    if (!targets.empty() && layer_is_deformed(doc, *l)) {
+      OANIM_PROFILE("only_bones_points");
+      layer_points_settle(doc, *l, targets);
+      skins = layer_point_skins(doc, *l);
     }
     size_t h = 0;
     for (Curve &curve : l->drawing.curves) {
       for (CurvePoint &cp : curve.points) {
         const size_t pi = size_t(cp.point);
-        if (cp.handles_set && pi < skins.size() && pi < st.skins.size() && h < st.handles.size() &&
-            !same_transform(skins[pi], st.skins[pi]))
+        if (cp.handles_set && pi < skins.size() && pi < bent.size() && h < st.handles.size() && bent[pi])
         {
           const Transform2D undo = skins[pi].inverted();
           cp.handle_in = undo.apply_vector(st.handles[h][0]);
@@ -14818,6 +14959,10 @@ static void bone_counter_apply(Document &doc, const BoneCounter &counter)
         }
         h++;
       }
+    }
+    if (!dragging && !targets.empty()) {
+      OANIM_PROFILE("only_bones_lines");
+      layer_segments_settle(doc, *l, st.lines);
     }
   }
 }
@@ -14912,6 +15057,8 @@ struct ScreenBone {
   float thickness = 1.0f;
   /* Which way the bone points on screen (a unit vector), for shapes drawn at its base alone. */
   ImVec2 dir = {1.0f, 0.0f};
+  /* How big it is posed along (x) and across (y), 1 at rest, whatever the zoom: what a pin's circle is stretched by. */
+  float2 sized = {1.0f, 1.0f};
   /* How the bone has moved since the setup pose, in document space (what moves a custom shape). */
   Transform2D moved;
 };
@@ -14923,6 +15070,8 @@ static bool g_bone_shapes = true;
 /* Relationship Lines on (Viewport Overlays): dashed lines from unconnected bones to their parents. */
 static bool g_relationship_lines = true;
 static constexpr float PIN_RADIUS = 6.0f;
+/* The narrowest and widest a pin's scale draws it, in pixels (a Pin Size past them still counts at scale 1). */
+static constexpr float PIN_RADIUS_LEAST = 2.5f, PIN_RADIUS_MOST = 120.0f;
 /* The bone layer whose bones are being moved on the setup frame (0 for none): its picked bones are
  * drawn as bones meanwhile, whatever their shape, so their ends show where they go. Set as each
  * viewport draws. */
@@ -14971,6 +15120,43 @@ const char *viewport_bone_drawn_as(const Document &doc, const Bone &bone)
 static float pin_radius(const Bone &bone)
 {
   return PIN_RADIUS * std::clamp(bone.pin_size, 0.1f, 20.0f);
+}
+
+/* A pin's circle as its scale stretches it: an oval `major` and `minor` pixels out from its middle, the long way turned
+ * `turn` from the screen's X. */
+struct PinOval {
+  float major = 0.0f, minor = 0.0f, turn = 0.0f;
+  bool round() const { return major - minor < 0.01f; }
+  /* `d` from the middle, along the oval's own axes. */
+  ImVec2 own(ImVec2 d) const
+  {
+    const float c = std::cos(turn), s = std::sin(turn);
+    return {d.x * c + d.y * s, d.y * c - d.x * s};
+  }
+  /* How far out its edge is towards `dir` (a unit vector). */
+  float edge(ImVec2 dir) const
+  {
+    const ImVec2 at = own(dir);
+    return 1.0f / std::max(std::hypot(at.x / major, at.y / minor), 1e-6f);
+  }
+  /* Whether `d` from the middle is in it, or within `slack` pixels. */
+  bool holds(ImVec2 d, float slack) const
+  {
+    const ImVec2 at = own(d);
+    return std::hypot(at.x / (major + slack), at.y / (minor + slack)) <= 1.0f;
+  }
+};
+
+static PinOval pin_oval(const ScreenBone &sb, float radius)
+{
+  const float least = std::min(radius, PIN_RADIUS_LEAST), most = std::max(radius, PIN_RADIUS_MOST);
+  const auto reach = [&](float size) { return std::isfinite(size) ? std::clamp(size * radius, least, most) : most; };
+  const float along = reach(sb.sized.x), across = reach(sb.sized.y);
+  PinOval r{std::max(along, across), std::min(along, across), 0.0f};
+  if (!r.round()) {
+    r.turn = std::atan2(sb.dir.y, sb.dir.x) + (across > along ? PI * 0.5f : 0.0f);
+  }
+  return r;
 }
 
 /* One outline of a custom bone shape, on screen. */
@@ -15028,6 +15214,17 @@ static ImU32 bone_shade(const Color &c, int alpha)
                   int(std::clamp(c.b, 0.0f, 1.0f) * 255.0f + 0.5f), alpha);
 }
 
+/* Which way a posed bone points (a unit vector, its layer's space), scaled flat along itself too. */
+static float2 bone_points(const BonePose &pose)
+{
+  const float2 along = pose.pose.apply_vector({1.0f, 0.0f});
+  if (length(along) > 1e-9f) {
+    return normalize(along);
+  }
+  const float2 across = pose.pose.apply_vector({0.0f, 1.0f});
+  return length(across) > 1e-9f ? normalize(float2(across.y, -across.x)) : float2(1.0f, 0.0f);
+}
+
 static std::vector<ScreenBone> screen_bones(const Document &doc, const Layer &armature, const ViewMapping &view,
                                             bool keyed = g_keyed_bones)
 {
@@ -15039,7 +15236,7 @@ static std::vector<ScreenBone> screen_bones(const Document &doc, const Layer &ar
   std::vector<float2> ends;
   for (const BonePose &p : poses) {
     /* Along the bone's own axis, so a bone with no length still points somewhere. */
-    const float2 ahead = p.head + normalize(p.pose.apply_vector({1.0f, 0.0f})) * 0.01f;
+    const float2 ahead = p.head + bone_points(p) * 0.01f;
     ends.insert(ends.end(), {p.head, p.tail, ahead});
   }
   ends = layer_group_deform_points(doc, armature, std::move(ends));
@@ -15055,6 +15252,7 @@ static std::vector<ScreenBone> screen_bones(const Document &doc, const Layer &ar
     if (n > 1e-6f) {
       r[i].dir = d / n;
     }
+    r[i].sized = {along, across};
     r[i].moved = Transform2D::translate(to_document.apply_vector(head - poses[i].head)) * to_document * poses[i].skin *
                  from_document;
   }
@@ -15076,18 +15274,29 @@ static float bone_joint_radius(const ScreenBone &sb)
  * still draws its selected bones solid (the weight tools' bone). */
 #define COL_BONE_GHOST ui_col(UiColor::BoneGhost)
 
-/* A pin bone: a round head at the bone's base with a dot in the middle, and a
+/* A pin bone: a round head at the bone's base, stretched as the bone is scaled, with a dot in the middle, and a
  * short tick showing which way it is turned. */
 static void draw_pin(ImDrawList *dl, const ScreenBone &sb, float radius, ImU32 fill, ImU32 edge, float edge_width)
 {
   const ImVec2 at = sb.head;
-  if (fill) {
-    dl->AddCircleFilled(at, radius, fill);
+  const PinOval oval = pin_oval(sb, radius);
+  if (oval.round()) {
+    if (fill) {
+      dl->AddCircleFilled(at, oval.major, fill);
+    }
+    dl->AddCircle(at, oval.major, edge, 0, edge_width);
   }
-  dl->AddCircle(at, radius, edge, 0, edge_width);
-  dl->AddCircleFilled(at, std::max(1.8f, radius * 0.3f), edge);
-  dl->AddLine(at + sb.dir * radius, at + sb.dir * (radius + std::max(5.0f, radius * 0.8f)), edge,
-              std::max(edge_width, 1.5f));
+  else {
+    if (fill) {
+      dl->AddEllipseFilled(at, {oval.major, oval.minor}, fill, oval.turn);
+    }
+    dl->AddEllipse(at, {oval.major, oval.minor}, edge, oval.turn, 0, edge_width);
+  }
+  /* The dot and the tick are the pin's own size, so it reads as one however it is stretched (the dot kept inside a big
+   * one squashed thin). */
+  dl->AddCircleFilled(at, std::max(1.8f, std::min(radius * 0.3f, oval.minor * 0.7f)), edge);
+  const float out = oval.edge(sb.dir);
+  dl->AddLine(at + sb.dir * out, at + sb.dir * (out + std::max(5.0f, radius * 0.8f)), edge, std::max(edge_width, 1.5f));
 }
 
 /* A custom bone shape: its fills see-through and its outlines in the bone's shade. */
@@ -15282,6 +15491,7 @@ static void draw_controller(ImDrawList *dl, const Document &doc, const Layer &ar
     ScreenBone pin = sb;
     pin.head = knob_at;
     pin.dir = n > 1e-6f ? d / n : ImVec2(1, 0);
+    pin.sized = {1, 1};
     draw_pin(dl, pin, CONTROLLER_KNOB_RADIUS, fill == 0 ? edge : fill, edge, active ? 1.6f : 1.2f);
   }
   if (!shown) {
@@ -15500,9 +15710,11 @@ struct BoneHit {
  * shapes, nearest first (a tail before a head at the same spot, so a shared joint is the parent's
  * tip); then bodies near the line, nearest first. A connected bone's head is its parent's tail, so
  * it isn't listed again. Clicking again in the same spot goes down this list. Posing (away from the
- * setup frame, as in a pose mode) a bone is picked whole: its ends pick the bone. */
+ * setup frame, as in a pose mode) a bone is picked whole: its ends pick the bone. `bars`: a slider's bar (a controller's
+ * box with no width or no height) is hit on every frame, as picking its layer has it: unselected, it is all that shows. */
 static std::vector<BoneHit> pick_bone_parts(const Document &doc, const Layer &armature, const ViewMapping &view,
-                                            ImVec2 mouse, std::vector<std::pair<int, float>> *r_ranks = nullptr)
+                                            ImVec2 mouse, std::vector<std::pair<int, float>> *r_ranks = nullptr,
+                                            bool bars = false)
 {
   const std::vector<ScreenBone> sbs = screen_bones(doc, armature, view);
   const std::vector<const Layer *> panels = bone_panels(doc, armature);
@@ -15535,9 +15747,12 @@ static std::vector<BoneHit> pick_bone_parts(const Document &doc, const Layer &ar
         found.push_back({{bone.id, BonePart::Body}, 0, d, 0});
       }
       /* Its edges take clicks only where the box shows (Show Box). */
-      else if (doc.frame_current == 0 && controller_box_shown(doc, bone, bone.selected || bone.select_head || bone.select_tail)) {
-        float2 lo, hi;
-        controller_box(bone, lo, hi);
+      float2 lo, hi;
+      controller_box(bone, lo, hi);
+      const bool bar = (hi.x - lo.x < 1e-4f) != (hi.y - lo.y < 1e-4f);
+      if (d > CONTROLLER_KNOB_RADIUS + 3.0f && (doc.frame_current == 0 || (bars && bar)) &&
+          controller_box_shown(doc, bone, bone.selected || bone.select_head || bone.select_tail))
+      {
         const float2 c[4] = {at({lo.x, lo.y}), at({hi.x, lo.y}), at({hi.x, hi.y}), at({lo.x, hi.y})};
         float edge = 1e30f;
         for (int k = 0; k < 4; k++) {
@@ -15549,10 +15764,10 @@ static std::vector<BoneHit> pick_bone_parts(const Document &doc, const Layer &ar
       }
       continue;
     }
-    /* A pin is one round thing: clicking it picks the whole bone. */
+    /* A pin is one thing, as big as it is drawn: clicking it picks the whole bone. */
     if (shows_pin(doc, bone)) {
       const float d = distance(m, float2(sbs[i].head.x, sbs[i].head.y));
-      if (d <= pin_radius(bone) + 3.0f) {
+      if (pin_oval(sbs[i], pin_radius(bone)).holds(mouse - sbs[i].head, 3.0f)) {
         found.push_back({{bone.id, BonePart::Body}, 0, d, 0});
       }
       continue;
@@ -16926,11 +17141,11 @@ static void bone_modal_follow(Context &C, Layer &armature, float2 delta, float d
   }
   animation_drag_refresh(*C.document);
   if (!g_bone_modal.counter.layers.empty()) {
-    bone_counter_apply(*C.document, g_bone_modal.counter);
+    bone_counter_apply(*C.document, g_bone_modal.counter, true);
   }
   for_also([&](Layer &, BoneModal::Also &also) {
     if (!also.counter.layers.empty()) {
-      bone_counter_apply(*C.document, also.counter);
+      bone_counter_apply(*C.document, also.counter, true);
     }
   });
   if (bm.with_points) {
@@ -16952,12 +17167,10 @@ static void bone_modal_grab(Context &C, Layer &armature, float2 delta, bool alt)
   BoneModal &bm = g_bone_modal;
   bm.stretch = alt && !bm.setup_frame;
   const bool children_stay = bone_modal_children_stay(C);
-  armature_grab_selected(armature, bm.bones, bm.to_armature.apply_vector(delta), bm.setup_frame, bm.stretch, children_stay,
-                         g_bone_modal.hung.before_hold(armature.id));
+  armature_grab_selected(armature, bm.bones, bm.to_armature.apply_vector(delta), bm.setup_frame, bm.stretch, children_stay);
   for (BoneModal::Also &also : bm.also) {
     if (Layer *l = layer_find(*C.document, also.armature)) {
-      armature_grab_selected(*l, also.bones, also.to_armature.apply_vector(delta), bm.setup_frame, bm.stretch, children_stay,
-                             g_bone_modal.hung.before_hold(l->id));
+      armature_grab_selected(*l, also.bones, also.to_armature.apply_vector(delta), bm.setup_frame, bm.stretch, children_stay);
     }
   }
 }
@@ -17328,6 +17541,16 @@ static void bone_modal_drag(const Context &C, Layer &armature, float2 mouse, boo
   armature_bone_drag(armature, bm.bones, size_t(bone - armature.bones.data()), bm.drag_part,
                      bm.to_armature.apply(bm.start_mouse), bm.to_armature.apply(mouse), alt,
                      bone_modal_children_stay(C));
+}
+
+PinShown viewport_pin_shown(const Document &doc, const Layer &armature, size_t bone, float zoom, float2 from_middle)
+{
+  const ViewMapping view{{0.0f, 0.0f}, {1000.0f, 1000.0f}, {0.0f, 0.0f}, zoom};
+  const ScreenBone sb = screen_bones(doc, armature, view)[bone];
+  const PinOval oval = pin_oval(sb, pin_radius(armature.bones[bone]));
+  const std::vector<BoneHit> hits = pick_bone_parts(doc, armature, view, sb.head + ImVec2(from_middle.x, from_middle.y));
+  return {oval.major, oval.minor, oval.turn, {sb.dir.x, sb.dir.y},
+          std::any_of(hits.begin(), hits.end(), [&](const BoneHit &h) { return h.bone == armature.bones[bone].id; })};
 }
 
 bool bone_press_test(Context &C, float2 at, float zoom, bool transform_tool, bool shift)
@@ -19211,7 +19434,7 @@ static void transform_bones_input(Context &C, Area &area, Layer &armature, const
         }
         if (!g.counter.layers.empty()) {
           animation_refresh_action_bones(doc);
-          bone_counter_apply(doc, g.counter);
+          bone_counter_apply(doc, g.counter, true);
         }
         g.changed |= dragged;
         if (released) {
@@ -19585,6 +19808,9 @@ static void point_gizmo_place_map(Context &C, ModalTransform &moving, const std:
     modal_place(layers, item, to);
     /* Bent by more than their skins (a group's deform): settled where they go, as G does. */
     const Transform2D &to_layer = layers[item.layer].second;
+    if (modal_flat(item, to_layer)) {
+      continue;
+    }
     if (item.curve < 0 && item.mirror_source < 0) {
       targets[item.layer].push_back({item.point, to_layer.apply(to), item.unskin,
                                      length(item.unskin.apply_vector(to_layer.apply_vector(to - item.start))), item.from,
@@ -19885,7 +20111,7 @@ static OpStatus bones_transform_exec(Context &C, char kind)
     }
     else if (kind == 'G') {
       armature_grab_selected(*armature, start, m.to_armature.apply_vector(move), setup, op_arg_bool(C, "stretch"),
-                             without_children, hung.before_hold(armature->id));
+                             without_children);
       if (op_arg_bool(C, "knob_snap")) {
         armature_snap_knobs(*armature);
       }
@@ -19974,17 +20200,17 @@ static OpStatus points_transform_exec(Context &C, char kind)
   return OpStatus::Finished;
 }
 
-/* The bone layers Alt G, R and S clear: the active one and the sub bone groups inside it (as G, R and S move them: the
- * teeth's bones picked in a mouth group too), each with bones picked. */
-static std::vector<Layer *> bones_clearing(Document &doc, const Layer &armature)
+/* The bone layers Alt G, R and S clear and Snap moves: the active one and the sub bone groups inside it (as G, R and S move
+ * them: the teeth's bones picked in a mouth group too), each with bones picked. */
+static std::vector<Layer *> bone_layers_picked(Document &doc, const Layer &armature)
 {
-  std::vector<Layer *> clearing;
+  std::vector<Layer *> picked;
   for (Layer *l : armature_and_inside(doc, armature.id)) {
     if (armature_any_picked(*l)) {
-      clearing.push_back(l);
+      picked.push_back(l);
     }
   }
-  return clearing;
+  return picked;
 }
 
 /* Alt G, R, S on bones: the pose cleared, `amount` of the way, with Move Only Bones and Move Without
@@ -19996,7 +20222,7 @@ static OpStatus bones_clear_exec(Context &C, int kind)
   if (!active || !active->is_bone_layer()) {
     return OpStatus::Cancelled;
   }
-  const std::vector<Layer *> clearing = bones_clearing(doc, *active);
+  const std::vector<Layer *> clearing = bone_layers_picked(doc, *active);
   if (clearing.empty()) {
     return OpStatus::Cancelled;
   }
@@ -20152,7 +20378,7 @@ static OpStatus smooth_points_exec(Context &C)
  * Snap (Shift S): cursor and selection snapping, for the 2D cursor
  */
 
-/* What the selection is: picked bones (a bone layer), the active Media layer, or points. */
+/* What the selection is: picked bones (a bone layer's, or its sub bone groups'), the active Media layer, or points. */
 enum class SnapSelection { None, Points, Bones, Media };
 
 static SnapSelection snap_selection(Context &C)
@@ -20162,7 +20388,7 @@ static SnapSelection snap_selection(Context &C)
   }
   Layer *active = document_active_layer(*C.document);
   const bool whole = C.wm->tool_settings.transforms_whole_layer();
-  if (active && active->is_bone_layer() && armature_any_picked(*active) && !whole) {
+  if (active && active->is_bone_layer() && !whole && !bone_layers_picked(*C.document, *active).empty()) {
     return SnapSelection::Bones;
   }
   /* A Media or text layer (or any, with Transform Layer, and those picked with it): the layers themselves. */
@@ -20189,8 +20415,8 @@ static std::vector<uint64_t> snap_layers(Context &C)
                                                       : std::vector<uint64_t>{C.document->active_layer};
 }
 
-/* The middle of the selection where it shows (document space): on frame 0 a bone layer's picked ends (each joint once),
- * posing its picked bones' bases. */
+/* The middle of the selection where it shows (document space): on frame 0 the bones' picked ends (each joint once), posing
+ * the picked bones' bases, over every bone layer with some. */
 static bool snap_selection_middle(Context &C, float2 *r_middle)
 {
   Document &doc = *C.document;
@@ -20199,11 +20425,13 @@ static bool snap_selection_middle(Context &C, float2 *r_middle)
   int count = 0;
   switch (snap_selection(C)) {
     case SnapSelection::Bones: {
-      const Transform2D to_document = layer_world_transform(doc, active->id);
       const bool setup = doc.frame_current == 0;
-      for (const float2 head : setup ? armature_picked_joints(*active) : armature_picked_heads(*active, false)) {
-        sum += to_document.apply(head);
-        count++;
+      for (const Layer *rig : bone_layers_picked(doc, *active)) {
+        const Transform2D to_document = layer_world_transform(doc, rig->id);
+        for (const float2 head : setup ? armature_picked_joints(*rig) : armature_picked_heads(*rig, false)) {
+          sum += to_document.apply(head);
+          count++;
+        }
       }
       break;
     }
@@ -20244,20 +20472,21 @@ static bool snap_active(Context &C, float2 *r_at)
   Layer *active = document_active_layer(doc);
   switch (snap_selection(C)) {
     case SnapSelection::Bones: {
+      const Layer &rig = *armature_worked_on(doc, active->id);
       if (doc.frame_current == 0) {
         float2 at;
-        if (!armature_active_joint(*active, at)) {
+        if (!armature_active_joint(rig, at)) {
           return false;
         }
-        *r_at = layer_world_transform(doc, active->id).apply(at);
+        *r_at = layer_world_transform(doc, rig.id).apply(at);
         return true;
       }
-      const std::vector<BonePose> poses = armature_keyed_pose(*active, doc.frame_current == 0);
-      const BonePose *pose = bone_pose_find(poses, active->active_bone);
+      const std::vector<BonePose> poses = armature_keyed_pose(rig, false);
+      const BonePose *pose = bone_pose_find(poses, rig.active_bone);
       if (!pose) {
         return false;
       }
-      *r_at = layer_world_transform(doc, active->id).apply(pose->head);
+      *r_at = layer_world_transform(doc, rig.id).apply(pose->head);
       return true;
     }
     case SnapSelection::Media:
@@ -20330,28 +20559,40 @@ static bool snap_points_to(Context &C, const std::function<float2(float2)> &targ
   return !moved.empty();
 }
 
-/* Frame 0, a bone layer: each picked end to `target(where it is)` (document space), a bone picked whole by its base
- * (armature_snap_joints), with X mirror editing and Keep Poses as a move has them. */
+/* Frame 0, bones: each picked end to `target(where it is)` (document space), a bone picked whole by its base
+ * (armature_snap_joints), in every bone layer with some, with X mirror editing and Keep Poses as a move has them. */
 static bool snap_bone_joints_to(Context &C, const std::function<float2(float2)> &target)
 {
   Document &doc = *C.document;
-  Layer *active = document_active_layer(doc);
+  const Layer *active = document_active_layer(doc);
   if (!active || !active->is_bone_layer() || doc.frame_current != 0) {
     return false;
   }
   /* Move Only Bones and Move Without Children are for posing: not shown in the panel here. */
   op_arg_used(C, "posing", "0");
-  const Transform2D shown = layer_world_transform(doc, active->id);
-  const Transform2D back = shown.inverted();
-  const std::vector<Bone> start = active->bones;
-  HungChildrenKeep hung(doc, {active->id});
-  std::vector<uint64_t> changing = hung.layers();
-  changing.push_back(active->id);
-  const SetupSnapshot kept = keep_poses_begin(C, changing);
-  const bool moved = armature_snap_joints(*active, [&](float2 p) { return back.apply(target(shown.apply(p))); });
-  if (moved && active->mirror_x) {
-    armature_mirror_edits(*active, start, true);
+  const std::vector<Layer *> rigs = bone_layers_picked(doc, *active);
+  std::vector<uint64_t> changing;
+  for (const Layer *rig : rigs) {
+    changing.push_back(rig->id);
   }
+  HungChildrenKeep hung(doc, changing);
+  for (const uint64_t inside : hung.layers()) {
+    changing.push_back(inside);
+  }
+  const SetupSnapshot kept = keep_poses_begin(C, changing);
+  bool moved = false;
+  for (Layer *rig : rigs) {
+    const Transform2D shown = layer_world_transform(doc, rig->id);
+    const Transform2D back = shown.inverted();
+    const std::vector<Bone> start = rig->bones;
+    if (armature_snap_joints(*rig, [&](float2 p) { return back.apply(target(shown.apply(p))); })) {
+      moved = true;
+      if (rig->mirror_x) {
+        armature_mirror_edits(*rig, start, true);
+      }
+    }
+  }
+  /* (Bones hung from others moved are put where they were sent too: it holds what each was to be.) */
   if (moved) {
     hung.put_back_setup(doc);
   }
@@ -21227,7 +21468,7 @@ static void transform_operators_register()
         props,
         [](Context &C) {
           const Layer *l = C.document ? document_active_layer(*C.document) : nullptr;
-          return l && l->is_bone_layer() && C.document->frame_current != 0 && !bones_clearing(*C.document, *l).empty();
+          return l && l->is_bone_layer() && C.document->frame_current != 0 && !bone_layers_picked(*C.document, *l).empty();
         },
         [kind](Context &C) { return bones_clear_exec(C, kind); });
   }
@@ -21601,7 +21842,7 @@ static void transform_points_header(Context &C)
 {
   Document &doc = *C.document;
   gizmo_mode_buttons(C, "points_mode");
-  const PointGizmo &g = g_point_gizmo;
+  PointGizmo &g = g_point_gizmo;
   ImGui::SameLine();
   gizmo_reset_button(C, "points_reset", gizmo_box_squared(g));
   ImGui::SameLine();
@@ -21630,6 +21871,17 @@ static void transform_points_header(Context &C)
       const float axis = doc.active_layer ? layer_canvas_axis(doc, doc.active_layer, flip == 1) : 0.0f;
       point_gizmo_apply(C, pivot, {}, flip == 1 ? float2(1.0f, -1.0f) : float2(-1.0f, 1.0f),
                         2.0f * axis * point_gizmo_turn_sign(doc) * 180.0f / PI);
+    }
+    /* The pivot stays where it was, as after a drag: in the middle of the box laid round what is flipped now, a second flip on
+     * a turned layer went about another place, and the drawing walked off. */
+    gizmo_box_follow(g, C, &GizmoBoxes::points, document_selection_hash(doc));
+    const Transform2D now = to_document * Transform2D::rotate(g.box_angle);
+    float2 nlo, nhi;
+    if (point_gizmo_bounds(C, now.inverted(), nlo, nhi)) {
+      const float2 off = now.inverted().apply(to_document.apply(pivot)) - (nlo + nhi) * 0.5f;
+      g.pivot_offset = length(off) > 1e-5f * length(nhi - nlo) ? off : float2();
+      g.selection = document_selection_hash(doc);
+      gizmo_box_keep(g, C, &GizmoBoxes::points);
     }
   }
   ImGui::EndDisabled();
@@ -22803,6 +23055,9 @@ static struct {
   uint64_t layer = 0;
   CurveHandle handle;
   std::vector<Bone> was;
+  /* Where it was pressed: a click moves nothing. */
+  ImVec2 press;
+  bool moved = false;
 } g_curve_drag;
 
 /* The bone layer whose bones' curves and handles show: the active layer, in the Select tool, not playing. */
@@ -22943,6 +23198,123 @@ static void draw_bone_curves(ImDrawList *dl, Context &C, const ViewMapping &view
   }
 }
 
+/* While Head or Tail is changed (the Armature modifier): the bones the layer follows, the parts that keep the drawing's size
+ * coloured and a dashed line across where each ends. */
+static void draw_bone_ends(ImDrawList *dl, const Document &doc, const ViewMapping &view)
+{
+  const uint64_t changing = ui_bone_ends_layer();
+  const Layer *layer = changing != 0 ? layer_find(doc, changing) : nullptr;
+  const Layer *armature = layer ? layer_armature(doc, layer->id) : nullptr;
+  if (!armature) {
+    return;
+  }
+  std::vector<size_t> chain = layer_curve_chain(*armature, *layer);
+  for (size_t i = 0; chain.empty() && i < armature->bones.size(); i++) {
+    if (armature->bones[i].id == layer->parent_bone) {
+      /* (With neither end set a straight bone is no chain.) */
+      chain.push_back(i);
+    }
+  }
+  const bool setup = doc.frame_current == 0;
+  const std::vector<BonePose> poses = armature_pose(*armature, setup);
+  const BoneCurveLine rest = bone_curve_line(*armature, poses, chain, true, setup);
+  const BoneCurveLine now = bone_curve_line(*armature, poses, chain, false, setup);
+  if (rest.empty() || now.empty() || now.along.back() <= 0.0f) {
+    return;
+  }
+  const float head = layer->parent_bone_head, tail = layer->parent_bone_tail;
+  const float whole = rest.along.back(), end = now.along.back();
+  const BoneCurveFit fit = bone_curve_fit(rest, now, head, tail);
+  /* Where each part ends along the bones now (all of an end can reach past them, or not to the end). */
+  const float head_to = head > 0.0f ? std::clamp(bone_curve_fit_along(fit, head * whole), 0.0f, end) : 0.0f;
+  const float tail_from = tail > 0.0f ? std::clamp(bone_curve_fit_along(fit, (1.0f - tail) * whole), head_to, end) : end;
+  const Transform2D to_document = layer_world_transform(doc, armature->id);
+  /* A place along the bones on screen, and across them there. */
+  const auto place = [&](float along, ImVec2 *r_across) {
+    const BoneCurvePlace p = bone_curve_line_at(now, along);
+    const ImVec2 at = curve_screen(to_document, view, p.at);
+    const ImVec2 on = curve_screen(to_document, view, p.at + p.tangent * (0.01f * end));
+    const float2 d = {on.x - at.x, on.y - at.y};
+    const float n = length(d);
+    *r_across = n > 1e-6f ? ImVec2(-d.y / n, d.x / n) : ImVec2(0.0f, 1.0f);
+    return at;
+  };
+  const auto dimmed = [](ImU32 col) {
+    const ImVec4 c = ImGui::ColorConvertU32ToFloat4(col);
+    return ImGui::ColorConvertFloat4ToU32({c.x * 0.7f, c.y * 0.7f, c.z * 0.7f, 1.0f});
+  };
+  constexpr int ALPHA = 225;
+  float screen_length = 0.0f;
+  std::vector<ImVec2> joints;
+  for (size_t j = 0; j < chain.size(); j++) {
+    const float from = now.bone_starts[j], to = now.bone_starts[j + 1];
+    /* Its outline a stick's, along the curve; cut where a part ends too. */
+    std::vector<float> cuts;
+    constexpr int PIECES = 32;
+    for (int k = 0; k <= PIECES; k++) {
+      cuts.push_back(from + (to - from) * float(k) / PIECES);
+    }
+    for (const float cut : {from + (to - from) * 0.18f, head_to, tail_from}) {
+      if (cut > from && cut < to) {
+        cuts.push_back(cut);
+      }
+    }
+    std::sort(cuts.begin(), cuts.end());
+    std::vector<ImVec2> at(cuts.size()), across(cuts.size());
+    float len = 0.0f;
+    for (size_t k = 0; k < cuts.size(); k++) {
+      at[k] = place(cuts[k], &across[k]);
+      len += k > 0 ? std::hypot(at[k].x - at[k - 1].x, at[k].y - at[k - 1].y) : 0.0f;
+    }
+    screen_length += len;
+    const float thick = std::clamp(len * 0.1f, 3.0f, 10.0f);
+    std::vector<ImVec2> left(cuts.size()), right(cuts.size());
+    for (size_t k = 0; k < cuts.size(); k++) {
+      const float t = to > from ? (cuts[k] - from) / (to - from) : 0.0f;
+      const float half = t < 0.18f ? thick * t / 0.18f : thick + (3.0f - thick) * (t - 0.18f) / 0.82f;
+      left[k] = at[k] + across[k] * half;
+      right[k] = at[k] - across[k] * half;
+    }
+    /* (The pieces' shared edges not softened: they would show as lines. The outline covers the outer ones.) */
+    const ImDrawListFlags flags = dl->Flags;
+    dl->Flags &= ~ImDrawListFlags_AntiAliasedFill;
+    for (size_t k = 0; k + 1 < cuts.size(); k++) {
+      const float middle = 0.5f * (cuts[k] + cuts[k + 1]);
+      dl->AddQuadFilled(left[k], left[k + 1], right[k + 1], right[k],
+                        ui_col(middle < head_to    ? UiColor::BoneKeptHead :
+                               middle > tail_from ? UiColor::BoneKeptTail :
+                                                    UiColor::BoneKeptBody, ALPHA));
+    }
+    dl->Flags = flags;
+    std::vector<ImVec2> outline = left;
+    outline.insert(outline.end(), right.rbegin(), right.rend());
+    dl->AddPolyline(outline.data(), int(outline.size()), COL_BONE_EDGE, ImDrawFlags_Closed, 1.5f);
+    if (joints.empty()) {
+      joints.push_back(at.front());
+    }
+    joints.push_back(at.back());
+  }
+  for (const ImVec2 &p : joints) {
+    dl->AddCircleFilled(p, 5.0f, ui_col(UiColor::BoneKeptBody));
+    dl->AddCircle(p, 5.0f, COL_BONE_EDGE, 0, 1.5f);
+  }
+  const float reach = std::clamp(screen_length * 0.24f, 28.0f, 90.0f);
+  const auto across_line = [&](float along, UiColor color) {
+    ImVec2 way;
+    const ImVec2 at = place(along, &way);
+    const ImU32 col = dimmed(ui_col(color));
+    for (float t = -reach; t < reach; t += 11.0f) {
+      dl->AddLine(at + way * t, at + way * std::min(t + 6.0f, reach), col, 2.0f);
+    }
+  };
+  if (head > 0.0f && head < 1.0f) {
+    across_line(head_to, UiColor::BoneKeptHead);
+  }
+  if (tail > 0.0f && tail < 1.0f) {
+    across_line(tail_from, UiColor::BoneKeptTail);
+  }
+}
+
 /* A press on a curve handle starts dragging it; while it lasts the handle follows the mouse (Alt: alone). True while
  * the press is the handle's. */
 static bool curve_handle_input(Context &C, const Area &area, Layer &armature, const ViewMapping &view, bool hovered)
@@ -22971,6 +23343,11 @@ static bool curve_handle_input(Context &C, const Area &area, Layer &armature, co
       }
       return true;
     }
+    const float dx = io.MousePos.x - g_curve_drag.press.x, dy = io.MousePos.y - g_curve_drag.press.y;
+    g_curve_drag.moved |= dx * dx + dy * dy > 9.0f;
+    if (!g_curve_drag.moved) {
+      return true;
+    }
     armature.bones = g_curve_drag.was;
     const std::vector<BonePose> poses = armature_pose(armature, doc.frame_current == 0);
     const float2 at = layer_world_transform(doc, armature.id).inverted().apply(view.to_document(io.MousePos));
@@ -22989,7 +23366,7 @@ static bool curve_handle_input(Context &C, const Area &area, Layer &armature, co
   if (bones_move_refused(doc)) {
     return true;
   }
-  g_curve_drag = {true, area.id, armature.id, *h, armature.bones};
+  g_curve_drag = {true, area.id, armature.id, *h, armature.bones, io.MousePos, false};
   return true;
 }
 
@@ -23695,7 +24072,7 @@ static bool ik_point_input(Context &C, const Area &area, Layer &armature, const 
       armature_flush_selection(armature);
       /* Its point's path is the one shown (with motion paths on, or the Motion Path tool). */
       if (g_ik_drag.point.type == BoneConstraintType::IKEnd &&
-          (doc.motion_paths || C.wm->tool_settings.tool == Tool::MotionPath))
+          motion_paths_shown(C))
       {
         MotionPathTarget ik{armature.id, b.id, 0};
         ik.ik = true;
@@ -23813,7 +24190,11 @@ static void bone_tool_input(Context &C, Area &area, Layer &armature, const ViewM
     }
     const std::vector<BonePose> poses = armature_pose(*owner, true);
     const BonePose *pose = bone_pose_find(poses, knob->id);
-    const float2 d = layer_world_transform(doc, owner->id).inverted().apply(view.to_document(io.MousePos)) - pose->head;
+    /* In the box's own ways: it may be turned. */
+    const float2 d = rotate(pose->box_skin.inverted().apply_vector(
+                                layer_world_transform(doc, owner->id).inverted().apply(view.to_document(io.MousePos)) -
+                                pose->head),
+                            -knob->controller_box_angle);
     float2 lo, hi;
     controller_box(*knob, lo, hi);
     /* One size for both ways, so the box keeps its shape: the corner goes with whichever way the mouse is further. */
@@ -24075,10 +24456,10 @@ static std::vector<uint64_t> move_sources(Context &C)
   return ids;
 }
 
-/* A drawing the selection can go into: not a reference, nor the only drawing it is in. */
+/* A drawing the selection can go into: not a reference or a gradient, nor the only drawing it is in. */
 static bool move_target_ok(const Layer *l, const std::vector<uint64_t> &sources)
 {
-  return l && l->type == LayerType::Vector && !l->is_reference() &&
+  return l && l->type == LayerType::Vector && !l->is_reference() && !l->is_gradient() &&
          !(sources.size() == 1 && sources.front() == l->id);
 }
 
@@ -24222,11 +24603,13 @@ static void move_to_group_menu(Context &C, bool hovered)
   if (scroll) {
     ImGui::BeginChild("##move_group_rows", ImVec2(ImGui::GetFontSize() * 14.0f, row_h * 16.0f));
   }
+  /* (Moved into once the list is drawn: the move may change the layers it goes through.) */
+  uint64_t clicked = 0;
   for (const Layer *l : rows) {
     ImGui::PushID(int(l->id));
     Layer *parent = layer_parent(*C.document, l->id);
     if (ui_menu_item(l->name.c_str(), parent ? parent->name.c_str() : nullptr)) {
-      move(std::to_string(l->id));
+      clicked = l->id;
     }
     if (ImGui::IsItemHovered()) {
       move_target_light(wm, l->id);
@@ -24236,7 +24619,10 @@ static void move_to_group_menu(Context &C, bool hovered)
   if (scroll) {
     ImGui::EndChild();
   }
-  if (entered) {
+  if (clicked) {
+    move(std::to_string(clicked));
+  }
+  else if (entered) {
     if (search.empty()) {
       move("NEW");
     }
@@ -24278,8 +24664,8 @@ static void move_to_layer_menu(Context &C, bool hovered)
   const bool entered =
       ui_input_with_hint("##move_search", "Search", &search, ImGuiInputTextFlags_EnterReturnsTrue);
   const std::vector<const Layer *> rows = move_rows(C, search);
-  const auto move = [&](const Layer *l) {
-    operator_call(C, "mesh.move_to_layer", {{"target", std::to_string(l->id)}});
+  const auto move = [&](uint64_t id) {
+    operator_call(C, "mesh.move_to_layer", {{"target", std::to_string(id)}});
   };
   if (rows.empty()) {
     ImGui::TextDisabled(search.empty() ? "No other drawing" : "No drawing of that name");
@@ -24289,11 +24675,13 @@ static void move_to_layer_menu(Context &C, bool hovered)
   if (scroll) {
     ImGui::BeginChild("##move_rows", ImVec2(ImGui::GetFontSize() * 14.0f, row_h * 16.0f));
   }
+  /* (Moved into once the list is drawn: the move may change the layers it goes through.) */
+  uint64_t clicked = 0;
   for (const Layer *l : rows) {
     ImGui::PushID(int(l->id));
     Layer *parent = layer_parent(*C.document, l->id);
     if (ui_menu_item(l->name.c_str(), parent ? parent->name.c_str() : nullptr)) {
-      move(l);
+      clicked = l->id;
     }
     if (ImGui::IsItemHovered()) {
       move_target_light(wm, l->id);
@@ -24303,13 +24691,16 @@ static void move_to_layer_menu(Context &C, bool hovered)
   if (scroll) {
     ImGui::EndChild();
   }
-  if (entered) {
+  if (clicked) {
+    move(clicked);
+  }
+  else if (entered) {
     /* Enter: Separate with nothing typed, else the first drawing found. */
     if (search.empty()) {
       operator_call(C, "mesh.separate");
     }
     else if (!rows.empty()) {
-      move(rows.front());
+      move(rows.front()->id);
     }
     ImGui::CloseCurrentPopup();
   }
@@ -24381,6 +24772,7 @@ static void move_pick_update(Context &C, uint64_t under_mouse)
         if (!move_target_ok(l, sources)) {
           report_banner(ReportType::Warning,
                         l && l->is_reference() ? "A copy (reference layer) can't get new shapes"
+                        : l && l->is_gradient() ? "A gradient's points are its stops"
                         : l && l->type == LayerType::Vector ? "The selection is in that drawing already"
                                                             : "Pick a drawing layer",
                         "Click the drawing to move the selection into", "Can't move there");
@@ -24450,7 +24842,7 @@ bool move_pick_test(Context &C, uint64_t layer, uint64_t bone)
     C.wm->move_pick.hover_bone = bone;
     C.wm->move_pick.hover_frame = move_pick_frame();
   }
-  ui_layer_eyedropper_pick(C, layer);
+  ui_layer_eyedropper_pick(C, layer, false);
   const bool picked = !ui_layer_eyedropper_active();
   ui_layer_eyedropper_cancel();
   C.wm->move_pick = {};
@@ -25666,7 +26058,7 @@ static std::vector<uint64_t> layer_pick_hits(Context &C, const ViewMapping &view
         }
         if (l.is_bone_layer() && layer_selectable(doc, l.id) &&
             (ov.armature == ArmatureDisplay::On || l.selected || l.id == doc.active_layer) &&
-            pick_bone(doc, l, view, mouse) != 0)
+            !pick_bone_parts(doc, l, view, mouse, nullptr, true).empty())
         {
           hits.push_back(l.id);
         }
@@ -25766,7 +26158,7 @@ static bool layer_pick_wanted(Context &C, const ViewMapping &view, bool alt, ImV
   }
   /* The Motion Path tool's Alt click on a bone or point picks that instead (motion_path_pick_click), and on a path
    * handle or control point takes that. */
-  if (ts.tool == Tool::MotionPath && C.document->motion_paths &&
+  if (ts.tool == Tool::MotionPath &&
       (g_path_handle_under || g_path_dot_under || motion_path_pick_click(C, view, mouse, false, false)))
   {
     return false;
@@ -27293,7 +27685,7 @@ static void viewport_draw_contents(Area &area, Context &C)
       {
         hit = wm.move_pick.hover;
       }
-      ui_layer_eyedropper_pick(C, hit);
+      ui_layer_eyedropper_pick(C, hit, io.KeyShift);
     }
   }
 
@@ -28364,7 +28756,8 @@ static void viewport_draw_contents(Area &area, Context &C)
     if (g_pending_transform == 'W') {
       radius_modal_start(C, area, at);
     }
-    else if (!layer_modal_start(C, area, g_pending_transform, at)) {
+    /* (What Shift D copied is what moves, with a tool that moves whole layers too.) */
+    else if (g_pending_duplicate || !layer_modal_start(C, area, g_pending_transform, at)) {
       if (bone_modal_start(C, area, g_pending_transform, at)) {
         if (g_pending_duplicate && g_pending_transform == 'G') {
           const LastOperation *dup = operator_last_redo(C);
@@ -29021,6 +29414,8 @@ static void viewport_draw_contents(Area &area, Context &C)
   /* An eraser being dragged: the wires and points of the drawings as it cuts them so far, as the canvas shows them. */
   const Document &overlay_doc = cut_shown ? *cut_shown : doc;
   overlay_index.emplace(overlay_doc);
+  const std::set<uint64_t> local = local_view_layers(doc, C.wm->local_view);
+  const std::set<uint64_t> *const local_drawn = local.empty() ? nullptr : &local;
   if (weighing) {
     for (const Layer *weighed : document_weight_layers(doc)) {
       draw_weight_overlay(dl, C, *weighed, view, std::clamp(preferences().viewport_quality, 1, 64));
@@ -29030,7 +29425,7 @@ static void viewport_draw_contents(Area &area, Context &C)
     /* A bone layer being worked in: the wires and points of the drawings in its shown bone
      * collections. */
     for (Layer *editing : editable_layers(C)) {
-      const LineCutter cut = line_cutter(doc, *editing, false);
+      const LineCutter cut = line_cutter(doc, *editing, false, 0, local_drawn);
       const Posed shown = posed(doc, *editing);
       const BoneColors tint = random_wire_colors(*editing);
       draw_drawing_overlay(overlay_slot(area, editing->id), *editing, shown,
@@ -29049,7 +29444,7 @@ static void viewport_draw_contents(Area &area, Context &C)
         if (editing == nullptr || editing->id == layer->id) {
           continue;
         }
-        const LineCutter cut = line_cutter(overlay_doc, *editing, false);
+        const LineCutter cut = line_cutter(overlay_doc, *editing, false, 0, local_drawn);
         const Posed shown = posed(overlay_doc, *editing);
         const BoneColors tint = random_wire_colors(*editing);
         draw_drawing_overlay(overlay_slot(area, editing->id), *editing, shown,
@@ -29063,7 +29458,7 @@ static void viewport_draw_contents(Area &area, Context &C)
         overlay_layer = layer;
       }
       const Posed shown = posed(overlay_doc, *overlay_layer);
-      const LineCutter cut = line_cutter(overlay_doc, *overlay_layer, false);
+      const LineCutter cut = line_cutter(overlay_doc, *overlay_layer, false, 0, local_drawn);
       const BoneColors tint = random_wire_colors(*overlay_layer);
       draw_drawing_overlay(overlay_slot(area, layer->id), *overlay_layer, shown, to_document, view, show_wires,
                            points_overlay_shown(ov, ts), std::clamp(preferences().viewport_quality, 1, 64), handles_shown(ov, ts),
@@ -29128,6 +29523,7 @@ static void viewport_draw_contents(Area &area, Context &C)
     draw_bone_curves(dl, C, view);
     draw_ik_points(dl, C, view);
   }
+  draw_bone_ends(dl, doc, view);
   draw_keyed_hover(dl, C, view);
   /* The active layer's masks, dashed (Mask Outlines); a mask symbol or field under the mouse,
    * stronger, whatever the overlay. */
@@ -29448,7 +29844,7 @@ static void viewport_draw_contents(Area &area, Context &C)
       bool inside = false;
       std::string why;
       const bool extends = layer_curve_chain_extend(*rig, *drawn, b->id, top, end, &inside, &why);
-      const bool only = drawn->parent_bone == b->id && (!drawn->parent_bone_curve || drawn->parent_bone_chain_end == 0);
+      const bool only = drawn->parent_bone == b->id && (!drawn->points_follow_bone() || drawn->parent_bone_chain_end == 0);
       const std::string parent_label = "Parent " + drawn->name + " to " + b->name;
       if (ui_menu_item(parent_label.c_str(), nullptr, only, setup)) {
         operator_call(C, "layer.parent_bone_set", {{"bone", b->name}});

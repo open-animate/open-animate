@@ -387,11 +387,11 @@ static bool layers_hold(const std::vector<Layer> &list, uint64_t id)
 static Transform2D layer_follow_skin(const Layer &armature, const std::vector<BonePose> &poses, const BonePose &bone,
                                      const Layer &layer)
 {
-  return bone_follow_skin(armature, poses, bone, layer.parent_bone_attach, layer.parent_bone_turn);
+  return bone_follow_skin(armature, poses, bone, layer.attach_moving(), layer.parent_bone_turn);
 }
 
 /* On the way down to a layer: whose Parent Bone moves it as a whole (null: none does), given the group above whose
- * Parent Bone overrides those inside (`binder`). A group bending the drawings inside (Deform: Points or Curve) carries
+ * Parent Bone overrides those inside (`binder`). A group bending the drawings inside (Deform: Curve) carries
  * whole what has no points to bend (a picture, a video). */
 static const Layer *whole_binder(const Layer *armature, const Layer *binder, const Layer &layer)
 {
@@ -635,6 +635,31 @@ Transform2D layer_setup_world_transform(const Document &doc, uint64_t id)
   return transform;
 }
 
+Transform2D layer_first_world_transform(const Document &doc, uint64_t id)
+{
+  /* A channel's key on frame 0, or without keys its value before any edit not yet recorded as one. */
+  const auto first = [](const auto &channel, const auto &value) {
+    return channel.animated() ? channel.evaluate(0) : channel.has_last ? channel.last : value;
+  };
+  Transform2D parent, armature_world;
+  const Layer *armature = nullptr, *binder = nullptr;
+  for (const Layer *layer : layer_chain(doc, id)) {
+    Transform2D transform =
+        parent * layer_local_transform(first(layer->position_keys, layer->position), first(layer->rotation_keys, layer->rotation),
+                                       first(layer->shear_keys, layer->shear), first(layer->scale_keys, layer->scale));
+    if (const Layer *by = whole_binder(armature, binder, *layer)) {
+      transform = whole_bone_moved(*armature, armature_world, true, *by, transform);
+    }
+    binder = binder_below(armature, binder, *layer);
+    if (layer->is_bone_layer()) {
+      armature = layer;
+      armature_world = transform;
+    }
+    parent = transform;
+  }
+  return parent;
+}
+
 Transform2D layer_world_transform_with(const Document &doc, uint64_t id, const Transform2D &local, bool setup_frame)
 {
   Transform2D transform;
@@ -756,8 +781,9 @@ bool shape_line_covered(const Shape &s)
          b.blend == int(BrushBlend::Normal);
 }
 
-/* Whether a vector layer's shapes cover only fully or not at all. `fills_only`: its lines left out. */
-static bool drawing_draws_hard(const VectorDrawing &d, bool stamp_alpha, bool fills_only)
+/* Whether a vector layer's shapes cover only fully or not at all. `fills_only`: its lines left out; `strokes_only`: its
+ * fills. */
+static bool drawing_draws_hard(const VectorDrawing &d, bool stamp_alpha, bool fills_only, bool strokes_only = false)
 {
   const bool points_solid =
       std::all_of(d.points.begin(), d.points.end(), [](const MeshPoint &p) { return p.opacity >= 1.0f; });
@@ -765,21 +791,21 @@ static bool drawing_draws_hard(const VectorDrawing &d, bool stamp_alpha, bool fi
     if (s.hidden || !s.shown) {
       continue;
     }
-    if (s.has_fill && s.style.fill.a < 1.0f) {
+    if (!strokes_only && s.has_fill && s.style.fill.a < 1.0f) {
       return false;
     }
     if (fills_only || !s.has_outline || !(s.style.line_width > 0.0f)) {
       continue;
     }
     const bool solid = brush_draws_solid(s.style.brush) && s.style.line.a >= 1.0f && points_solid;
-    if (!(shape_line_covered(s) && !stamp_alpha) && !solid) {
+    if (!(shape_line_covered(s) && !stamp_alpha && !strokes_only) && !solid) {
       return false;
     }
   }
   return true;
 }
 
-static bool draws_hard(const Layer &l, int depth, bool own_masks, bool stamp_alpha)
+static bool draws_hard(const Layer &l, int depth, bool own_masks, bool stamp_alpha, const MaskStep *area)
 {
   if (depth > 64 || l.opacity != 1.0f || l.blend_mode != 0 || l.is_reference() || l.clip_to_below ||
       (!own_masks &&
@@ -789,14 +815,15 @@ static bool draws_hard(const Layer &l, int depth, bool own_masks, bool stamp_alp
   }
   if (l.is_group()) {
     return std::all_of(l.children.begin(), l.children.end(),
-                       [&](const Layer &c) { return draws_hard(c, depth + 1, false, stamp_alpha); });
+                       [&](const Layer &c) { return draws_hard(c, depth + 1, false, stamp_alpha, area); });
   }
-  return l.type == LayerType::Vector && !l.is_gradient() && drawing_draws_hard(l.drawing, stamp_alpha, false);
+  return l.type == LayerType::Vector && !l.is_gradient() &&
+         drawing_draws_hard(l.drawing, stamp_alpha, area && area->fills_only, area && area->strokes_only);
 }
 
-bool layer_draws_hard(const Layer &layer, bool own_masks, bool stamp_alpha)
+bool layer_draws_hard(const Layer &layer, bool own_masks, bool stamp_alpha, const MaskStep *area)
 {
-  return draws_hard(layer, 0, own_masks, stamp_alpha);
+  return draws_hard(layer, 0, own_masks, stamp_alpha, area);
 }
 
 /* Whether a Clip to Below's base shows only fully or not at all, as the stencil draws it (draw_clip_base): its own
@@ -1096,6 +1123,188 @@ static bool mask_group_children_shown(const Document &doc, MaskStep &s, MaskKind
   return changed;
 }
 
+/* Whether an area adds what is inside layers (a group: what its own areas add). */
+static bool mask_step_adds(const MaskStep &s)
+{
+  return !s.muted && !s.whole && s.mode == MaskMode::Add && !s.invert && (s.group ? !s.children.empty() : !s.layers.empty());
+}
+
+bool mask_card_can_follow(const LayerMask &card)
+{
+  /* Everything, or all but a layer, is on no layer in particular. */
+  const auto open = [](auto &&self, const MaskStep &s) -> bool {
+    return !s.muted && ((s.mode == MaskMode::Add && (s.whole || s.invert)) ||
+                        std::any_of(s.children.begin(), s.children.end(), [&](const MaskStep &c) { return self(self, c); }));
+  };
+  return !card.start_shown && !card.clip && std::any_of(card.steps.begin(), card.steps.end(), mask_step_adds) &&
+         std::none_of(card.steps.begin(), card.steps.end(), [&](const MaskStep &s) { return open(open, s); });
+}
+
+bool mask_card_is_clip(const LayerMask &card)
+{
+  return card.follow_order && !card.start_shown && (card.steps.empty() || mask_card_can_follow(card));
+}
+
+const LayerMask *layer_follow_card(const Layer &layer, bool render)
+{
+  for (const LayerMask &card : layer.masks) {
+    if (card.follow_order && (render ? card.render : card.enabled) && mask_card_can_follow(card)) {
+      return &card;
+    }
+  }
+  return nullptr;
+}
+
+std::vector<uint64_t> mask_follow_drawings(const Document &doc, const Layer &layer, const LayerMask &card)
+{
+  std::vector<uint64_t> ids;
+  /* (A group's own layers, one moved into it after it was clipped to it, are part of what is laid: laid on one of them, it
+   * would be drawn inside itself without end.) */
+  const auto part_of_it = [&](const Layer &l) {
+    for (const Layer *p = &l; p; p = layer_parent(const_cast<Document &>(doc), p->id)) {
+      if (p->id == layer.id) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto add = [&](auto &&self, const MaskStep &s) -> void {
+    if (!mask_step_adds(s)) {
+      return;
+    }
+    for (const MaskStep &child : s.children) {
+      self(self, child);
+    }
+    for (size_t i = 0; i < s.layers.size(); i++) {
+      const Layer *source = layer_find(doc, s.layers[i]);
+      /* (A Difference is on its first layer; the rest only cut it.) */
+      if (!source || part_of_it(*source) || (i > 0 && s.combine == MaskCombine::Difference)) {
+        continue;
+      }
+      std::vector<const Layer *> leaves;
+      const auto open = [&](auto &&into, const Layer &l) -> void {
+        if (l.id == layer.id) {
+          return;
+        }
+        if (!l.is_group()) {
+          leaves.push_back(&l);
+        }
+        for (const Layer &child : l.children) {
+          into(into, child);
+        }
+      };
+      open(open, *source);
+      for (const Layer *leaf : leaves) {
+        if (std::find(ids.begin(), ids.end(), leaf->id) == ids.end() && (s.hidden_masks || !mask_layer_hidden(doc, leaf->id)) &&
+            /* (A switch's drawings it doesn't show aren't in its picture.) */
+            !(card.kind == MaskKind::Alpha && leaf->switched_out && leaf->edit_out))
+        {
+          ids.push_back(leaf->id);
+        }
+      }
+    }
+  };
+  for (const MaskStep &s : card.steps) {
+    add(add, s);
+  }
+  return ids;
+}
+
+static thread_local std::vector<MaskPiece> g_mask_pieces;
+
+MaskPiecesScope::MaskPiecesScope(const std::vector<MaskPiece> &pieces, bool alone)
+{
+  if (pieces.empty() && (!alone || g_mask_pieces.empty())) {
+    return;
+  }
+  changed_ = true;
+  was_ = g_mask_pieces;
+  if (alone) {
+    g_mask_pieces.clear();
+  }
+  for (const MaskPiece &p : pieces) {
+    std::erase_if(g_mask_pieces, [&](const MaskPiece &q) { return q.layer == p.layer; });
+    g_mask_pieces.push_back(p);
+  }
+}
+
+MaskPiecesScope::~MaskPiecesScope()
+{
+  if (changed_) {
+    g_mask_pieces = std::move(was_);
+  }
+}
+
+const MaskPiece *mask_piece_now(uint64_t layer)
+{
+  for (const MaskPiece &p : g_mask_pieces) {
+    if (p.layer == layer) {
+      return &p;
+    }
+  }
+  return nullptr;
+}
+
+/* A follow card for one piece: the areas it adds are only the piece's layers; what the card takes away or keeps to stays. */
+static void mask_card_to_piece(const Document &doc, LayerMask &card, const MaskPiece &piece)
+{
+  const auto within = [&](uint64_t id) {
+    std::vector<uint64_t> in;
+    for (const uint64_t onto : piece.onto) {
+      for (const Layer *l = layer_find(doc, onto); l; l = layer_parent(const_cast<Document &>(doc), l->id)) {
+        if (l->id == id) {
+          in.push_back(onto);
+          break;
+        }
+      }
+    }
+    return in;
+  };
+  const auto cut = [&](auto &&self, MaskStep &s) -> void {
+    if (!mask_step_adds(s)) {
+      return;
+    }
+    if (s.group) {
+      for (MaskStep &child : s.children) {
+        self(self, child);
+      }
+      if (std::none_of(s.children.begin(), s.children.end(), [](const MaskStep &c) { return mask_step_adds(c); })) {
+        s.children.clear();
+      }
+      return;
+    }
+    std::vector<uint64_t> layers;
+    if (s.combine == MaskCombine::Intersection) {
+      const bool on = std::any_of(s.layers.begin(), s.layers.end(), [&](uint64_t id) { return !within(id).empty(); });
+      layers = on ? s.layers : layers;
+    }
+    else if (s.combine == MaskCombine::Difference) {
+      const std::vector<uint64_t> in = within(s.layers.front());
+      if (!in.empty()) {
+        layers = s.layers;
+        /* (One drawing stands for the group it is in; several are left as the group.) */
+        layers.front() = in.size() == 1 ? in.front() : layers.front();
+      }
+    }
+    else {
+      for (const uint64_t id : s.layers) {
+        for (const uint64_t onto : within(id)) {
+          if (std::find(layers.begin(), layers.end(), onto) == layers.end()) {
+            layers.push_back(onto);
+          }
+        }
+      }
+    }
+    s.layers = std::move(layers);
+  };
+  for (MaskStep &s : card.steps) {
+    cut(cut, s);
+  }
+  /* The lines end where the whole mask does (line_cutter, which goes by the card as it is); a piece's is sliced from
+   * the next one's. */
+  card.end_lines = false;
+}
+
 bool layer_takes_shape_masks(const Layer &layer)
 {
   return layer.type != LayerType::Raster && layer.type != LayerType::Media;
@@ -1238,6 +1447,10 @@ static std::vector<LayerMask> mask_cards_shown(const Document &doc, const Layer 
     });
     pruned |= s.layers.size() != before;
   };
+  const MaskPiece *piece = mask_piece_now(layer.id);
+  /* (The card that is followed in the viewport and in renders can be another: `follows` is either's.) */
+  const LayerMask *follows[2] = {piece ? layer_follow_card(layer, false) : nullptr,
+                                 piece ? layer_follow_card(layer, true) : nullptr};
   for (const LayerMask &card : layer.masks) {
     if (card.kind != kind) {
       /* Kept in its place, showing everything, so the cards keep layer.masks' places. */
@@ -1249,10 +1462,12 @@ static std::vector<LayerMask> mask_cards_shown(const Document &doc, const Layer 
       continue;
     }
     LayerMask shown = card;
+    if (&card == follows[0] || &card == follows[1]) {
+      mask_card_to_piece(doc, shown, *piece);
+      pruned = true;
+    }
     for (MaskStep &step : shown.steps) {
-      if (kind == MaskKind::Shape) {
-        mask_group_grow_into_children(step);
-      }
+      mask_group_grow_into_children(step);
       /* An area or group with its eye shut masks nothing: one in the stack left naming nothing (so the rows after it
        * keep their places), one in a group taken out of it, each child keeping its place (MaskStep::order, which
        * mask_card_flatten keeps). */
@@ -1301,18 +1516,24 @@ static std::vector<LayerMask> mask_cards_shown(const Document &doc, const Layer 
 std::vector<LayerMask> layer_alpha_cards(const Document &doc, const Layer &layer, bool render)
 {
   std::vector<LayerMask> all = mask_cards_shown(doc, layer, MaskKind::Alpha), cards;
-  const auto shut = [](const MaskStep &s) {
-    return s.muted || (s.group && std::all_of(s.children.begin(), s.children.end(), [](const MaskStep &c) { return c.muted; }));
+  const auto shut = [&](auto &&self, const MaskStep &s) -> bool {
+    if (s.muted || (s.group && std::all_of(s.children.begin(), s.children.end(),
+                                           [&](const MaskStep &c) { return self(self, c); })))
+    {
+      return true;
+    }
+    return !s.group && !s.whole &&
+           std::none_of(s.layers.begin(), s.layers.end(), [&](uint64_t id) { return layer_find(doc, id) != nullptr; });
   };
   for (size_t i = 0; i < all.size(); i++) {
     LayerMask &m = all[i];
     if (m.kind != MaskKind::Alpha || !(render ? m.render : m.enabled)) {
       continue;
     }
-    /* One with every area's eye shut, or none, masks nothing: from Hide All it hid the whole layer. (Left with no area as
-     * what it masks by is hidden, it does hide it, as a clip to a hidden layer.) */
+    /* One with every area's eye shut, or none, or its layers all deleted, masks nothing: from Hide All it hid the whole
+     * layer. (Left with no area as what it masks by is hidden, it does hide it; and a clip with no layers left is laid nowhere.) */
     const std::vector<MaskStep> &steps = layer.masks[i].steps;
-    if (m.steps.empty() && std::all_of(steps.begin(), steps.end(), shut)) {
+    if (std::all_of(steps.begin(), steps.end(), [&](const MaskStep &s) { return shut(shut, s); })) {
       continue;
     }
     cards.push_back(std::move(m));
@@ -1572,6 +1793,7 @@ static Layer reference_of(Document &doc, const Layer &source)
   ref.clip_to_below = source.clip_to_below;
   ref.clip_exclude_strokes = source.clip_exclude_strokes;
   ref.clip_show = source.clip_show;
+  ref.patch_shape = source.patch_shape;
   for (const Layer &child : source.children) {
     ref.children.push_back(reference_of(doc, child));
     /* What is hidden in the group is in its copy too. */
@@ -1643,6 +1865,15 @@ bool document_remove_layer(Document &doc, uint64_t id)
   Layer *parent = layer_parent(doc, id);
   const uint64_t parent_id = parent ? parent->id : 0;
   container->erase(container->begin() + index);
+  /* A patch goes with either of its layers, and its shape with it. */
+  std::vector<uint64_t> shapes;
+  std::erase_if(doc.joint_patches, [&](const JointPatch &p) {
+    const bool went = std::any_of(gone.begin(), gone.end(), [&](uint64_t g) { return g == p.a || g == p.b; });
+    if (went) {
+      shapes.push_back(p.shape);
+    }
+    return went;
+  });
   /* References to the removed layers keep showing what they showed, as ordinary layers. */
   unlink_references_tree(doc, removed);
 
@@ -1655,7 +1886,36 @@ bool document_remove_layer(Document &doc, uint64_t id)
       doc.active_layer = parent_id;
     }
   }
+  for (const uint64_t shape : shapes) {
+    document_remove_patch_shape(doc, shape);
+  }
   return true;
+}
+
+void document_remove_patch_shape(Document &doc, uint64_t id)
+{
+  const Layer *shape = id != 0 ? layer_find(std::as_const(doc), id) : nullptr;
+  if (shape && shape->patch_shape &&
+      std::none_of(doc.joint_patches.begin(), doc.joint_patches.end(), [&](const JointPatch &p) { return p.shape == id; }))
+  {
+    const uint64_t active = doc.active_layer;
+    /* Its live copies go too, but for one that is a patch's own by now. */
+    std::vector<uint64_t> copies;
+    for (const Layer *l : document_layers_flat(std::as_const(doc))) {
+      if (l->reference_source == id && std::none_of(doc.joint_patches.begin(), doc.joint_patches.end(),
+                                                    [&](const JointPatch &p) { return p.shape == l->id; }))
+      {
+        copies.push_back(l->id);
+      }
+    }
+    for (const uint64_t copy : copies) {
+      document_remove_layer(doc, copy);
+    }
+    document_remove_layer(doc, id);
+    if (layer_find(std::as_const(doc), active)) {
+      doc.active_layer = active;
+    }
+  }
 }
 
 bool document_move_layer(Document &doc, uint64_t id, int direction)

@@ -14,6 +14,7 @@
 
 #include "anim/bevel.hh"
 #include "anim/draw_order.hh"
+#include "anim/joint_patch.hh"
 #include "anim/merge.hh"
 #include "anim/shape_tree.hh"
 #include "anim/subdivide.hh"
@@ -40,16 +41,26 @@ struct Deformer {
   std::vector<BonePose> poses;
   /* Layer space <-> bone layer space. */
   Transform2D to_armature, from_armature;
-  /* Parent Bone moving the points (Deform: Points): every point all this bone's, whatever its
+  /* Parent Bone moving the points (Deform: Curve): every point all this bone's, whatever its
    * weights. */
   uint64_t whole_bone = 0;
-  /* Deform: Curve (bendy bones): the Parent Bone's curve, or its chain's, as it rests and now (bone layer space); each
-   * point goes where its place on the rest line goes (`curve_from` Head or Tail: as far from that end). */
+  /* Where it bends (layer_curve_chain): the Parent Bone's curve, or its chain's, as it rests and now (bone layer
+   * space), and how its stretch is shared out; each point goes where its place on the rest line goes. */
   BoneCurveLine curve_rest, curve_now;
-  BoneAttach curve_from = BoneAttach::Body;
+  BoneCurveFit curve_fit;
 };
 
 }  // namespace
+
+/* The curve the bones bend the drawing along, by the deformer's poses (`by`: whose Parent Bone it is). */
+static void deformer_curve(Deformer &r, const Layer &by, bool setup_frame)
+{
+  if (const std::vector<size_t> chain = layer_curve_chain(*r.armature, by); !chain.empty()) {
+    r.curve_rest = bone_curve_line(*r.armature, r.poses, chain, true, setup_frame);
+    r.curve_now = bone_curve_line(*r.armature, r.poses, chain, false, setup_frame);
+    r.curve_fit = bone_curve_fit(r.curve_rest, r.curve_now, by.parent_bone_head, by.parent_bone_tail);
+  }
+}
 
 static bool deformer_init(const Document &doc, const Layer &layer, Deformer &r)
 {
@@ -67,16 +78,11 @@ static bool deformer_init(const Document &doc, const Layer &layer, Deformer &r)
   r.to_armature = layer_relative_transform(doc, r.armature->id, layer.id);
   r.from_armature = r.to_armature.inverted();
   r.whole_bone = by.points_follow_bone() ? by.parent_bone : 0;
-  r.curve_from = by.end_curve() ? by.parent_bone_attach : BoneAttach::Body;
-  if (const std::vector<size_t> chain = layer_curve_chain(*r.armature, by); !chain.empty()) {
-    const bool setup_frame = doc.frame_current == 0;
-    r.curve_rest = bone_curve_line(*r.armature, r.poses, chain, true, setup_frame);
-    r.curve_now = bone_curve_line(*r.armature, r.poses, chain, false, setup_frame);
-  }
+  deformer_curve(r, by, doc.frame_current == 0);
   return true;
 }
 
-/* Whether bones bend the layer's points: not a text's, which a group bending the drawings in it (Deform: Points or Curve)
+/* Whether bones bend the layer's points: not a text's, which a group bending the drawings in it (Deform: Curve)
  * carries whole. */
 static bool bones_bend_points(const Document &doc, const Layer &layer)
 {
@@ -263,7 +269,7 @@ static Transform2D skin_preserve_volume(const Deformer &d, const std::vector<Bon
 static Transform2D point_skin(const Deformer &d, const MeshPoint &p)
 {
   if (!d.curve_rest.empty() && !d.curve_now.empty()) {
-    return d.from_armature * bone_curve_line_skin(d.curve_rest, d.curve_now, d.to_armature.apply(p.pos), d.curve_from) *
+    return d.from_armature * bone_curve_line_skin(d.curve_rest, d.curve_now, d.curve_fit, d.to_armature.apply(p.pos)) *
            d.to_armature;
   }
   const std::vector<BoneWeight> weights = point_weights(d, p);
@@ -693,12 +699,14 @@ Transform2D layer_group_deform_at(const Document &doc, const Layer &layer, float
 
 VectorDrawing layer_evaluated_drawing(const Document &doc, const Layer &layer, bool render, Transform2D *r_rigid)
 {
-  if (doc.rests(layer.id)) {
-    if (const Layer *rest = layer_find(*doc.rest_from, layer.id)) {
-      return stack_evaluated(*doc.rest_from, *rest, render, r_rigid, nullptr);
-    }
+  const Layer *rest = doc.rests(layer.id) ? layer_find(*doc.rest_from, layer.id) : nullptr;
+  VectorDrawing drawing = rest ? stack_evaluated(*doc.rest_from, *rest, render, r_rigid, nullptr) :
+                                 stack_evaluated(doc, layer, render, r_rigid, nullptr);
+  /* A Joint Patch cuts a line along its curve: one an Envelope Deform bent by its edges has none to cut. */
+  if (joint_patched(doc, layer, render)) {
+    drawing_line_edges_drop(drawing);
   }
-  return stack_evaluated(doc, layer, render, r_rigid, nullptr);
+  return drawing;
 }
 
 VectorDrawing layer_evaluated_drawing_posed(const Document &doc, const Layer &layer, bool render, Transform2D *r_rigid)
@@ -988,7 +996,7 @@ static bool layer_bone_curve_bent(const Document &doc, const Layer &layer)
     return false;
   }
   const Layer &by = layer_bone_binder(doc, layer);
-  return by.followed_bone() == 0 && !layer_curve_chain(*armature, by).empty();
+  return !layer_curve_chain(*armature, by).empty();
 }
 
 bool layer_is_deformed(const Document &doc, const Layer &layer)
@@ -1040,6 +1048,12 @@ void layer_points_settle(const Document &doc, Layer &layer, const std::vector<Po
    * leaves the point where it began, however far the mouse goes: the ring finds the way on, as near as the fold lets it. */
   std::vector<float> ring(targets.size());
   std::vector<bool> failed(targets.size(), false);
+  /* Found on the ring: the next step goes on from there. */
+  std::vector<bool> found(targets.size(), false);
+  /* From a place that showed farther off, where one more step by the stretch there goes: well beside a bone widening along
+   * its length a step can be right along the bone and far off across it, which the next puts right. Tried beside the step
+   * taken back, and taken only when it is well nearer. */
+  std::vector<std::optional<float2>> onward(targets.size());
   for (size_t i = 0; i < targets.size(); i++) {
     ring[i] = std::max(targets[i].moved, STRETCH_STEP);
   }
@@ -1048,15 +1062,15 @@ void layer_points_settle(const Document &doc, Layer &layer, const std::vector<Po
   std::vector<size_t> first(targets.size());
   /* A few steps settle most. Where the cell is squeezed more and more on the way each step only gets part of the way
    * there, or the ring has to grow small before it finds the way on, so there are 16, and more, four at a time, while any
-   * point still gets a good part nearer in four: a point held by a fold gets no nearer, and stops them. */
-  constexpr int passes_most = 32;
+   * point still gets a tenth nearer in four: a point held by a fold gets no nearer, and stops them. */
+  constexpr int passes_most = 48;
   int passes = 16;
   std::vector<float> off_before = best_off;
   for (int pass = 0; pass < passes; pass++) {
     if (pass > 0 && pass % 4 == 3) {
       if (pass + 1 == passes && passes < passes_most) {
         for (size_t i = 0; i < targets.size(); i++) {
-          if (!settled[i] && best_off[i] < 0.75f * off_before[i]) {
+          if (!settled[i] && best_off[i] < 0.9f * off_before[i]) {
             passes += 4;
             break;
           }
@@ -1084,6 +1098,9 @@ void layer_points_settle(const Document &doc, Layer &layer, const std::vector<Po
           places.push_back({t.point, best[i] + float2(std::cos(a), std::sin(a)) * ring[i]});
         }
       }
+      if (onward[i]) {
+        places.push_back({t.point, *onward[i]});
+      }
     }
     const std::vector<float2> shown = layer_places_shown(doc, layer, places);
     bool done = true;
@@ -1104,10 +1121,42 @@ void layer_points_settle(const Document &doc, Layer &layer, const std::vector<Po
       const float2 off = t.at - shown[at];
       const bool ringed = failed[i];
       failed[i] = false;
-      if (length(off) >= best_off[i]) {
-        const bool reach = t.has_from && t.reach > 0.0f;
-        const float2 origin = reach ? t.from : from[i];
-        const float most = reach ? t.reach : t.moved * 12.0f;
+      const bool reach = t.has_from && t.reach > 0.0f;
+      const float2 origin = reach ? t.from : from[i];
+      const float most = reach ? t.reach : t.moved * 12.0f;
+      /* A step from there back through the stretch there, damped (Levenberg's): where the deform squashes the place nearly
+       * flat the plain inverse would go far for little, and the stretch says nothing true that far away. */
+      const auto stepped = [&] {
+        const float2 x = (shown[at + 1] - shown[at]) / STRETCH_STEP, y = (shown[at + 2] - shown[at]) / STRETCH_STEP;
+        const float xx = dot(x, x), xy = dot(x, y), yy = dot(y, y);
+        const float big = 0.5f * (xx + yy) + std::sqrt(0.25f * (xx - yy) * (xx - yy) + xy * xy);
+        const float damp = big * 0.0025f;
+        const float m00 = xx + damp, m11 = yy + damp, det = m00 * m11 - xy * xy;
+        float2 step;
+        if (det > 1e-20f && big > 1e-12f) {
+          const float gx = dot(x, off), gy = dot(y, off);
+          step = float2((m11 * gx - xy * gy) / det, (m00 * gy - xy * gx) / det);
+        }
+        else {
+          step = t.unskin.apply_vector(off);
+        }
+        const float2 next = stored + step;
+        const float went = length(next - origin);
+        return went > most && went > 0.0f ? origin + (next - origin) * (most / went) : next;
+      };
+      const size_t onward_at = base + 6 + (ringed ? size_t(ring_count) : 0);
+      const bool on = onward[i] && length(t.at - shown[onward_at]) < 0.8f * std::min(best_off[i], length(off));
+      onward[i].reset();
+      if (on) {
+        stored = best[i] = places[onward_at].at;
+        best_off[i] = length(t.at - shown[onward_at]);
+        found[i] = true;
+        done = false;
+        continue;
+      }
+      const bool there = found[i];
+      found[i] = false;
+      if (length(off) >= best_off[i] && !there) {
         size_t nearest = 0;
         float nearest_off = best_off[i];
         for (size_t k = 0; ringed && k < size_t(ring_count); k++) {
@@ -1123,6 +1172,7 @@ void layer_points_settle(const Document &doc, Layer &layer, const std::vector<Po
           best[i] = places[nearest].at;
           best_off[i] = nearest_off;
           stored = best[i];
+          found[i] = true;
           if (nearest_off <= std::max(1e-6f, 1e-5f * length(t.at))) {
             settled[i] = true;
             continue;
@@ -1136,6 +1186,9 @@ void layer_points_settle(const Document &doc, Layer &layer, const std::vector<Po
           ring[i] *= 0.5f;
         }
         failed[i] = true;
+        if (length(off) > best_off[i]) {
+          onward[i] = stepped();
+        }
         stored = pass + 1 < passes ? best[i] + (stored - best[i]) * 0.5f : best[i];
         done = false;
         continue;
@@ -1147,29 +1200,7 @@ void layer_points_settle(const Document &doc, Layer &layer, const std::vector<Po
         continue;
       }
       done = false;
-      /* The step back through the stretch here, damped (Levenberg's): where the deform squashes the place nearly flat
-       * the plain inverse would go far for little, and the stretch says nothing true that far away. */
-      const float2 x = (shown[at + 1] - shown[at]) / STRETCH_STEP, y = (shown[at + 2] - shown[at]) / STRETCH_STEP;
-      const float xx = dot(x, x), xy = dot(x, y), yy = dot(y, y);
-      const float big = 0.5f * (xx + yy) + std::sqrt(0.25f * (xx - yy) * (xx - yy) + xy * xy);
-      const float damp = big * 0.0025f;
-      const float m00 = xx + damp, m11 = yy + damp, det = m00 * m11 - xy * xy;
-      float2 step;
-      if (det > 1e-20f && big > 1e-12f) {
-        const float gx = dot(x, off), gy = dot(y, off);
-        step = float2((m11 * gx - xy * gy) / det, (m00 * gy - xy * gx) / det);
-      }
-      else {
-        step = t.unskin.apply_vector(off);
-      }
-      float2 next = stored + step;
-      const bool reach = t.has_from && t.reach > 0.0f;
-      const float2 origin = reach ? t.from : from[i];
-      const float went = length(next - origin), most = reach ? t.reach : t.moved * 12.0f;
-      if (went > most && went > 0.0f) {
-        next = origin + (next - origin) * (most / went);
-      }
-      stored = next;
+      stored = stepped();
     }
     if (done) {
       break;
@@ -1401,6 +1432,276 @@ static void handles_settle_bent(const Document &doc, Layer &layer, const std::ve
   }
 }
 
+std::vector<SegmentShown> layer_segments_shown(const Document &doc, Layer &layer)
+{
+  /* Without its shapes, so nothing joins or cuts the outlines (Boolean, sub shapes): the curves alone. */
+  std::vector<Shape> shapes;
+  std::swap(shapes, layer.drawing.shapes);
+  const VectorDrawing shown = layer_evaluated_drawing(doc, layer, false);
+  std::swap(shapes, layer.drawing.shapes);
+  constexpr int steps = 12, places = 9;
+  std::vector<SegmentShown> r;
+  const std::vector<Curve> &curves = layer.drawing.curves;
+  for (size_t c = 0; c < curves.size() && c < shown.curves.size(); c++) {
+    const Curve &stored = curves[c], &curve = shown.curves[c];
+    const int n = int(stored.points.size()), m = int(curve.points.size());
+    /* Where each stored point is in the curve shown: in the same order, with what the stack added between them. */
+    std::vector<int> at;
+    for (int j = 0; j < m && int(at.size()) < n; j++) {
+      if (curve.points[size_t(j)].point == stored.points[at.size()].point) {
+        at.push_back(j);
+      }
+    }
+    if (n < 2 || int(at.size()) < n || curve.closed != stored.closed) {
+      continue;
+    }
+    for (int k = 0; k < (stored.closed ? n : n - 1); k++) {
+      const int from = at[size_t(k)], to = k + 1 < n ? at[size_t(k + 1)] : at[0] + m;
+      std::vector<float2> line;
+      std::vector<float> along;
+      for (int j = from; j < to; j++) {
+        const int a = j % m, b = (j + 1) % m;
+        const float2 p0 = shown.points[size_t(curve.points[size_t(a)].point)].pos;
+        const float2 p3 = shown.points[size_t(curve.points[size_t(b)].point)].pos;
+        const float2 p1 = curve_handle(shown, curve, a, false), p2 = curve_handle(shown, curve, b, true);
+        for (int i = line.empty() ? 0 : 1; i <= steps; i++) {
+          const float t = float(i) / float(steps), u = 1.0f - t;
+          const float2 p = p0 * (u * u * u) + p1 * (3.0f * u * u * t) + p2 * (3.0f * u * t * t) + p3 * (t * t * t);
+          along.push_back(line.empty() ? 0.0f : along.back() + length(p - line.back()));
+          line.push_back(p);
+        }
+      }
+      SegmentShown segment;
+      segment.curve = int(c);
+      segment.index = k;
+      segment.length = along.back();
+      size_t i = 0;
+      for (int q = 1; q <= places; q++) {
+        const float want = along.back() * float(q) / float(places + 1);
+        while (i + 2 < along.size() && along[i + 1] < want) {
+          i++;
+        }
+        const float part = along[i + 1] - along[i];
+        segment.at.push_back(line[i] + (line[i + 1] - line[i]) * (part > 0.0f ? (want - along[i]) / part : 0.0f));
+      }
+      r.push_back(std::move(segment));
+    }
+  }
+  return r;
+}
+
+/* layer_segments_settle for the segments off by more than `fine` of their length. `turn`: at smooth points too, handles
+ * may turn. */
+static void segments_fit(const Document &doc, Layer &layer, const std::vector<SegmentShown> &targets, float fine, bool turn)
+{
+  VectorDrawing &drawing = layer.drawing;
+  /* A segment's handles, and the ways they may move: along itself (`ways` 1), or both ways. */
+  struct Handle {
+    float2 *stored = nullptr;
+    float2 way;
+    int ways = 0;
+    float2 start;
+  };
+  struct Fit {
+    const SegmentShown *to = nullptr;
+    Handle handles[2];
+    /* What a small move of each of the four values does to the places. */
+    std::vector<float2> by[4];
+    float x[4] = {}, best_x[4] = {};
+    std::vector<float2> off;
+    float error = std::numeric_limits<float>::infinity();
+    float chord = 0.0f;
+    bool on = false;
+  };
+  std::vector<Fit> fits;
+  for (const SegmentShown &t : targets) {
+    if (t.curve < 0 || t.curve >= int(drawing.curves.size()) || t.length <= 1e-6f) {
+      continue;
+    }
+    Curve &curve = drawing.curves[size_t(t.curve)];
+    const int n = int(curve.points.size());
+    if (t.index < 0 || t.index >= (curve.closed ? n : n - 1)) {
+      continue;
+    }
+    const auto handle_of = [&](int k, bool in) {
+      Handle h;
+      CurvePoint &cp = curve.points[size_t(k)];
+      if (!cp.handles_set) {
+        return h;
+      }
+      h.stored = in ? &cp.handle_in : &cp.handle_out;
+      h.start = *h.stored;
+      const float2 other = in ? cp.handle_out : cp.handle_in;
+      const float mine = length(h.start), theirs = length(other);
+      const bool end = !curve.closed && (k == 0 || k == n - 1);
+      const bool smooth = !end && mine > 1e-7f && theirs > 1e-7f && dot(h.start, other) < -0.998f * mine * theirs;
+      h.ways = !turn && (smooth || (cp.aligned && !end)) ? (mine > 1e-7f ? 1 : 0) : 2;
+      h.way = mine > 1e-7f ? h.start / mine : float2(1.0f, 0.0f);
+      return h;
+    };
+    Fit fit;
+    fit.to = &t;
+    fit.handles[0] = handle_of(t.index, false);
+    fit.handles[1] = handle_of((t.index + 1) % n, true);
+    fit.chord = length(drawing.points[size_t(curve.points[size_t((t.index + 1) % n)].point)].pos -
+                       drawing.points[size_t(curve.points[size_t(t.index)].point)].pos);
+    if (fit.handles[0].stored && fit.handles[1].stored && fit.chord > 1e-6f) {
+      fits.push_back(std::move(fit));
+    }
+  }
+  const auto place = [](Fit &fit, const float x[4]) {
+    for (int h = 0; h < 2; h++) {
+      Handle &handle = fit.handles[h];
+      const float2 way = handle.way;
+      const float a = x[h * 2], b = handle.ways == 2 ? x[h * 2 + 1] : 0.0f;
+      *handle.stored = handle.ways == 0 ? handle.start : handle.start + way * a + float2(-way.y, way.x) * b;
+    }
+  };
+  /* Where the places are off (across the line counts whole, along it little: the line is the same line). */
+  const auto measured = [&](std::vector<std::vector<float2>> &r_at) {
+    const std::vector<SegmentShown> now = layer_segments_shown(doc, layer);
+    std::map<std::pair<int, int>, const SegmentShown *> by;
+    for (const SegmentShown &s : now) {
+      by[{s.curve, s.index}] = &s;
+    }
+    r_at.assign(fits.size(), {});
+    for (size_t f = 0; f < fits.size(); f++) {
+      const std::vector<float2> &to = fits[f].to->at;
+      const auto it = by.find({fits[f].to->curve, fits[f].to->index});
+      if (it == by.end() || it->second->at.size() != to.size() || to.size() < 3) {
+        continue;
+      }
+      for (size_t i = 0; i < to.size(); i++) {
+        const float2 d = to[std::min(i + 1, to.size() - 1)] - to[i == 0 ? 0 : i - 1];
+        const float len = length(d);
+        const float2 along = len > 1e-9f ? d / len : float2(1.0f, 0.0f), off = it->second->at[i] - to[i];
+        r_at[f].push_back({dot(off, along) * 0.2f, dot(off, float2(-along.y, along.x))});
+      }
+    }
+  };
+  const auto error_of = [](const std::vector<float2> &off) {
+    float e = 0.0f;
+    for (const float2 &o : off) {
+      e += dot(o, o);
+    }
+    return e;
+  };
+  std::vector<std::vector<float2>> now;
+  measured(now);
+  bool any = false;
+  for (size_t f = 0; f < fits.size(); f++) {
+    Fit &fit = fits[f];
+    fit.off = now[f];
+    fit.error = error_of(fit.off);
+    const float most = fit.to->length * fine;
+    fit.on = !fit.off.empty() && fit.error > most * most * float(fit.off.size());
+    any = any || fit.on;
+  }
+  if (!any) {
+    return;
+  }
+  /* A segment is changed by its own handles alone, so one try moves a value of every segment at once. */
+  for (int v = 0; v < 4; v++) {
+    for (Fit &fit : fits) {
+      if (fit.on && v % 2 < fit.handles[v / 2].ways) {
+        float x[4] = {};
+        x[v] = fit.chord * 0.02f;
+        place(fit, x);
+      }
+    }
+    measured(now);
+    for (size_t f = 0; f < fits.size(); f++) {
+      Fit &fit = fits[f];
+      if (fit.on && v % 2 < fit.handles[v / 2].ways && now[f].size() == fit.off.size()) {
+        for (size_t i = 0; i < fit.off.size(); i++) {
+          fit.by[v].push_back((now[f][i] - fit.off[i]) / (fit.chord * 0.02f));
+        }
+      }
+      place(fit, fit.best_x);
+    }
+  }
+  /* The best move by those (least squares, damped), from the nearest place yet; one that ends farther off is tried
+   * again at half its size. */
+  std::vector<float> share(fits.size(), 1.0f);
+  for (int pass = 0; pass < 6; pass++) {
+    for (size_t f = 0; f < fits.size(); f++) {
+      Fit &fit = fits[f];
+      if (!fit.on) {
+        continue;
+      }
+      double m[4][5] = {};
+      double most = 0.0;
+      for (int a = 0; a < 4; a++) {
+        for (size_t i = 0; i < fit.by[a].size(); i++) {
+          for (int b = 0; b < 4; b++) {
+            m[a][b] += fit.by[b].empty() ? 0.0 : double(dot(fit.by[a][i], fit.by[b][i]));
+          }
+          m[a][4] -= double(dot(fit.by[a][i], fit.off[i]));
+        }
+        most = std::max(most, m[a][a]);
+      }
+      for (int a = 0; a < 4; a++) {
+        m[a][a] += most * 1e-3 + 1e-12;
+      }
+      for (int a = 0; a < 4; a++) {
+        /* (Positive definite: no row needs swapping.) */
+        for (int b = 0; b < 4; b++) {
+          const double k = b == a ? 0.0 : m[b][a] / m[a][a];
+          for (int i = a; b != a && i < 5; i++) {
+            m[b][i] -= k * m[a][i];
+          }
+        }
+      }
+      for (int a = 0; a < 4; a++) {
+        const float step = std::clamp(float(m[a][4] / m[a][a]), -0.3f * fit.chord, 0.3f * fit.chord);
+        fit.x[a] = fit.best_x[a] + step * share[f];
+        const Handle &h = fit.handles[a / 2];
+        if (a % 2 == 0 && h.ways == 1) {
+          /* Never turned round, nor shortened to nothing. */
+          fit.x[a] = std::max(fit.x[a], -0.9f * length(h.start));
+        }
+      }
+      place(fit, fit.x);
+    }
+    measured(now);
+    any = false;
+    for (size_t f = 0; f < fits.size(); f++) {
+      Fit &fit = fits[f];
+      if (!fit.on) {
+        continue;
+      }
+      const float error = now[f].size() == fit.off.size() ? error_of(now[f]) : std::numeric_limits<float>::infinity();
+      if (error < fit.error) {
+        /* Done once a step hardly helps. */
+        fit.on = error < 0.9f * fit.error;
+        fit.error = error;
+        fit.off = now[f];
+        std::copy(std::begin(fit.x), std::end(fit.x), std::begin(fit.best_x));
+      }
+      else {
+        share[f] *= 0.5f;
+      }
+      any = any || fit.on;
+      place(fit, fit.best_x);
+    }
+    if (!any) {
+      break;
+    }
+  }
+}
+
+void layer_segments_settle(const Document &doc, Layer &layer, const std::vector<SegmentShown> &targets)
+{
+  if (doc.frame_current == 0 || targets.empty() || !edited_deformed(doc, layer)) {
+    return;
+  }
+  /* (Off by less than a two thousandth of its length shows nowhere.) */
+  segments_fit(doc, layer, targets, 5e-4f, false);
+  /* Where the deform bends sharply by a smooth point (a cell's edge, a squeezed fold) its line shows smooth only by
+   * handles turned a little out of line. */
+  segments_fit(doc, layer, targets, 1e-3f, true);
+}
+
 void layer_handles_settle(const Document &doc, Layer &layer, const std::vector<HandleTarget> &targets)
 {
   if (doc.frame_current == 0 || targets.empty() || !edited_deformed(doc, layer)) {
@@ -1556,10 +1857,7 @@ std::vector<Transform2D> layer_point_skins_posed(const Document &doc, const Laye
   if (!layer.is_reference() && deformer_on(doc, layer, d)) {
     d.poses = poses;
     /* A curve bend by these poses, not the frame's: both lines with the curves' rest shapes. */
-    if (const std::vector<size_t> chain = layer_curve_chain(*d.armature, layer_bone_binder(doc, layer)); !chain.empty()) {
-      d.curve_rest = bone_curve_line(*d.armature, d.poses, chain, true, true);
-      d.curve_now = bone_curve_line(*d.armature, d.poses, chain, false, true);
-    }
+    deformer_curve(d, layer_bone_binder(doc, layer), true);
     for (size_t i = 0; i < drawing.points.size(); i++) {
       skins[i] = point_skin(d, drawing.points[i]);
     }

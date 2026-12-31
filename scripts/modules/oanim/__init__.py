@@ -591,7 +591,8 @@ class _Layer:
         or a bone's name); Copy Location, Copy Rotation and Copy Scale's target_space and owner_space (WORLD,
         LOCAL_WITH_PARENT, LOCAL), use_x, use_y, invert_x, invert_y, invert, mix_mode (REPLACE, ADD), use_offset,
         use_add, power, use_make_uniform, head_tail and follow_move (True: LOCAL for both with use_offset, as
-        the old Copy Position's Its Move); weight, wind_catch, own_gravity (with
+        the old Copy Position's Its Move); a Dynamics' weight, wind_catch, target (its Push Bone, "" for none),
+        push_position and push_rotation (how many times over it feels that bone's own moves and turns), own_gravity (with
         gravity), own_wind (with wind, wind_direction (radians), wind_gusts, wind_gust_speed,
         wind_turbulence), own_forces (both own_gravity and own_wind), angle_spring / position_spring /
         scale_spring (dicts of enabled, settle_speed, bounce, inertia, stretch, use_limit
@@ -662,15 +663,26 @@ class _Layer:
     @property
     def parent_bone_deform(self):
         """What Parent Bone moves: "LAYER" (the layer as a whole, lines and stamps squashing with the
-        bone), "POINTS" (its points; lines keep their width) or "CURVE" (its points bent along the bone's curve); on a
-        group, every drawing inside. Attached to the bone's head or tail: "RIGID" (moved as a whole there) or "CURVE"
-        (bent along the curve from that end, never stretched). Set with layer.parent_bone_set(deform=)."""
+        bone) or "CURVE" (its points, bent along the bone's curve where it is bendy; lines keep their width); on a
+        group, every drawing inside. Set with layer.parent_bone_set(deform=)."""
         return _oanim.layer_parent_bone_deform(self._id)
 
     @property
+    def parent_bone_head(self):
+        """How much of its Parent Bone's length (or its chain's), from the head, keeps the drawing's size as the bone
+        stretches (0 to 1); the part between it and parent_bone_tail takes the stretch. For Deform "CURVE". Set with
+        layer.parent_bone_set(head=)."""
+        return _oanim.layer_parent_bone_ends(self._id)[0]
+
+    @property
+    def parent_bone_tail(self):
+        """As parent_bone_head, from the bone's tail. Set with layer.parent_bone_set(tail=)."""
+        return _oanim.layer_parent_bone_ends(self._id)[1]
+
+    @property
     def parent_bone_attached_to(self):
-        """What of its Parent Bone it follows: "BODY" (the bone's whole move, as Deform says), "HEAD" or "TAIL" (only
-        where that end goes: moved as a whole there, never squashed). Set with layer.parent_bone_set(attached_to=)."""
+        """What of its Parent Bone it follows: "BODY" (the bone's whole move), "HEAD" or "TAIL" (only
+        where that end goes: moved as a whole there, never squashed; Deform "LAYER"). Set with layer.parent_bone_set(attached_to=)."""
         return _oanim.layer_parent_bone_attach(self._id)[0]
 
     @property
@@ -736,7 +748,9 @@ class _Layer:
         STANDARD, but where two places are about as near a point it follows both, blended, so the drawing never tears.
         Curve Deform's Envelope is always STANDARD (its envelope_method is kept, as the deforms share their settings,
         for a Change Type to Cage Deform); it reaches every point, however far off. Curve Deform's curve_method: "SMOOTH" (the
-        nearest places blended, far points following the line smoothed) or "ENVELOPE" (always Standard). Envelope Deform was a modifier of its own until 2026-11-03: "ENVELOPE_DEFORM" (adding one, or as
+        nearest places blended, far points following the line smoothed) or "ENVELOPE" (always Standard), with even_spacing (True: between two of the curve's points the
+        drawing is spread by distance along the curve, so handle length slides nothing along it; new Curve Deforms
+        start with it, older files without). Envelope Deform was a modifier of its own until 2026-11-03: "ENVELOPE_DEFORM" (adding one, or as
         type=) gives the Curve or Cage Deform, by its shape, with Envelope."""
         return _oanim.layer_modifiers(self._id)
 
@@ -1196,6 +1210,17 @@ class _Data:
         "line_width", "brush"}]. Change them with oanim.ops.material.new / assign / unlink / rename /
         remove / remove_unused; a linked shape's set_shape_style changes its material."""
         return [dict(m) for m in _oanim.materials()]
+
+    @property
+    def joint_patches(self):
+        """Pairs of overlapping layers drawn as one shape: [{"id", "layers" (two names), "front" (the one drawn on
+        top, whose line makes the crease), "length" (0-1, how long the crease is), "side" (0-1: 0 the left corner's alone, 1
+        the right one's, 0.5 both the same), "ends" (BRUSH, FLAT), "crease" (WHEN_BENT: none on frame 0, growing as they bend;
+        ALWAYS: on from the corners between them; SHAPE: joined only inside "shape", a layer's name), "enabled" (in the
+        viewport), "render", "creases" (now, from the corner to the end: lists of (x, y) in document space), "widths" (how much
+        of its width the line has at each)}]. Change them with oanim.ops.mask.joint_add / joint_set / joint_remove; Length and
+        Side are keyed with oanim.ops.anim.keyframe_toggle(layer=<the first layer>, paths="joint_patches[<id>].side")."""
+        return [dict(p) for p in _oanim.joint_patches()]
 
     @property
     def drivers(self):

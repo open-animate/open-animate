@@ -11,6 +11,7 @@
 
 #include "anim/draw_order.hh"
 #include "anim/frame_by_frame.hh"
+#include "anim/joint_patch.hh"
 #include "core/log.hh"
 #include "data/document.hh"
 #include "ops/edit_ops.hh"
@@ -211,28 +212,80 @@ static bool mask_step_args(Context &C, MaskStep *m, bool first)
   return true;
 }
 
-/* Settings only a Shape Mask has (an Alpha Mask takes each layer as it is drawn, with no Cut): one given for an Alpha
- * Mask is refused, as Convert To drops them. False (reported) when `kind` is Alpha and one is given. */
+/* Settings only a Shape Mask has (an Alpha Mask's Fills always end at their lines' inner edge, and it has no Cut): one
+ * given for an Alpha Mask is refused, as Convert To drops them. False (reported) when `kind` is Alpha and one is given. */
 static bool mask_kind_takes_args(Context &C, MaskKind kind)
 {
   if (kind != MaskKind::Alpha) {
     return true;
   }
-  static const char *const SHAPE_ONLY[] = {"grow",   "expand", "fills_only", "strokes_only", "filled",    "inside_stroke",
-                                           "line",   "use",    "shape",      "extend",       "cuts",      "lines_only",
-                                           "end_lines", "ends", "reach"};
+  static const char *const SHAPE_ONLY[] = {"inside_stroke", "line",      "extend", "cuts",
+                                           "lines_only",    "end_lines", "ends",   "reach"};
   for (const char *name : SHAPE_ONLY) {
     if (op_has_arg(C, name)) {
-      report(ReportType::Error, std::string("An Alpha Mask uses each layer as it is drawn: ") + name +
-                                    "= is a Shape Mask's");
+      report(ReportType::Error, std::string("An Alpha Mask has no ") + name + "=: it is a Shape Mask's");
       return false;
     }
   }
   return true;
 }
 
+/* A Clip to Layers card's areas are masked with one way, `under` the layers' lines or over them; an Alpha Mask's as the
+ * layers are drawn. */
+static void mask_clip_step_set(const LayerMask &card, bool under, MaskStep *step)
+{
+  step->fills_only = step->under = under && card.kind == MaskKind::Shape;
+  step->strokes_only = step->inside_stroke = step->filled = false;
+}
+
+/* `card` as a Clip to Layers: a plain list of the layers it adds, all under their lines (where it stopped at any of the
+ * lines) or all over them. True when it had more to it, which goes. */
+static bool mask_card_make_clip(LayerMask &card)
+{
+  bool under = false, more = card.cuts != MaskCuts::All || card.end_lines;
+  std::vector<uint64_t> ids;
+  const auto take = [&](auto &&self, const MaskStep &s) -> void {
+    if (s.muted || s.mode != MaskMode::Add) {
+      more = true;
+      return;
+    }
+    more |= s.grow != 0.0f || s.strokes_only || s.filled || s.inside_stroke || s.fills_only != s.under ||
+            s.extend != MaskExtend::None || (s.combine != MaskCombine::Union && s.layers.size() > 1);
+    under |= s.fills_only;
+    for (const uint64_t id : s.layers) {
+      if (std::find(ids.begin(), ids.end(), id) == ids.end()) {
+        ids.push_back(id);
+      }
+      /* (A Difference is on its first layer.) */
+      if (s.combine == MaskCombine::Difference) {
+        break;
+      }
+    }
+    for (const MaskStep &child : s.children) {
+      self(self, child);
+    }
+  };
+  for (const MaskStep &s : card.steps) {
+    take(take, s);
+  }
+  card.steps.clear();
+  for (const uint64_t id : ids) {
+    MaskStep step;
+    step.mode = MaskMode::Add;
+    step.layers = {id};
+    step.hidden_masks = false;
+    mask_clip_step_set(card, under, &step);
+    card.steps.push_back(std::move(step));
+  }
+  card.cuts = MaskCuts::All;
+  card.end_lines = card.end_lines_flat = false;
+  card.line_reach = 0.0f;
+  card.line_reach_keys = Channel<float>::by_hand();
+  return more;
+}
+
 /* A card's settings: name=, start= (EVERYTHING or NOTHING), cuts= (ALL, FILLS, LINES; lines_only=1 as
- * before), end_lines=, ends= (BRUSH or FLAT), reach=, enabled=, render=, toggle=1. */
+ * before), end_lines=, ends= (BRUSH or FLAT), reach=, follow_order=, enabled=, render=, toggle=1. */
 static bool mask_card_args(Context &C, LayerMask *m)
 {
   if (op_has_arg(C, "name")) {
@@ -267,6 +320,16 @@ static bool mask_card_args(Context &C, LayerMask *m)
     }
     m->line_reach = std::clamp(reach, -2.0f, 2.0f);
   }
+  if (op_has_arg(C, "follow_order")) {
+    m->follow_order = op_arg_bool(C, "follow_order");
+    if (m->follow_order && !m->steps.empty() && !mask_card_can_follow(*m)) {
+      report(ReportType::Warning, "Clip to Layers is for a mask that starts from Hide All and adds layers to it");
+      return false;
+    }
+    if (m->follow_order && mask_card_make_clip(*m)) {
+      report(ReportType::Info, "Clip to Layers keeps only the layers it adds: the mask's other settings were dropped");
+    }
+  }
   if (op_has_arg(C, "enabled")) {
     m->enabled = op_arg_bool(C, "enabled");
   }
@@ -277,6 +340,20 @@ static bool mask_card_args(Context &C, LayerMask *m)
     m->enabled = !m->enabled;
   }
   return true;
+}
+
+/* The rows a key over masking area `row` works on: the picked ones when it is one of them. A Clip to Layers card shows none
+ * picked, so those picked before it became one don't count. */
+static std::vector<int> mask_rows_hovered(Context &C, int row)
+{
+  const WindowManager::MaskAreaHover &hover = C.wm->mask_area_hover;
+  const std::vector<int> &picked = C.wm->mask_area_rows;
+  const Layer *layer = layer_find(std::as_const(*C.document), hover.layer);
+  const bool clip = layer && hover.card >= 0 && hover.card < int(layer->masks.size()) &&
+                    mask_card_is_clip(layer->masks[size_t(hover.card)]);
+  const bool many = !clip && C.wm->mask_area_pick.layer == hover.layer && C.wm->mask_area_pick.card == hover.card &&
+                    std::find(picked.begin(), picked.end(), row) != picked.end();
+  return many ? picked : std::vector<int>{row};
 }
 
 static bool mask_poll(Context &C)
@@ -656,8 +733,25 @@ static bool mask_kind_arg(Context &C, const Document &doc, const Layer &layer, c
   return *r_kind == MaskKind::Alpha || mask_shape_fits(doc, layer, sources);
 }
 
-/* What only shapes have, taken off a card made an Alpha Mask, which takes each layer as it is drawn: the names of what it
- * had. */
+/* One more layer a pattern is clipped to (Follow Draw Order) is masked with as the last one there is: under its line or
+ * over it, and gone with it when hidden or not. */
+static void mask_step_as_others(const LayerMask &card, MaskStep *step)
+{
+  for (auto s = card.steps.rbegin(); s != card.steps.rend(); ++s) {
+    if (s->mode == MaskMode::Add && !s->group && !s->whole) {
+      step->fills_only = s->fills_only;
+      step->strokes_only = s->strokes_only;
+      step->inside_stroke = s->inside_stroke;
+      step->under = s->under;
+      step->filled = s->filled;
+      step->hidden_masks = s->hidden_masks;
+      return;
+    }
+  }
+}
+
+/* What only Shape Masks have, taken off a card made an Alpha Mask: the names of what it had. (Mask With, Fill Every Shape
+ * and Grow go along; its Fills then end at their lines' inner edge, as an Alpha Mask's do.) */
 static std::vector<std::string> mask_card_drop_shape_settings(LayerMask &card)
 {
   std::vector<std::string> dropped;
@@ -667,12 +761,9 @@ static std::vector<std::string> mask_card_drop_shape_settings(LayerMask &card)
     }
   };
   const auto plain = [&](auto &&self, MaskStep &s) -> void {
-    drop(s.grow != 0.0f, "Grow");
-    drop(s.fills_only || s.strokes_only || s.filled, "Mask With");
-    drop(s.inside_stroke || s.under, "Line");
+    drop(s.under || (s.fills_only && !s.inside_stroke), "Line");
     drop(s.extend != MaskExtend::None, "Extend");
-    s.grow = 0.0f;
-    s.fills_only = s.strokes_only = s.filled = s.inside_stroke = s.under = false;
+    s.inside_stroke = s.under = false;
     s.extend = MaskExtend::None;
     for (MaskStep &child : s.children) {
       self(self, child);
@@ -804,8 +895,382 @@ static OperatorType masks_or_none(OperatorType ot)
   return ot;
 }
 
+/* The layers of layers="id|id" (names too), or those picked. */
+static std::vector<Layer *> mask_pair(Context &C)
+{
+  if (!op_has_arg(C, "layers")) {
+    return mask_targets(C);
+  }
+  std::vector<Layer *> pair;
+  const std::string list = op_arg(C, "layers");
+  size_t at = 0;
+  while (at <= list.size()) {
+    const size_t bar = std::min(list.find('|', at), list.size());
+    if (Layer *l = layer_by_name_or_id(*C.document, list.substr(at, bar - at))) {
+      if (std::find(pair.begin(), pair.end(), l) == pair.end()) {
+        pair.push_back(l);
+      }
+    }
+    at = bar + 1;
+  }
+  return pair;
+}
+
+/* The Joint Patch patch= names (its id), or the one between layers=. Null with a report when there is none. */
+static JointPatch *joint_patch_arg(Context &C)
+{
+  Document &doc = *C.document;
+  JointPatch *found = nullptr;
+  if (op_has_arg(C, "patch")) {
+    found = joint_patch_find(doc, std::strtoull(op_arg(C, "patch").c_str(), nullptr, 10));
+  }
+  else if (const std::vector<Layer *> pair = mask_pair(C); pair.size() == 2) {
+    found = joint_patch_between(doc, pair[0]->id, pair[1]->id);
+  }
+  if (!found) {
+    report(ReportType::Warning, "No such Joint Patch");
+  }
+  return found;
+}
+
+/* Both layers of a patch are drawn anew. */
+static void joint_patch_touch(Document &doc, const JointPatch &patch)
+{
+  for (const uint64_t id : {patch.a, patch.b}) {
+    if (Layer *l = layer_find(doc, id)) {
+      layer_touch(*l);
+    }
+  }
+}
+
+static std::string joint_patch_names(Document &doc, const JointPatch &patch)
+{
+  const Layer *a = layer_find(doc, patch.a), *b = layer_find(doc, patch.b);
+  return (a ? a->name : std::string()) + " and " + (b ? b->name : std::string());
+}
+
+/* length=, side=, ends=, crease=, shape=, enabled=, render= onto `patch` and its `settings`; false with a report for one
+ * that can't be read. */
+static bool joint_patch_args(Context &C, JointPatch &patch, JointSettings &settings)
+{
+  Document &doc = *C.document;
+  for (const auto &[name, value] : {std::pair<const char *, float *>{"length", &settings.length}, {"side", &settings.side}}) {
+    if (op_has_arg(C, name)) {
+      const float given = op_arg_float(C, name, -1.0f);
+      if (!(given >= 0.0f && given <= 1.0f)) {
+        report(ReportType::Error, std::string(name) + " is 0 to 1");
+        return false;
+      }
+      *value = given;
+    }
+  }
+  if (op_has_arg(C, "ends")) {
+    const std::string ends = op_arg(C, "ends");
+    if (ends != "BRUSH" && ends != "FLAT") {
+      report(ReportType::Error, "ends is BRUSH or FLAT");
+      return false;
+    }
+    patch.flat = ends == "FLAT";
+  }
+  if (op_has_arg(C, "crease")) {
+    const std::string crease = op_arg(C, "crease");
+    if (crease != "WHEN_BENT" && crease != "ALWAYS" && crease != "SHAPE") {
+      report(ReportType::Error, "crease is WHEN_BENT, ALWAYS or SHAPE");
+      return false;
+    }
+    patch.crease = crease == "ALWAYS" ? JointCrease::Always :
+                   crease == "SHAPE"  ? JointCrease::Shape :
+                                        JointCrease::WhenBent;
+  }
+  if (op_has_arg(C, "shape")) {
+    const Layer *shape = layer_by_name_or_id(doc, op_arg(C, "shape"));
+    if (!shape || !shape->has_shapes() || shape->is_gradient() || shape->id == patch.a || shape->id == patch.b) {
+      report(ReportType::Warning, "A patch shape is another vector layer");
+      return false;
+    }
+    patch.shape = shape->id;
+    patch.crease = op_has_arg(C, "crease") ? patch.crease : JointCrease::Shape;
+  }
+  patch.enabled = op_has_arg(C, "enabled") ? op_arg_bool(C, "enabled") : patch.enabled;
+  patch.render = op_has_arg(C, "render") ? op_arg_bool(C, "render") : patch.render;
+  return true;
+}
+
+/* `patch`'s shape: marked as one, or made where its crease wants one and it has none. False with a report where the two
+ * don't overlap. */
+static bool joint_patch_shape(Document &doc, JointPatch &patch)
+{
+  if (patch.crease == JointCrease::Shape && patch.shape == 0) {
+    patch.shape = joint_shape_add(doc, patch);
+    if (patch.shape == 0) {
+      report(ReportType::Warning, "The two don't overlap on frame 0, where a patch shape goes");
+      return false;
+    }
+  }
+  if (Layer *shape = layer_find(doc, patch.shape); shape && !shape->patch_shape) {
+    shape->patch_shape = true;
+    layer_touch(*shape);
+  }
+  return true;
+}
+
+/* Whether the two share a fill colour, or neither has one. */
+static bool joint_same_colour(const Document &doc, const Layer &a, const Layer &b)
+{
+  const auto colours = [&](const Layer &l) {
+    std::vector<Color> out;
+    for (const Shape &s : layer_drawing(doc, l).shapes) {
+      if (s.has_fill && !s.merged_fill && !s.hidden) {
+        out.push_back(s.style.fill);
+      }
+    }
+    return out;
+  };
+  const std::vector<Color> p = colours(a), q = colours(b);
+  const auto near = [](const Color &c, const Color &d) {
+    constexpr float STEP = 0.75f / 255.0f;
+    return std::abs(c.r - d.r) < STEP && std::abs(c.g - d.g) < STEP && std::abs(c.b - d.b) < STEP;
+  };
+  return (p.empty() && q.empty()) || std::any_of(p.begin(), p.end(), [&](const Color &c) {
+           return std::any_of(q.begin(), q.end(), [&](const Color &d) { return near(c, d); });
+         });
+}
+
+static std::string counted(int n, const char *one, const char *several)
+{
+  return std::to_string(n) + " " + (n == 1 ? one : several);
+}
+
+static std::string joint_number(float value)
+{
+  char text[32];
+  std::snprintf(text, sizeof(text), "%g", double(value));
+  return text;
+}
+
+/* A new patch between `a` and `b`, by the operator's arguments; its id, or 0 with a report. */
+static uint64_t joint_patch_make(Context &C, uint64_t a, uint64_t b)
+{
+  Document &doc = *C.document;
+  JointPatch patch;
+  patch.a = a;
+  patch.b = b;
+  /* Pieces that bones move bend; others lie over each other, their crease always there and part of the way. */
+  const bool bends = joint_patch_bends(doc, *layer_find(doc, a)) && joint_patch_bends(doc, *layer_find(doc, b));
+  patch.crease = bends ? JointCrease::WhenBent : JointCrease::Always;
+  JointSettings settings;
+  if (!joint_patch_args(C, patch, settings)) {
+    return 0;
+  }
+  if (!op_has_arg(C, "length")) {
+    settings.length = patch.crease == JointCrease::Always ? 0.55f : 1.0f;
+  }
+  if (!op_has_arg(C, "side") || op_arg_bool(C, "side_by_corners")) {
+    settings.side = joint_side_default(doc, patch);
+  }
+  if (!joint_patch_shape(doc, patch)) {
+    return 0;
+  }
+  patch.id = doc.next_joint_patch++;
+  settings.patch = patch.id;
+  doc.joint_patches.push_back(patch);
+  *joint_settings_of(doc, patch) = settings;
+  joint_patch_touch(doc, patch);
+  return patch.id;
+}
+
+static std::vector<OpProperty> joint_patch_props()
+{
+  const auto given = [](const OpArgs &args, const char *name, const char *value) {
+    const auto it = args.find(name);
+    return it != args.end() && it->second == value;
+  };
+  std::vector<OpProperty> props;
+  props.push_back(op_bool_property("same_colour", "Same Colour Only",
+                                   "Leave out pairs whose fills are different colours: joined, the fill would change colour "
+                                   "at a crease's end",
+                                   "1"));
+  props.back().visible = [given](const OpArgs &args) { return given(args, "several", "1"); };
+  for (const bool several : {false, true}) {
+    OpProperty crease;
+    crease.name = "crease";
+    crease.label = "Crease";
+    crease.description = "When the line inside the joined shape shows";
+    crease.items = {{"WHEN_BENT", "When Bent"}, {"ALWAYS", "Always"}};
+    crease.item_descriptions = {"None on frame 0: it appears and grows as the two bend, as an elbow's",
+                                "Always there, running on from the corners between the two, as between locks of hair"};
+    if (!several) {
+      crease.items.push_back({"SHAPE", "Shape"});
+      crease.item_descriptions.push_back("Joined only inside a shape of its own, and drawn as usual outside it");
+    }
+    crease.fallback = "WHEN_BENT";
+    crease.expand = true;
+    crease.visible = [given, several](const OpArgs &args) { return given(args, "several", "1") == several; };
+    props.push_back(std::move(crease));
+  }
+  props.push_back(op_float_property("length", "Length", "How long the crease is on frame 0", "1", 0.0f, 1.0f, 0.01f));
+  props.push_back(op_bool_property("side_by_corners", "Side by Corners",
+                                   "Each crease grows from the clearer of its two corners, or from both where they are alike", "0"));
+  props.back().visible = [given](const OpArgs &args) {
+    return given(args, "several", "1") && !given(args, "crease", "SHAPE");
+  };
+  props.push_back(op_float_property("side", "Side", "Which corner the crease grows from: 0 the left one, 1 the right one, "
+                                    "0.5 both the same", "0.5", 0.0f, 1.0f, 0.01f));
+  for (OpProperty &p : props) {
+    if (p.name == "length" || p.name == "side") {
+      const bool side = p.name == "side";
+      p.visible = [given, side](const OpArgs &args) {
+        return !given(args, "crease", "SHAPE") && !(side && given(args, "side_by_corners", "1"));
+      };
+    }
+  }
+  return props;
+}
+
 void mask_operators_register()
 {
+  {
+    OperatorType ot;
+    ot.idname = "mask.joint_add";
+    ot.name = "Joint Patch";
+    ot.description = "Draw layers that overlap as one shape, with creases that grow as they bend";
+    ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+    ot.props = joint_patch_props();
+    ot.poll = [](Context &C) { return C.document != nullptr; };
+    ot.exec = [](Context &C) {
+      Document &doc = *C.document;
+      std::vector<uint64_t> picked;
+      for (const Layer *l : mask_pair(C)) {
+        picked.push_back(l->id);
+      }
+      if (picked.size() < 2) {
+        report(ReportType::Warning, "Pick two or more layers");
+        return OpStatus::Cancelled;
+      }
+      const bool several = picked.size() > 2;
+      std::vector<uint64_t> made;
+      int other_colours = 0;
+      if (!several) {
+        const Layer &a = *layer_find(doc, picked[0]), &b = *layer_find(doc, picked[1]);
+        if (const char *why = joint_patch_refused(a, b)) {
+          report(ReportType::Warning, why);
+          return OpStatus::Cancelled;
+        }
+        if (joint_patch_between(doc, a.id, b.id)) {
+          report(ReportType::Info, a.name + " and " + b.name + " have a Joint Patch already");
+          return OpStatus::Cancelled;
+        }
+      }
+      for (size_t i = 0; i < picked.size(); i++) {
+        for (size_t k = i + 1; k < picked.size(); k++) {
+          const Layer &a = *layer_find(doc, picked[i]), &b = *layer_find(doc, picked[k]);
+          if (several) {
+            if (joint_patch_refused(a, b) || joint_patch_between(doc, a.id, b.id) || !joint_pieces_meet(doc, a, b)) {
+              continue;
+            }
+            if ((!op_has_arg(C, "same_colour") || op_arg_bool(C, "same_colour")) && !joint_same_colour(doc, a, b)) {
+              other_colours++;
+              continue;
+            }
+          }
+          const uint64_t id = joint_patch_make(C, picked[i], picked[k]);
+          if (id == 0) {
+            return OpStatus::Cancelled;
+          }
+          made.push_back(id);
+        }
+      }
+      const std::string left_out =
+          other_colours ? "Left out " + counted(other_colours, "pair", "pairs") + " with different colours" : "";
+      if (made.empty()) {
+        report(ReportType::Warning, other_colours ? left_out : "None of these overlap without a patch");
+        return OpStatus::Cancelled;
+      }
+      const JointPatch first = *joint_patch_find(doc, made.front());
+      const JointSettings settings = joint_settings(doc, first);
+      op_arg_used(C, "several", several ? "1" : "0");
+      op_arg_used(C, "crease", joint_crease_identifier(first.crease));
+      op_arg_used(C, "side_by_corners", !op_has_arg(C, "side") || op_arg_bool(C, "side_by_corners") ? (several ? "1" : "0") : "0");
+      op_arg_used(C, "length", joint_number(settings.length));
+      if (!several) {
+        op_arg_used(C, "side", joint_number(settings.side));
+        for (int k = 0; k < 2; k++) {
+          const Layer &l = *layer_find(doc, picked[size_t(k)]), &o = *layer_find(doc, picked[size_t(1 - k)]);
+          const auto names = [&](const LayerMask &m) {
+            return (m.enabled || m.render) && std::any_of(m.steps.begin(), m.steps.end(), [&](const MaskStep &s) {
+              return std::find(s.layers.begin(), s.layers.end(), o.id) != s.layers.end();
+            });
+          };
+          if (std::any_of(l.masks.begin(), l.masks.end(), names)) {
+            report(ReportType::Info, l.name + " also has a mask by " + o.name +
+                                         ", which still cuts it: turn it off if the joint looks cut");
+          }
+        }
+        C.undo_name = "Joint Patch: " + joint_patch_names(doc, first);
+        return OpStatus::Finished;
+      }
+      const std::string added = "Added " + counted(int(made.size()), "Joint Patch", "Joint Patches");
+      report(ReportType::Info, left_out.empty() ? added : added + ". " + left_out);
+      op_note(left_out.empty() ? added : added + ". " + left_out);
+      C.undo_name = "Joint Patches";
+      return OpStatus::Finished;
+    };
+    operators().add(std::move(ot));
+  }
+  {
+    OperatorType ot;
+    ot.idname = "mask.joint_set";
+    ot.name = "Set Joint Patch";
+    ot.description = "Change a Joint Patch, on both its layers";
+    ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+    ot.poll = [](Context &C) { return C.document && !C.document->joint_patches.empty(); };
+    ot.exec = [](Context &C) {
+      Document &doc = *C.document;
+      const JointPatch *patch = joint_patch_arg(C);
+      if (!patch) {
+        return OpStatus::Cancelled;
+      }
+      JointPatch now = *patch;
+      JointSettings settings = joint_settings(doc, now);
+      if (!joint_patch_args(C, now, settings) || !joint_patch_shape(doc, now)) {
+        return OpStatus::Cancelled;
+      }
+      const uint64_t was = patch->shape;
+      *joint_patch_find(doc, now.id) = now;
+      JointSettings &kept = *joint_settings_of(doc, now);
+      kept.length = settings.length;
+      kept.side = settings.side;
+      if (was != now.shape) {
+        document_remove_patch_shape(doc, was);
+      }
+      joint_patch_touch(doc, now);
+      C.undo_name = "Joint Patch: " + joint_patch_names(doc, now);
+      return OpStatus::Finished;
+    };
+    operators().add(std::move(ot));
+  }
+  {
+    OperatorType ot;
+    ot.idname = "mask.joint_remove";
+    ot.name = "Remove Joint Patch";
+    ot.description = "Remove a Joint Patch from both its layers, and its shape";
+    ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+    ot.poll = [](Context &C) { return C.document && !C.document->joint_patches.empty(); };
+    ot.exec = [](Context &C) {
+      Document &doc = *C.document;
+      const JointPatch *patch = joint_patch_arg(C);
+      if (!patch) {
+        return OpStatus::Cancelled;
+      }
+      const JointPatch gone = *patch;
+      std::erase_if(doc.joint_patches, [&](const JointPatch &p) { return p.id == gone.id; });
+      document_remove_patch_shape(doc, gone.shape);
+      joint_patch_touch(doc, gone);
+      C.undo_name = "Remove Joint Patch: " + joint_patch_names(doc, gone);
+      return OpStatus::Finished;
+    };
+    operators().add(std::move(ot));
+  }
   {
     OperatorType ot;
     ot.idname = "mask.add";
@@ -861,6 +1326,9 @@ void mask_operators_register()
         }
         MaskStep own = step;
         const bool first = !card || card->steps.empty();
+        if (card && card->follow_order && op_arg(C, "verb") == "ADD") {
+          mask_step_as_others(*card, &own);
+        }
         if (!op_has_arg(C, "mode") && !op_has_arg(C, "outside")) {
           /* Without a mode, as before rows: a first step adds, a later one keeps only inside. */
           mask_step_from_old_mode("", false, first, &own);
@@ -1073,8 +1541,9 @@ void mask_operators_register()
         }
         syncs.emplace_back(live, size_t(step_index));
         undo = op_has_arg(C, "name") ? "Rename Mask: " + mask_card_name(*card, index)
-                                     : std::string(card->enabled ? "Mask " : "Mask Off ") + layer->name + ": " +
-                                           mask_label(doc, *card);
+               : op_has_arg(C, "follow_order")
+                   ? std::string(card->follow_order ? "Convert to Clip to Layers" : "Convert to Mask")
+                   : std::string(card->enabled ? "Mask " : "Mask Off ") + layer->name + ": " + mask_label(doc, *card);
         count++;
       }
       if (count == 0) {
@@ -1082,6 +1551,15 @@ void mask_operators_register()
       }
       for (auto &[live, edited] : edits) {
         *live = std::move(edited);
+      }
+      /* One card of a layer says where its pieces go: the last one ticked. */
+      if (op_arg_bool(C, "follow_order")) {
+        for (Layer *layer : mask_targets(C)) {
+          const LayerMask *ticked = card_at(*layer, index);
+          for (LayerMask &m : layer->masks) {
+            m.follow_order = m.follow_order && (!ticked || !ticked->follow_order || &m == ticked);
+          }
+        }
       }
       /* A shared area's other uses follow once the cards are back: synced before, a use in the card edited was
        * written over by its copy. */
@@ -1159,6 +1637,8 @@ void mask_operators_register()
       LayerMask copy = layer.masks[size_t(index)];
       /* Drivers follow the original. */
       copy.uid = 0;
+      /* (A layer has one Clip to Layers.) */
+      copy.follow_order = false;
       layer.masks.insert(layer.masks.begin() + index + 1, copy);
       C.undo_name = "Duplicate Mask " + layer.name + ": " + mask_label(*C.document, copy);
       return OpStatus::Finished;
@@ -1195,6 +1675,16 @@ void mask_operators_register()
       LayerMask converted = *card;
       converted.kind = kind;
       if (kind == MaskKind::Shape) {
+        /* Its Fills end where they did, at their lines' inner edge. */
+        const auto inside = [](auto &&self, MaskStep &s) -> void {
+          s.inside_stroke = s.fills_only;
+          for (MaskStep &child : s.children) {
+            self(self, child);
+          }
+        };
+        for (MaskStep &s : converted.steps) {
+          inside(inside, s);
+        }
         if (!layer_mask_fits(doc, layer, converted)) {
           std::vector<uint64_t> named;
           const auto gather = [&](auto &&self, const MaskStep &s) -> void {
@@ -1217,8 +1707,8 @@ void mask_operators_register()
           for (size_t i = 0; i < dropped.size(); i++) {
             names += (i == 0 ? "" : i + 1 == dropped.size() ? " and " : ", ") + dropped[i];
           }
-          report(ReportType::Info, "An Alpha Mask uses each layer as drawn: its " + names +
-                                       (dropped.size() == 1 ? " was" : " were") + " dropped");
+          report(ReportType::Info, "Its " + names + (dropped.size() == 1 ? " was" : " were") +
+                                       " dropped: an Alpha Mask has none");
         }
       }
       layer.masks.erase(layer.masks.begin() + index);
@@ -1297,6 +1787,7 @@ void mask_operators_register()
                                           : mask_pixel_layer_words(*layer) + ": it takes Alpha Masks only");
           continue;
         }
+        card.follow_order = card.follow_order && std::none_of(layer->masks.begin(), layer->masks.end(), mask_card_is_clip);
         mask_card_insert(*layer, card);
         undo = "Paste Mask " + layer->name + ": " + mask_label(doc, card);
         count++;
@@ -1362,8 +1853,8 @@ void mask_operators_register()
         /* A card of its own: hide the other's fills (inside their lines), ending lines there. */
         LayerMask *card = nullptr;
         for (LayerMask &m : target.masks) {
-          /* (An Alpha Mask by the same layer is something else, left as it is.) */
-          if (m.kind == MaskKind::Shape && m.steps.size() == 1 &&
+          /* (An Alpha Mask by the same layer is something else, left as it is, and so is a clip to it.) */
+          if (m.kind == MaskKind::Shape && !mask_card_is_clip(m) && m.steps.size() == 1 &&
               m.steps.front().layers == std::vector<uint64_t>{source})
           {
             card = &m;
@@ -1480,6 +1971,150 @@ void mask_operators_register()
         }
       }
       return status;
+    };
+    operators().add(masks_or_none(std::move(ot)));
+  }
+  {
+    /* A pattern on several layers: a mask adding them all that follows Draw Order, so each piece goes with its layer.
+     * line= (OVER or UNDER the layers' lines) is the card's, for all of them; given without sources=, it sets the card
+     * there is. */
+    OperatorType ot;
+    ot.idname = "mask.clip_to_layers";
+    ot.name = "Clip to Layers";
+    ot.description = "Show a layer only on the layers named, each piece in that layer's place";
+    ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+    ot.poll = mask_poll;
+    ot.exec = [](Context &C) {
+      Document &doc = *C.document;
+      Layer *layer = op_has_arg(C, "layer") ? layer_by_name_or_id(doc, op_arg(C, "layer")) : document_active_layer(doc);
+      if (!layer) {
+        return OpStatus::Cancelled;
+      }
+      const std::string line = op_arg(C, "line");
+      if (op_has_arg(C, "line") && line != "OVER" && line != "UNDER") {
+        report(ReportType::Error, "line is OVER or UNDER");
+        return OpStatus::Cancelled;
+      }
+      if (!line.empty() && !op_has_arg(C, "sources")) {
+        const auto clip = std::find_if(layer->masks.begin(), layer->masks.end(), mask_card_is_clip);
+        if (clip == layer->masks.end()) {
+          report(ReportType::Warning, layer->name + " isn't clipped to layers yet (sources=)");
+          return OpStatus::Cancelled;
+        }
+        LayerMask card = *clip;
+        if (line == "UNDER" && card.kind == MaskKind::Alpha) {
+          if (!mask_shape_fits(doc, *layer, mask_card_layers(card))) {
+            return OpStatus::Cancelled;
+          }
+          card.kind = MaskKind::Shape;
+        }
+        for (MaskStep &s : card.steps) {
+          mask_clip_step_set(card, line == "UNDER", &s);
+        }
+        if (card == *clip) {
+          return OpStatus::Cancelled;
+        }
+        layer->masks.erase(clip);
+        mask_card_insert(*layer, std::move(card));
+        C.undo_name = line == "UNDER" ? "Clip Under Lines" : "Clip Over Lines";
+        return OpStatus::Finished;
+      }
+      std::vector<uint64_t> named;
+      if (!mask_sources(C, &named)) {
+        return OpStatus::Cancelled;
+      }
+      /* The lowest first, as the layers are drawn; one inside a group named too goes by the group. */
+      std::vector<uint64_t> sources;
+      for (const Layer *l : document_layers_flat(doc)) {
+        bool wanted = l->id != layer->id && std::find(named.begin(), named.end(), l->id) != named.end();
+        for (const Layer *p = layer_parent(doc, l->id); wanted && p; p = layer_parent(doc, p->id)) {
+          wanted = p->id != layer->id && std::find(named.begin(), named.end(), p->id) == named.end();
+        }
+        if (wanted) {
+          sources.insert(sources.begin(), l->id);
+        }
+      }
+      if (sources.empty()) {
+        report(ReportType::Warning, "Name other layers to clip " + layer->name + " to (sources=)");
+        return OpStatus::Cancelled;
+      }
+      MaskKind kind = MaskKind::Shape;
+      if (!mask_kind_arg(C, doc, *layer, sources, &kind)) {
+        return OpStatus::Cancelled;
+      }
+      /* Clipped to layers already: these join them. (In a mask of the other kind they would cut what the first leaves.) */
+      int at = -1;
+      for (size_t i = 0; i < layer->masks.size() && at < 0; i++) {
+        const LayerMask &m = layer->masks[i];
+        const bool fits = m.kind == kind || !op_has_arg(C, "kind");
+        at = fits && mask_card_is_clip(m) ? int(i) : -1;
+      }
+      if (at >= 0) {
+        kind = layer->masks[size_t(at)].kind;
+        if (kind == MaskKind::Shape && mask_layers_shapeless(doc, sources)) {
+          if (op_has_arg(C, "kind")) {
+            mask_shape_fits(doc, *layer, sources);
+            return OpStatus::Cancelled;
+          }
+          /* One with pixels only: the card masks with all of them as they are drawn from then on. */
+          LayerMask card = layer->masks[size_t(at)];
+          kind = card.kind = MaskKind::Alpha;
+          if (std::any_of(card.steps.begin(), card.steps.end(), [](const MaskStep &s) { return s.under; })) {
+            report(ReportType::Info, mask_pixel_layer_words(*mask_layers_shapeless(doc, sources)) +
+                                         ": the clip goes over the lines with it");
+          }
+          for (MaskStep &s : card.steps) {
+            mask_clip_step_set(card, false, &s);
+          }
+          layer->masks.erase(layer->masks.begin() + at);
+          at = mask_card_insert(*layer, std::move(card));
+        }
+      }
+      if (at < 0) {
+        LayerMask card;
+        card.kind = kind;
+        card.start_shown = false;
+        card.follow_order = true;
+        for (LayerMask &m : layer->masks) {
+          m.follow_order = false;
+        }
+        at = mask_card_insert(*layer, std::move(card));
+      }
+      LayerMask &card = layer->masks[size_t(at)];
+      int added = 0;
+      for (const uint64_t id : sources) {
+        if (std::any_of(card.steps.begin(), card.steps.end(), [&](const MaskStep &s) {
+              return s.mode == MaskMode::Add && s.layers == std::vector<uint64_t>{id};
+            }))
+        {
+          continue;
+        }
+        MaskStep step;
+        step.mode = MaskMode::Add;
+        step.layers = {id};
+        /* Its layer hidden, the piece on it goes too. */
+        step.hidden_masks = false;
+        mask_clip_step_set(card, true, &step);
+        mask_step_as_others(card, &step);
+        added++;
+        card.steps.push_back(std::move(step));
+      }
+      if (added == 0) {
+        report(ReportType::Info, layer->name + " is clipped to them already");
+        return OpStatus::Cancelled;
+      }
+      if (!line.empty()) {
+        for (MaskStep &s : card.steps) {
+          mask_clip_step_set(card, line == "UNDER", &s);
+        }
+      }
+      if (C.wm) {
+        /* (Its list has no rows to pick: X over one is that one alone.) */
+        C.wm->mask_area_pick = {layer->id, at, -1, -1};
+        C.wm->mask_area_rows.clear();
+      }
+      C.undo_name = "Clip to Layers";
+      return OpStatus::Finished;
     };
     operators().add(masks_or_none(std::move(ot)));
   }
@@ -1719,10 +2354,7 @@ void mask_operators_register()
       }
       const WindowManager::MaskAreaHover hover = C.wm->mask_area_hover;
       const int row = (hover.step << 8) | (hover.child + 1);
-      const std::vector<int> &picked = C.wm->mask_area_rows;
-      const bool many = C.wm->mask_area_pick.layer == hover.layer && C.wm->mask_area_pick.card == hover.card &&
-                        std::find(picked.begin(), picked.end(), row) != picked.end();
-      const std::vector<int> rows = many ? picked : std::vector<int>{row};
+      const std::vector<int> rows = mask_rows_hovered(C, row);
       const OpStatus status = operator_call(C, "mask.areas_delete", {{"layer", std::to_string(hover.layer)},
                                                                      {"index", std::to_string(hover.card)},
                                                                      {"rows", mask_rows_text(rows)}});
@@ -1784,6 +2416,10 @@ void mask_operators_register()
       if (rows.empty() || !card) {
         return OpStatus::Cancelled;
       }
+      if (mask_card_is_clip(*card)) {
+        report(ReportType::Info, "Clip to Layers lists each layer once");
+        return OpStatus::Cancelled;
+      }
       for (const int row : rows) {
         const int step = row >> 8, child = (row & 0xff) - 1;
         if (step >= int(card->steps.size()) ||
@@ -1843,10 +2479,7 @@ void mask_operators_register()
     ot.exec = [](Context &C) {
       const WindowManager::MaskAreaHover hover = C.wm->mask_area_hover;
       const int row = (hover.step << 8) | (hover.child + 1);
-      const std::vector<int> &picked = C.wm->mask_area_rows;
-      const bool many = C.wm->mask_area_pick.layer == hover.layer && C.wm->mask_area_pick.card == hover.card &&
-                        std::find(picked.begin(), picked.end(), row) != picked.end();
-      const std::vector<int> rows = many ? picked : std::vector<int>{row};
+      const std::vector<int> rows = mask_rows_hovered(C, row);
       return operator_call(C, "mask.areas_duplicate", {{"layer", std::to_string(hover.layer)},
                                                       {"index", std::to_string(hover.card)},
                                                       {"rows", mask_rows_text(rows)}});
@@ -1857,7 +2490,7 @@ void mask_operators_register()
     OperatorType ot;
     ot.idname = "mask.areas_set";
     ot.name = "Convert Masking Areas";
-    ot.description = "Set the picked masking areas to Add, Remove or Intersect";
+    ot.description = "Change all the picked masking areas at once";
     ot.flag = OPTYPE_REGISTER | OPTYPE_UNDO;
     ot.poll = mask_poll;
     ot.exec = [](Context &C) {
@@ -1869,11 +2502,45 @@ void mask_operators_register()
       if (rows.empty() || targets.empty()) {
         return OpStatus::Cancelled;
       }
+      const int index = op_arg_int(C, "index", 0);
+      const auto step_at = [&](int row) -> const MaskStep * {
+        const LayerMask *card = card_at(*targets.front(), index);
+        if (!card || (row >> 8) >= int(card->steps.size())) {
+          return nullptr;
+        }
+        const MaskStep &top = card->steps[size_t(row >> 8)];
+        const int child = (row & 0xff) - 1;
+        return child < 0 ? &top : child < int(top.children.size()) ? &top.children[size_t(child)] : nullptr;
+      };
       /* All the rows or none: one refused puts back those converted before it. */
       const std::vector<LayerMask> was = targets.front()->masks;
+      int count = 0;
+      bool given = false;
       for (const int row : rows) {
-        OpArgs args = {{"layer", std::to_string(targets.front()->id)}, {"index", op_arg(C, "index", "0")},
-                       {"step", std::to_string(row >> 8)}, {"verb", op_arg(C, "verb")}};
+        OpArgs args = {{"layer", std::to_string(targets.front()->id)}, {"index", std::to_string(index)},
+                       {"step", std::to_string(row >> 8)}};
+        /* What an area can't have it is passed over for: a group or the whole canvas has no shape of its own, and Line
+         * goes with Fills. */
+        const MaskStep *step = step_at(row);
+        const bool shape = step && !step->group && !step->whole;
+        for (const char *name : {"verb", "invert", "grow", "shape", "filled", "line"}) {
+          if (!op_has_arg(C, name)) {
+            continue;
+          }
+          given = true;
+          const std::string key = name;
+          const bool fills = op_has_arg(C, "shape") ? op_arg(C, "shape") == "FILLS_ONLY" : step && step->fills_only;
+          const bool takes = key == "verb"                       ? true :
+                             key == "invert" || key == "grow" ? step && !step->whole :
+                             key == "line"                       ? shape && fills :
+                                                                   shape;
+          if (takes) {
+            args[key] = op_arg(C, name);
+          }
+        }
+        if (args.size() == 3) {
+          continue;
+        }
         if ((row & 0xff) != 0) {
           args["child"] = std::to_string((row & 0xff) - 1);
         }
@@ -1881,8 +2548,15 @@ void mask_operators_register()
           targets.front()->masks = was;
           return OpStatus::Cancelled;
         }
+        count++;
       }
-      C.undo_name = "Convert Masking Areas";
+      if (count == 0) {
+        if (!given) {
+          report(ReportType::Error, "Say what to change: verb=, shape=, line=, filled=, invert= or grow=");
+        }
+        return OpStatus::Cancelled;
+      }
+      C.undo_name = op_has_arg(C, "verb") ? "Convert Masking Areas" : "Change Masking Layers";
       return OpStatus::Finished;
     };
     operators().add(masks_or_none(std::move(ot)));
@@ -1905,6 +2579,10 @@ void mask_operators_register()
       const int index = op_has_arg(C, "index") || !C.wm ? op_arg_int(C, "index", 0) : C.wm->mask_area_pick.card;
       LayerMask *card = targets.empty() ? nullptr : card_at(*targets.front(), index);
       if (!card || rows.empty()) {
+        return OpStatus::Cancelled;
+      }
+      if (mask_card_is_clip(*card)) {
+        report(ReportType::Info, "Clip to Layers has no groups: its layers are a plain list");
         return OpStatus::Cancelled;
       }
       for (const int row : rows) {
@@ -2039,6 +2717,7 @@ void mask_operators_register()
       pick.mode = mode == "INSIDE" ? std::string() : mode;
       pick.verb = op_arg(C, "verb");
       pick.kind = op_arg(C, "kind");
+      pick.clip = op_arg_bool(C, "clip");
       pick.group = op_arg_int(C, "group", -1);
       pick.index = op_arg_int(C, "index", -1);
       pick.step = op_arg_int(C, "step", -1);

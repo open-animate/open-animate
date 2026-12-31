@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <map>
 
+#include "anim/bone_curve.hh"
 #include "anim/reference.hh"
 #include "core/log.hh"
 #include "data/bones.hh"
@@ -141,12 +142,16 @@ bool text_layer_convert_to_vectors(Document &doc, uint64_t layer_id, const std::
   Layer &layer = *layer_find(doc, layer_id);
   /* A text rides its bone whole, even set to Deform: Curve; its letters as drawings would bend along it from now on, and
    * shift. They go on as the text did. */
-  if (layer.bound_bone() != 0 && layer.parent_bone_points && layer.parent_bone_curve) {
-    layer.parent_bone_points = layer.parent_bone_curve = false;
+  Layer as_drawing = layer;
+  as_drawing.type = LayerType::Vector;
+  const Layer *bones = layer_armature(doc, layer.id);
+  if (bones && !layer_curve_chain(*bones, as_drawing).empty()) {
+    layer.parent_bone_attach = as_drawing.attach_as_whole();
+    layer.parent_bone_points = false;
     report_banner(ReportType::Info, "Still moved whole by its bone, as the text was: set Deform to Curve to bend it");
   }
   else if (const Layer &by = layer_bone_binder(doc, layer);
-           by.id != layer.id && by.parent_bone_points && by.parent_bone_curve)
+           by.id != layer.id && layer_bends_along_curve(doc, by))
   {
     /* (What a group's bone bends is all that is in it.) */
     report_banner(ReportType::Info, "Its letters bend with \"" + by.name +

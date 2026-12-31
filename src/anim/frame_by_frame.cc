@@ -904,6 +904,7 @@ int layer_to_frames(Document &doc, Layer &layer)
       for (size_t i = 0; i < COLOR_PARTS && keys.made(); i++) {
         drop(keys[i], color_part(color, i));
       }
+      color = keys.made() ? color_in_range(color) : color;
       keys.clear();
     });
   }

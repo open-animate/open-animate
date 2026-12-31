@@ -34,6 +34,7 @@ struct Source {
   uint64_t layer = 0;
   Transform2D to_painted;
   VectorDrawing drawing;
+  LineArtCuts cuts;
   RasterImage picture;
   bool raster = false;
 };
@@ -44,7 +45,7 @@ bool source_same(const Source &a, const Source &b)
   return a.layer == b.layer && a.raster == b.raster && p.a == q.a && p.b == q.b && p.c == q.c && p.d == q.d &&
          p.tx == q.tx && p.ty == q.ty &&
          (a.raster ? a.picture.pixel_size == b.picture.pixel_size && a.picture.tiles == b.picture.tiles :
-                     a.drawing == b.drawing);
+                     a.cuts.mark == b.cuts.mark && a.drawing == b.drawing);
 }
 
 /* Each open pixel's area. The parts a ball `r` pixels in radius can be in are told apart first; what is left (corners,
@@ -117,7 +118,8 @@ void areas_find(LineArtRegions &out, const std::vector<uint8_t> &walls, float r)
 std::shared_ptr<const LineArtRegions> line_art_regions(const Document &edited, const Layer &painted)
 {
   /* The line art where it is seen: on the frame shown while its artwork is worked on through frame 0, and posed there. */
-  const Document &doc = document_as_shown(edited);
+  const Document &doc = edited.placed_from && layer_find(*edited.placed_from, painted.id) ? *edited.placed_from :
+                                                                                             document_as_shown(edited);
   if (!layer_find(doc, painted.id)) {
     return nullptr;
   }
@@ -139,6 +141,7 @@ std::shared_ptr<const LineArtRegions> line_art_regions(const Document &edited, c
     }
     else {
       s.drawing = line_art_drawing(doc, *l);
+      s.cuts = line_art_cuts(doc, *l, layers);
     }
     sources.push_back(std::move(s));
   }
@@ -209,7 +212,7 @@ std::shared_ptr<const LineArtRegions> line_art_regions(const Document &edited, c
                                                    Transform2D::scaling({out->ps, out->ps}));
     }
     else {
-      line_art_drawing_walls(walls, s.drawing, to_grid * s.to_painted);
+      line_art_drawing_walls(walls, s.drawing, to_grid * s.to_painted, s.cuts);
     }
   }
   areas_find(*out, walls.wall, LINE_ART_GAP * 0.5f * pixel / out->ps);

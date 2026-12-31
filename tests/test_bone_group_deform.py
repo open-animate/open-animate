@@ -1,10 +1,11 @@
 """A Parent Bone's Deform on groups, and Curve from a bone's head or tail.
 
-A group given a Parent Bone starts as Layer (it moves as a whole); Points and Curve bend every drawing inside as a
-drawing of its own would be bent with that Deform, the group itself left where it is and its bone overriding the
-drawings' own; what inside has no points (a picture) still rides the bone whole. Attached To Head or Tail with Deform
-Curve bends along the bone's curve (or its chain's) with each point as far along it from that end as it was, so it bends
-but never stretches; Rigid is the end's whole move, with its Turn.
+A group given a Parent Bone starts as Curve, as a drawing does; Layer moves it as a whole. Curve bends every drawing inside as a
+drawing of its own would be bent with it, the group itself left where it is and its bone overriding the
+drawings' own; what inside has no points (a picture) still rides the bone whole. Attached To Head or Tail asked for with
+Curve is all of the bone that end's (parent_bone_head, parent_bone_tail 1): it bends along the bone's curve (or its
+chain's) with each point as far along it from that end as it was, so it bends but never stretches; Layer there is the
+end's whole move, with its Turn.
 
 Run with:  OpenAnimate --background --python tests/test_bone_group_deform.py
 """
@@ -120,7 +121,7 @@ def near(a, b, what, tol=1e-4):
 scene()
 assert bind("Strip", bone="Upper", attached_to="HEAD", deform="CURVE") == {'FINISHED'}
 strip = find("Strip")
-assert strip.parent_bone_attached_to == "HEAD" and strip.parent_bone_deform == "CURVE"
+assert (strip.parent_bone_head, strip.parent_bone_tail) == (1, 0) and strip.parent_bone_deform == "CURVE"
 pose(upper_stretch=2.0)
 for x, p in zip(XS, shown("Strip")):
     near(p, (x, Y), "Head: not stretched")
@@ -151,7 +152,8 @@ for at in ("HEAD", "TAIL"):
     scene()
     assert bind("Strip", bone="Upper", attached_to=at, deform="CURVE") == {'FINISHED'}
     assert bind("Long", bone="Upper", attached_to=at, deform="CURVE", chain_end="Fore") == {'FINISHED'}
-    assert find("Long").parent_bone_attached_to == at, "Chain To leaves Attached To as it is"
+    long = find("Long")
+    assert (long.parent_bone_head, long.parent_bone_tail) == ((1, 0) if at == "HEAD" else (0, 1)), "with a chain too"
     pose(upper_stretch=1.5, fore=math.pi / 2)
     upper, both = curve_line(["Upper"]), curve_line(["Upper", "Fore"])
     mid = bez(_oanim.bone_curve_controls(rig.id, "Upper", False), 0.5)
@@ -162,23 +164,22 @@ for at in ("HEAD", "TAIL"):
             want = x if at == "HEAD" else run - (total - x)
             assert abs(s - want) < 4e-3 and abs(off - Y) < 4e-3, (at, name, x, s, want, off)
 
-# --- Rigid: the end's whole move; Turn only with it; only at an end ------------------------------------------------------
+# --- Layer (once Rigid): the end's whole move; Turn only with it; only at an end ------------------------------------------------------
 scene()
 assert bind("Strip", bone="Upper", attached_to="TAIL", deform="CURVE") == {'FINISHED'}
 assert bind("Strip", deform="RIGID") == {'FINISHED'}
 strip = find("Strip")
-assert strip.parent_bone_deform == "RIGID"
+assert (strip.parent_bone_deform, strip.parent_bone_attached_to) == ("LAYER", "TAIL")
 assert bind("Strip", deform="RIGID") == {'CANCELLED'}, "pressed twice changes nothing"
 pose(upper_stretch=2.0)
 for x, p in zip(XS, shown("Strip")):
-    near(p, (1.0 + x, Y), "Rigid: moved whole with the tip")
+    near(p, (1.0 + x, Y), "Layer: moved whole with the tip")
 ops.ed.undo()
 assert find("Strip").parent_bone_deform == "CURVE", "one undo step"
 assert bind("Strip", attached_to="BODY") == {'FINISHED'}
-assert bind("Strip", deform="RIGID") == {'CANCELLED'}, "Rigid is for an end"
 doc.frame_current = 10
 layers.active = find("Strip")
-assert ops.layer.parent_bone_set(deform="CURVE") == {'CANCELLED'}, "Setup only"
+assert ops.layer.parent_bone_set(deform="LAYER") == {'FINISHED'} and doc.frame_current == 10, "set on any frame"
 
 # --- A group: Layer to start, its move as a whole --------------------------------------------------------------------
 scene()
@@ -195,7 +196,8 @@ drawing("Twin", XS)
 assert bind("Strip", bone="Fore", deform="LAYER") == {'FINISHED'}
 assert bind("Arm", bone="Upper") == {'FINISHED'}
 arm = find("Arm")
-assert arm.parent_bone_deform == "LAYER", "a group given a Parent Bone moves as a whole"
+assert arm.parent_bone_deform == "CURVE", "a group given a Parent Bone starts as Curve"
+assert bind("Arm", deform="LAYER") == {'FINISHED'} and find("Arm").parent_bone_deform == "LAYER"
 assert bind("Strip", bone="Upper") == {'CANCELLED'}, "the group decides for the drawings inside"
 assert ops.media.add(filepath=STILL) == {'FINISHED'}
 picture = layers.active
@@ -220,7 +222,7 @@ for deform, args in (("POINTS", {"deform": "POINTS"}), ("CURVE", {"deform": "CUR
     assert moved > 0.1, (deform, "and bent", moved)
     if deform != "HEAD":
         near(find("Picture").to_document((0.3, 0.2)), picture_whole, (deform, "a picture rides the bone whole"))
-    assert find("Arm").parent_bone_deform == ("CURVE" if deform != "POINTS" else "POINTS")
+    assert find("Arm").parent_bone_deform == "CURVE"
 
 # --- Saved and opened; a file from before opens a group's Deform as Layer ---------------------------------------------
 before = shown("Strip"), shown("Long")
@@ -231,7 +233,7 @@ with tempfile.TemporaryDirectory() as tmp:
     doc, layers = oanim.data.document, oanim.data.layers
     rig = next(l for l in layers.all() if l.bones)
     doc.frame_current = 10
-    assert (find("Arm").parent_bone_attached_to, find("Arm").parent_bone_deform) == ("HEAD", "CURVE")
+    assert (find("Arm").parent_bone_head, find("Arm").parent_bone_deform) == (1, "CURVE")
     for a, b in zip(before[0] + before[1], shown("Strip") + shown("Long")):
         near(a, b, "shows the same after opening")
     old = pathlib.Path(tmp) / "old.oanim"
@@ -244,7 +246,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 data = json.dumps(root).encode()
             out.writestr(item, data)
     assert ops.wm.open_mainfile(filepath=str(old), confirmed="1") == {'FINISHED'}
-    assert find("Arm").parent_bone_deform == "RIGID", "a group from before moved as a whole"
+    assert find("Arm").parent_bone_deform == "LAYER", "a group from before moved as a whole"
     assert find("Twin").parent_bone_deform == "CURVE", "a drawing keeps its Deform"
 
 print("bone group deform: ok")

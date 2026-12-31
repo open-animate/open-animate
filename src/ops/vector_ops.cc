@@ -34,6 +34,32 @@
 
 namespace oanim {
 
+bool layer_locked_refused(const Layer &layer)
+{
+  if (layer.locked) {
+    report(ReportType::Warning, "\"" + layer.name + "\" is locked: unlock it in the Layers editor");
+  }
+  return layer.locked;
+}
+
+const Layer *layer_locked_in(const Layer &layer)
+{
+  if (layer.locked) {
+    return &layer;
+  }
+  for (const Layer &child : layer.children) {
+    if (const Layer *locked = layer_locked_in(child)) {
+      return locked;
+    }
+  }
+  return nullptr;
+}
+
+std::string layers_locked_left_text(size_t count)
+{
+  return count == 1 ? "1 locked layer was left as it was" : std::to_string(count) + " locked layers were left as they were";
+}
+
 VectorDrawing *editable_drawing(Context &C, Layer **r_layer)
 {
   Layer *layer = C.document ? document_active_layer(*C.document) : nullptr;
@@ -505,11 +531,39 @@ static void join_shapes_after(Context &C, Layer &layer, uint64_t look, const std
   }
 }
 
+/* Join Fills left one apart, or had fewer than two others. */
+static constexpr const char *JOIN_FILLS_INTERSECT =
+    "A shape with an Intersect sub shape stays apart: joined, that would cut the others too (Apply it first)";
+
+/* Whether something bends the layer's drawing besides its points' own keys and weights: a deform, or on a live copy of it
+ * (or of one of those) that too, points moved there or weights of its own. */
+static bool layer_bent_apart(const Document &doc, const Layer &layer)
+{
+  if (layer_is_deformed(doc, layer)) {
+    return true;
+  }
+  const std::vector<const Layer *> flat = document_layers_flat(doc);
+  std::set<uint64_t> of = {layer.id};
+  for (size_t was = 0; was != of.size();) {
+    was = of.size();
+    for (const Layer *copy : flat) {
+      if (!copy->is_reference() || !of.contains(copy->reference_source) || !of.insert(copy->id).second) {
+        continue;
+      }
+      const ReferenceSettings &own = copy->reference;
+      if (!own.points.empty() || !own.handles.empty() || !own.weights.empty() || layer_is_deformed(doc, *copy)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /* After a delete: a shape broken apart keeps its biggest part, the others becoming copies of it. */
-static void split_shapes_after(Layer &layer, const std::map<uint64_t, int> &before)
+static void split_shapes_after(const Context &C, Layer &layer, const std::map<uint64_t, int> &before)
 {
   if (shapes_follow_points(layer)) {
-    drawing_shapes_split(layer.drawing, before);
+    drawing_shapes_split(layer.drawing, before, layer_bent_apart(*C.document, layer));
   }
 }
 
@@ -615,7 +669,7 @@ static OpStatus trim_to_line_art_exec(Context &C)
       changed |= drawing_lines_keep(
           drawing, {},
           [&](const std::vector<float2> &path, float half) { return line_art_keep(*regions, path, half); }, regions->ps,
-          thin, false);
+          thin, false, 0, layer_bent_apart(*C.document, *layer));
     }
   }
   if (!changed) {
@@ -732,7 +786,8 @@ static OpStatus lines_connect_exec(Context &C)
     }
     /* Picked on both sides (or along the axis, which is on both): joined all together, the same on each. */
     how.mirrored = false;
-    if (layer_mirror_x_self(doc, layer->id)) {
+    how.either_side = layer_mirror_x_self(doc, layer->id);
+    if (how.either_side) {
       for (const uint64_t id : sides[0]) {
         bool axis = true;
         for (const int p : shape_points(drawing, drawing.shapes[size_t(drawing_shape_index(drawing, id))])) {
@@ -1161,6 +1216,9 @@ void vector_operators_register()
         op_arg_used(C, "axis", middle ? "SELECTION" : "LAYER");
       }
       const bool weights = !match_shape && op_arg_bool(C, "weights");
+      /* A locked partner is copied from, never onto: a pair that would change it is left out. */
+      std::vector<uint64_t> locked_out;
+      const Layer *first_locked = nullptr;
       /* Each layer has to pair up before any changes. */
       for (auto &[id, partner] : partner_of) {
         Layer trial = *layer_find(doc, id), trial_partner = *partner;
@@ -1186,6 +1244,17 @@ void vector_operators_register()
                         "Select as many points as its partner layer has on the other side", "Uneven sides");
           return OpStatus::Cancelled;
         }
+        if (partner->locked && !(trial_partner.drawing == partner->drawing)) {
+          locked_out.push_back(id);
+          first_locked = first_locked ? first_locked : partner;
+        }
+      }
+      for (const uint64_t id : locked_out) {
+        partner_of.erase(id);
+      }
+      if (first_locked && layers.empty() && partner_of.empty()) {
+        layer_locked_refused(*first_locked);
+        return OpStatus::Cancelled;
       }
       for (Layer *layer : layers) {
         VectorDrawing trial = layer->drawing;
@@ -1242,6 +1311,9 @@ void vector_operators_register()
         layer_symmetrize_with_partner(doc, *layer, *partner, from, threshold, setup,
                                       weights ? &flip : nullptr, nullptr, match_shape ? &match : nullptr,
                                       match_shape ? &partner_match : nullptr);
+      }
+      if (first_locked) {
+        report(ReportType::Warning, layers_locked_left_text(locked_out.size()));
       }
       return layers.empty() && partner_of.empty() ? OpStatus::Cancelled : OpStatus::Finished;
     };
@@ -1371,7 +1443,7 @@ void vector_operators_register()
                       const std::map<uint64_t, int> parts = drawing_point_parts(drawing);
                       if (edges) {
                         drawing_delete_edges(drawing, drawing_selected_edges(drawing));
-                        split_shapes_after(*layer, parts);
+                        split_shapes_after(C, *layer, parts);
                         continue;
                       }
                       std::vector<bool> remove(drawing.points.size());
@@ -1379,7 +1451,7 @@ void vector_operators_register()
                         remove[i] = drawing.points[i].selected;
                       }
                       drawing_remove_points(drawing, remove);
-                      split_shapes_after(*layer, parts);
+                      split_shapes_after(C, *layer, parts);
                     }
                     return OpStatus::Finished;
                   });
@@ -1467,11 +1539,17 @@ void vector_operators_register()
                             }
                           }
                         });
-                        /* The modifiers that go by it. */
-                        for (Modifier &m : layer->modifiers) {
-                          for (std::string *used : {&m.bevel_group, &m.follow_limit_group}) {
-                            if (*used == was) {
-                              *used = now;
+                        /* The modifiers that go by it, those of its live copies too (a copy's copy is one of the original's): they
+                         * have its groups. */
+                        for (const Layer *l : document_layers_flat(*C.document)) {
+                          if (l->id != layer->id && !(l->is_reference() && l->reference_source == layer->id)) {
+                            continue;
+                          }
+                          for (Modifier &m : layer_find(*C.document, l->id)->modifiers) {
+                            for (std::string *used : {&m.bevel_group, &m.subdiv_group, &m.follow_limit_group}) {
+                              if (*used == was) {
+                                *used = now;
+                              }
                             }
                           }
                         }
@@ -1644,7 +1722,7 @@ void vector_operators_register()
                         removed |= remove[i];
                       }
                       drawing_remove_points(layer->drawing, remove);
-                      split_shapes_after(*layer, parts);
+                      split_shapes_after(C, *layer, parts);
                     }
                     return removed ? OpStatus::Finished : OpStatus::Cancelled;
                   });
@@ -1660,7 +1738,8 @@ void vector_operators_register()
                         was_closed.push_back(curve.closed);
                       }
                       const uint64_t look = join_look(C, layer);
-                      if (picked.size() == 2 && drawing_make_segment(layer.drawing, picked[0], picked[1])) {
+                      if (picked.size() == 2 && drawing_make_segment(layer.drawing, picked[0], picked[1], C.document->frame_current))
+                      {
                         /* The curve it closed, with nothing on it, shows as a shape. Joining two curves (their number
                          * one less) closes none. */
                         std::vector<bool> closed(layer.drawing.curves.size(), false);
@@ -1678,16 +1757,22 @@ void vector_operators_register()
                       /* Whole loops picked: a fill of each that has none, then one fill of them all, as F
                        * fills a loop. */
                       int filled = 0;
+                      bool intersects = false;
                       each_mirror_side(C, [&](Layer &layer) {
                         filled += drawing_fill_loops(layer.drawing, style);
-                        made += drawing_join_fills(layer.drawing) > 0;
+                        made += drawing_join_fills(layer.drawing, &intersects) > 0;
                       });
+                      if (intersects) {
+                        report(ReportType::Warning, JOIN_FILLS_INTERSECT);
+                      }
                       if (made || filled) {
                         C.undo_name = made ? "Join Fills" : "Fill Loop";
                         return OpStatus::Finished;
                       }
-                      report(ReportType::Warning, "Select two points not already joined by a segment, or whole loops to "
-                                                  "fill");
+                      if (!intersects) {
+                        report(ReportType::Warning, "Select two points not already joined by a segment, or whole loops to "
+                                                    "fill");
+                      }
                       return OpStatus::Cancelled;
                     }
                     return OpStatus::Finished;
@@ -1696,9 +1781,15 @@ void vector_operators_register()
                   "Make one shape of the selected loops, inner loops cutting holes",
                   UNDO, editable_with_selection_poll, [](Context &C) {
                     int joined = 0;
-                    each_mirror_side(C, [&](Layer &layer) { joined += drawing_join_fills(layer.drawing) > 0; });
+                    bool intersects = false;
+                    each_mirror_side(C, [&](Layer &layer) {
+                      joined += drawing_join_fills(layer.drawing, &intersects) > 0;
+                    });
+                    if (intersects || !joined) {
+                      report(ReportType::Warning, intersects ? JOIN_FILLS_INTERSECT :
+                                                               "Select two or more whole loops to fill together");
+                    }
                     if (!joined) {
-                      report(ReportType::Warning, "Select two or more whole loops to fill together");
                       return OpStatus::Cancelled;
                     }
                     return OpStatus::Finished;
@@ -1724,9 +1815,12 @@ void vector_operators_register()
                   "Split each selected shape into a shape per loop",
                   UNDO, editable_with_selection_poll, [](Context &C) {
                     int made = 0;
-                    each_mirror_side(C, [&](Layer &layer) { made += drawing_separate_fills(layer.drawing); });
+                    each_mirror_side(C, [&](Layer &layer) {
+                      made += drawing_separate_fills(layer.drawing, layer_bent_apart(*C.document, layer));
+                    });
                     if (!made) {
-                      report(ReportType::Warning, "Select a shape of several loops to separate");
+                      report(ReportType::Warning, "Select a shape of several loops to separate (an Exclude sub shape that "
+                                                  "can lie over them all keeps them one)");
                       return OpStatus::Cancelled;
                     }
                     return OpStatus::Finished;
@@ -1741,7 +1835,7 @@ void vector_operators_register()
                       }
                       const std::map<uint64_t, int> parts = drawing_point_parts(layer->drawing);
                       deleted += drawing_delete_edges(layer->drawing, drawing_selected_edges(layer->drawing));
-                      split_shapes_after(*layer, parts);
+                      split_shapes_after(C, *layer, parts);
                     }
                     return deleted ? OpStatus::Finished : OpStatus::Cancelled;
                   });
@@ -1764,7 +1858,7 @@ void vector_operators_register()
                       dissolved |= !selected.empty();
                       const std::map<uint64_t, int> parts = drawing_point_parts(drawing);
                       drawing_dissolve_points(drawing, selected);
-                      split_shapes_after(*layer, parts);
+                      split_shapes_after(C, *layer, parts);
                     }
                     return dissolved ? OpStatus::Finished : OpStatus::Cancelled;
                   });
@@ -2250,13 +2344,6 @@ void vector_operators_register()
         return OpStatus::Cancelled;
       }
       C.wm->tool_settings.tool = tool;
-      /* The Motion Path tool edits paths: chosen with them off, it shows them (not an undo step, as a tool isn't). */
-      if (tool == Tool::MotionPath && C.document && !C.document->motion_paths) {
-        C.document->motion_paths = true;
-        if (C.undo) {
-          C.undo->mark_changed();
-        }
-      }
       return OpStatus::Finished;
     };
     operators().add(std::move(ot));
@@ -2594,6 +2681,7 @@ void vector_operators_register()
                     }
                     if (C.wm->mouse_in_viewport) {
                       C.wm->transform_request = 'G';
+                      C.wm->transform_from_duplicate = true;
                     }
                     return OpStatus::Finished;
                   });

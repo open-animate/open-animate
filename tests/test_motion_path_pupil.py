@@ -1,7 +1,7 @@
 """Motion paths: what a sweep of a pupil's path (a controller's knob, Custom timing through control points, an
 overshoot) found, each kept fixed. Dots through control points go as the stretch's speeds say (no bunching where the
-path without them would turn sharply, so Blend Speed evens what is seen); undoing a stroke keeps the paths the Motion
-Path tool turned on; Slide on a stretch with control points lands where it is dragged, keeps an overshoot elsewhere
+path without them would turn sharply, so Blend Speed evens what is seen); undoing a stroke leaves Motion Paths
+on or off as it was; Slide on a stretch with control points lands where it is dragged, keeps an overshoot elsewhere
 in the stretch, and a dot in the overshoot follows the mouse there; a key added on a stretch with handles, eases,
 Custom timing or control points, or past its key in an overshoot, leaves every dot where it was, and so does a control
 point added; G past a controller's box goes as far as the edge.
@@ -99,21 +99,22 @@ curvy(ball)
 least, most = spread(ball, 10, 30)
 assert most / least < 1.02, ("each dot as far along the path as its progress", least, most)
 
-# --- Undo keeps the paths the Motion Path tool showed ----------------------------------------------------------------
+# --- Undo leaves Motion Paths as it was, on or off -------------------------------------------------------------------
 assert ops.wm.read_homefile() == {'FINISHED'}
 doc.auto_key = False
 assert not doc.motion_paths
 ball = mover({10: (0.0, 0.0), 30: (1.0, 0.0)})
 assert ops.wm.tool_motion_path() == {'FINISHED'}
-assert doc.motion_paths, "the tool turns them on"
+assert not doc.motion_paths, "the tool leaves them off"
 doc.frame_current = 20
 at = dots(ball)
 assert ops.anim.motion_path_stroke(brush="BLEND_SPEED", points=f"{at[12][0]},{at[12][1]};{at[18][0]},{at[18][1]}",
                                    radius="0.2", strength="1") == {'FINISHED'}
 assert ops.ed.undo() == {'FINISHED'}
-assert doc.motion_paths, "undoing the stroke leaves them shown"
+assert not doc.motion_paths, "undoing the stroke leaves them off"
+doc.motion_paths = True
 assert ops.ed.redo() == {'FINISHED'}
-assert doc.motion_paths
+assert doc.motion_paths, "redoing it leaves them on"
 
 # --- Slide on a stretch with control points: where it is dragged -----------------------------------------------------
 start()
@@ -246,16 +247,18 @@ pupil = layers.active
 ops.layer.move_to_group(group=str(rig.id))
 pupil.add_curve([(0.0, 0.0), (0.2, 0.0)])
 assert ops.layer.parent_bone_set(bone="eye") == {'FINISHED'}
-assert ops.anim.action_new(name="eye_r") == {'FINISHED'}
-doc.frame_current = 40
-pupil.set_point(1, (0.3, 0.0))
-doc.frame_current = 0
-doc.action = ""
+for name in ("eye_r", "eye_u"):  # (two axes: a slider has no path)
+    assert ops.anim.action_new(name=name) == {'FINISHED'}
+    doc.frame_current = 40
+    pupil.set_point(1, (0.3, 0.0))
+    doc.frame_current = 0
+    doc.action = ""
 layers.active = rig
 ops.armature.select_none()
 rig.select_bone("eye")
 assert ops.armature.bone_convert(type="CONTROLLER_2D") == {'FINISHED'}
 assert ops.armature.controller_side(side="RIGHT", action="eye_r") == {'FINISHED'}
+assert ops.armature.controller_side(side="UP", action="eye_u") == {'FINISHED'}
 eye = next(b for b in rig.bones if b["name"] == "eye")
 assert eye["contain_knob"]
 size = eye["controller_frame_size"]
@@ -278,6 +281,7 @@ assert close(knob, (40.0, 0.0), 0.05), ("the key at the edge, not past it", knob
 
 
 # --- A Grab on a target its position keys don't move: refused, its path handles left alone ---------------------------
+assert ops.armature.controller_side(side="UP", action="") == {'FINISHED'}  # (a slider again: no room up or down)
 doc.auto_key = True
 doc.frame_current = 45
 rig.bone_set("eye", knob=(5.0, 0.0))

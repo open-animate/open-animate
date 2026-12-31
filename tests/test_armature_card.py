@@ -102,8 +102,18 @@ pick("Art")
 assert ops.object.modifier_add(type="ARMATURE") == FIN
 assert ops.object.modifier_add(type="ARMATURE") == NO, "one each"
 m = armature("Art")
-assert (m["follow"], m["bone"], m["set_aside_by"], m["in_bone_group"]) == ("WEIGHTS", "", "", True), m
-assert still("Art"), "no weights yet"
+assert (m["follow"], m["set_aside_by"], m["in_bone_group"]) == ("BONE", "", True), m
+assert m["bone"] in [b["name"] for b in find("Rig").bones], "a new one follows a bone to start with"
+assert find("Art").parent_bone_deform == "CURVE"
+# The active bone, where there is one; and a new one's settings, not those of the one taken off.
+fresh()
+find("Rig").select_bone("Arm")
+pick("Art")
+assert ops.object.modifier_add(type="ARMATURE") == FIN
+assert armature("Art")["bone"] == "Arm" and turns("Art")
+assert ops.layer.parent_bone_set(deform="LAYER") == FIN and find("Art").parent_bone_deform == "LAYER"
+assert ops.object.modifier_remove(index=str(index("Art"))) == FIN
+assert ops.object.modifier_add(type="ARMATURE") == FIN and find("Art").parent_bone_deform == "CURVE"
 
 # --- Automatic Weights adds it, and one undo takes both back
 fresh()
@@ -133,6 +143,7 @@ assert ops.wm.save_as_mainfile(filepath=path) == FIN and ops.wm.open_mainfile(fi
 assert armature("Art") is None and still("Art"), "nor by opening the file"
 pick("Art")
 assert ops.object.modifier_add(type="ARMATURE") == FIN and turns("Art")
+assert armature("Art")["follow"] == "WEIGHTS", "its weights are what it goes by again"
 # Nor does it stay off once a point is given a weight again.
 assert ops.object.modifier_remove(index=str(index("Art"))) == FIN
 art, rig = pick("Art"), find("Rig")
@@ -161,7 +172,7 @@ fresh()
 pick("Art")
 assert ops.layer.parent_bone_set(bone="Arm") == FIN
 assert armature("Art")["follow"] == "BONE" and armature("Art")["bone"] == "Arm" and turns("Art")
-for deform in ("LAYER", "POINTS", "CURVE"):
+for deform in ("LAYER", "CURVE"):
     assert ops.layer.parent_bone_set(deform=deform) in (FIN, NO)
     assert turns("Art"), deform
     find("Art").modifier_set(index("Art"), show_viewport=False)
@@ -205,7 +216,7 @@ pick("Hand")
 assert ops.object.modifier_add(type="ARMATURE") == FIN
 assert armature("Hand")["follow"] == "BONE" and armature("Hand")["bone"] == "", armature("Hand")
 assert still("Art") and still("Own"), "no bone picked: the group moves nothing"
-for deform in ("LAYER", "POINTS", "CURVE"):
+for deform in ("LAYER", "CURVE"):
     pick("Hand")
     assert ops.layer.parent_bone_set(bone="Arm", deform=deform) == FIN
     assert turns("Art") and turns("Own"), deform

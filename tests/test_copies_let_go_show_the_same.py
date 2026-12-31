@@ -182,6 +182,39 @@ for how in ("break", "delete"):
         assert let_go(how, copy, outer) == ([], ""), (how, last)
 
 
+# --- And one its own keys turn over, in a rig with an action: with the two keys it had, none that flips it and spins it round to show the same -----
+for how in ("break", "delete"):
+    for last in (4, 6):
+        new()
+        rig = bones(0, 0, 0)
+        first, second = square("first"), square("second", .6)
+        plain, turned_over = group("plain", first), group("turned over", second)
+        outer = group("outer", plain, turned_over)
+        into(outer, rig)
+        the(turned_over).scale_x = -1
+        the(second).scale_x = .6
+        go(last)
+        the(second).scale_x = -1
+        go(0)
+        alone(rig)
+        assert ops.anim.action_new(name="Act") == FIN
+        go(10)
+        the(rig).bone_set("B2", angle=.3)
+        go(0)
+        alone(rig)
+        assert ops.anim.action_set(name="") == FIN
+        copy = copy_of(outer)
+        into(inside(copy, "second"), inside(copy, "plain"))
+        moved = inside(copy, "second")
+        assert let_go(how, copy, outer) == ([], ""), (how, last)
+        turns = []
+        for frame in range(last + 1):
+            go(frame)
+            turns.append(the(moved).rotation)
+        assert max(turns) - min(turns) < 1e-3, ("spun round", how, last, turns)
+        go(0)
+
+
 # --- Moved about in the copy, in groups on bones, sized unevenly, or beside a drawing of its own: broken alone or its original deleted, the
 # same ------------------------------------------------------------------------------------------------------------------------------------
 def moved_beside_a_bone(parts, copy_made):

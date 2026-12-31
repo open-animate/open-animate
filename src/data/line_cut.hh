@@ -59,9 +59,9 @@ using LineKeepFind = std::function<std::optional<LineKeep>(const std::vector<flo
 /* Cuts lines to where they may be (Trim at Line Art): those of `curves`, or with none given the selected shapes'. Every
  * part of a line that is within stays, each a line of its own, its ends drawn back until their round caps are covered;
  * with `thin` a line is narrowed where its side reaches past too, as the widest stamp that fits (Eraser Edge's), instead.
- * Along a fill the line is hidden and the fill stays, but with `open_fills` a filled shape cut loses its fill. False:
- * nothing was cut. */
+ * Along a fill the line is hidden and the fill stays, but with `open_fills` a filled shape cut loses its fill. `bent`: as
+ * for drawing_shapes_split. False: nothing was cut. */
 bool drawing_lines_keep(VectorDrawing &drawing, const std::vector<int> &curves, const LineKeepFind &find, float pixel,
-                        bool thin, bool open_fills, int frame = 0);
+                        bool thin, bool open_fills, int frame = 0, bool bent = false);
 
 }  // namespace oanim

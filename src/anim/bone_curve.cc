@@ -280,6 +280,22 @@ static float2 bezier_tangent(const std::array<float2, 4> &p, float t)
 /* Steps along each bone's curve. */
 static constexpr int LINE_STEPS = 16;
 
+/* How wide a pose makes the bone against its rest. */
+static float width_of(const BonePose &pose)
+{
+  const float was = distance(pose.setup_head, pose.setup_tail), is = distance(pose.head, pose.tail);
+  if (was < 1e-9f || is < 1e-9f) {
+    return 1.0f;
+  }
+  return std::abs(pose.skin.a * pose.skin.d - pose.skin.b * pose.skin.c) * was / is;
+}
+
+static float stretch_of(const BonePose &pose)
+{
+  const float was = distance(pose.setup_head, pose.setup_tail);
+  return was < 1e-9f ? 1.0f : distance(pose.head, pose.tail) / was;
+}
+
 BoneCurveLine bone_curve_line(const Layer &armature, const std::vector<BonePose> &poses,
                               const std::vector<size_t> &chain, bool rest, bool setup_frame)
 {
@@ -288,6 +304,8 @@ BoneCurveLine bone_curve_line(const Layer &armature, const std::vector<BonePose>
     const std::array<float2, 4> p = bone_curve_controls(armature, poses, chain[j], rest, setup_frame);
     line.bone_starts.push_back(float(line.points.empty() ? 0 : line.points.size() - 1));
     line.sides.push_back(chain[j] < poses.size() ? side_of(poses[chain[j]], rest) : 1.0f);
+    line.widths.push_back(chain[j] < poses.size() && !rest ? width_of(poses[chain[j]]) : 1.0f);
+    line.stretches.push_back(chain[j] < poses.size() && !rest ? stretch_of(poses[chain[j]]) : 1.0f);
     for (int k = 0; k <= LINE_STEPS; k++) {
       const float t = float(k) / LINE_STEPS;
       const float2 tangent = bezier_tangent(p, t);
@@ -342,32 +360,223 @@ static LinePlace line_place(const BoneCurveLine &line, float s)
 /* The side of the bone `s` along the line (past either end, the end bone's). */
 static float line_side(const BoneCurveLine &line, float s)
 {
+  /* (A place at a joint is the bone's that starts there, a rounding step before it too.) */
+  const float hair = line.along.empty() ? 0.0f : 1e-5f * line.along.back();
   size_t j = 0;
-  while (j + 1 < line.sides.size() && line.bone_starts[j + 1] <= s) {
+  while (j + 1 < line.sides.size() && line.bone_starts[j + 1] <= s + hair) {
     j++;
   }
   return j < line.sides.size() ? line.sides[j] : 1.0f;
 }
 
-/* How far along the line now a place `s` along it at rest is: as far along the same bone. */
-static float line_remap(float s, const std::vector<float> &from, const std::vector<float> &to)
+/* --- The bones' stretch along a drawing (Head and Tail) ------------------------------------------------------ */
+
+/* Pieces along each bone the stretch is worked out in. */
+static constexpr int FIT_CELLS = 64;
+/* The body's blend into an end kept its size, as part of the body. */
+static constexpr float FIT_BLEND = 0.25f;
+/* The least of its own length the body is squashed to before the ends shrink with it. */
+static constexpr float FIT_LEAST = 0.15f;
+
+static float mix(float a, float b, float t)
 {
-  if (s <= 0.0f || from.size() != to.size() || from.empty()) {
-    return s;
-  }
-  const size_t m = from.size() - 1;
-  if (s >= from[m]) {
-    return to[m] + s - from[m];
-  }
-  size_t j = 0;
-  while (j + 1 < m && from[j + 1] < s) {
-    j++;
-  }
-  const float w = from[j + 1] - from[j];
-  return to[j] + (w > 0.0f ? (s - from[j]) / w : 0.0f) * (to[j + 1] - to[j]);
+  return a + (b - a) * t;
 }
 
-Transform2D bone_curve_line_skin(const BoneCurveLine &rest, const BoneCurveLine &now, float2 q, BoneAttach from)
+static float smooth_step(float t)
+{
+  t = clamp01(t);
+  return t * t * (3.0f - 2.0f * t);
+}
+
+/* Makes pieces first..last (each `density` as long as at rest, 1 / FIT_CELLS of its bone's `lengths`) `want` times as
+ * long all together, the pieces of the body (`weight` 1) taking what they can of it. */
+static void fit_stretch(std::vector<float> &density, const std::vector<float> &weight, const std::vector<float> &lengths,
+                        size_t first, size_t last, float want)
+{
+  float total = 0.0f, body = 0.0f;
+  for (size_t i = first; i < last; i++) {
+    total += density[i] * lengths[i];
+    body += density[i] * lengths[i] * weight[i];
+  }
+  const float part = total > 0.0f ? body / total : 0.0f;
+  if (part < 1e-6f || want == 1.0f) {
+    return;
+  }
+  /* Shorter than the ends leave room for: these shrink too. */
+  const float least = 1.0f - part * (1.0f - FIT_LEAST);
+  const float all = want < least ? want / least : 1.0f;
+  const float more = want < least ? FIT_LEAST - 1.0f : (want - 1.0f) / part;
+  for (size_t i = first; i < last; i++) {
+    density[i] *= all * (1.0f + weight[i] * more);
+  }
+}
+
+float bone_end_amount_beside(float amount, float was)
+{
+  return amount > 0.0f ? std::min(was, std::max(0.0f, 0.9f - amount)) : was;
+}
+
+BoneCurveFit bone_curve_fit(const BoneCurveLine &rest, const BoneCurveLine &now, float head, float tail)
+{
+  BoneCurveFit fit;
+  const size_t bones = rest.sides.size();
+  if (rest.empty() || now.empty() || now.sides.size() != bones || rest.bone_starts.size() != bones + 1 ||
+      now.bone_starts.size() != bones + 1)
+  {
+    return fit;
+  }
+  const float total = rest.along.back();
+  if (total < 1e-9f) {
+    return fit;
+  }
+  head = clamp01(head);
+  tail = std::min(clamp01(tail), 1.0f - head);
+  const float middle = 1.0f - head - tail;
+  /* (The blend grows in with the amount, so the first percent of one changes the drawing by no more than the next.) */
+  const float blend = middle * FIT_BLEND;
+  const float head_blend = blend * clamp01(head / 0.1f), tail_blend = blend * clamp01(tail / 0.1f);
+  const auto weight_at = [&](float u) {
+    if (middle < 1e-6f) {
+      return 0.0f;
+    }
+    const float a = head <= 0.0f ? 1.0f : head_blend > 0.0f ? smooth_step((u - head) / head_blend) : 1.0f;
+    const float b = tail <= 0.0f ? 1.0f : tail_blend > 0.0f ? smooth_step((1.0f - tail - u) / tail_blend) : 1.0f;
+    return a * b;
+  };
+  const size_t n = bones * FIT_CELLS;
+  std::vector<float> weight(n), lengths(n);
+  fit.at.resize(n + 1);
+  fit.density.assign(n, 1.0f);
+  for (size_t j = 0; j < bones; j++) {
+    const float from = rest.bone_starts[j], cell = (rest.bone_starts[j + 1] - from) / FIT_CELLS;
+    for (size_t k = 0; k < FIT_CELLS; k++) {
+      const size_t i = j * FIT_CELLS + k;
+      fit.at[i] = from + cell * float(k);
+      lengths[i] = cell;
+      /* (Its middle over the piece: a body thinner than one still counts for what it is.) */
+      for (int part = 0; part < 16; part++) {
+        weight[i] += weight_at((from + cell * (float(k) + (float(part) + 0.5f) / 16.0f)) / total) / 16.0f;
+      }
+    }
+  }
+  fit.at[n] = total;
+  float part = 0.0f;
+  for (size_t i = 0; i < n; i++) {
+    part += weight[i] * lengths[i] / total;
+  }
+  /* One end near all of the bone lets go of the other: at 1 nothing stretches. */
+  const float reach = head > 0.0f && tail > 0.0f ? 1.0f : clamp01(part / 0.08f);
+  const auto curve_stretch = [&](size_t j) {
+    const float was = rest.bone_starts[j + 1] - rest.bone_starts[j];
+    return was > 1e-9f ? (now.bone_starts[j + 1] - now.bone_starts[j]) / was : 1.0f;
+  };
+  /* A chain: each bone's own stretch along what of the body lies on it, so its joints stay on the drawing's; what a bone
+   * inside an end can't take goes to all of the body, below. */
+  for (size_t j = 0; bones > 1 && j < bones; j++) {
+    float mine = 0.0f;
+    for (size_t i = j * FIT_CELLS; i < (j + 1) * FIT_CELLS; i++) {
+      mine += weight[i] / FIT_CELLS;
+    }
+    fit_stretch(fit.density, weight, lengths, j * FIT_CELLS, (j + 1) * FIT_CELLS,
+                1.0f + (curve_stretch(j) - 1.0f) * smooth_step(mine / 0.16f));
+  }
+  float long_now = 0.0f;
+  for (size_t i = 0; i < n; i++) {
+    long_now += fit.density[i] * lengths[i];
+  }
+  if (long_now > 1e-9f) {
+    fit_stretch(fit.density, weight, lengths, 0, n, 1.0f + (now.along.back() / long_now - 1.0f) * reach);
+  }
+  fit.to.resize(n + 1);
+  fit.to[0] = 0.0f;
+  for (size_t i = 0; i < n; i++) {
+    fit.to[i + 1] = fit.to[i] + fit.density[i] * lengths[i];
+  }
+  if (tail > head) {
+    const float shift = now.along.back() - fit.to[n];
+    for (float &to : fit.to) {
+      to += shift;
+    }
+  }
+  /* Past an end kept its size the drawing goes on in its own, on a bone too short for both ends as well: there is room out
+   * there. Past one that isn't, stretched with the bone there (which bending alone doesn't). */
+  const auto past = [&](size_t j) { return 1.0f + ((j < now.stretches.size() ? now.stretches[j] : 1.0f) - 1.0f) * reach; };
+  const float head_kept = smooth_step(head / 0.05f), tail_kept = smooth_step(tail / 0.05f);
+  fit.before = mix(past(0), 1.0f, head_kept);
+  fit.after = mix(past(bones - 1), 1.0f, tail_kept);
+  /* How wide: each bone's own width, one running into the next about their joint; an end kept its size keeps this too. */
+  fit.width.resize(n);
+  for (size_t j = 0; j < bones; j++) {
+    const auto width_of = [&](size_t b) { return b < now.widths.size() ? now.widths[b] : 1.0f; };
+    for (size_t k = 0; k < FIT_CELLS; k++) {
+      const float u = (float(k) + 0.5f) / FIT_CELLS;
+      float wide = width_of(j);
+      if (j > 0 && u < 0.25f) {
+        wide = mix(0.5f * (wide + width_of(j - 1)), wide, smooth_step(u / 0.25f));
+      }
+      else if (j + 1 < bones && u > 0.75f) {
+        wide = mix(0.5f * (wide + width_of(j + 1)), wide, smooth_step((1.0f - u) / 0.25f));
+      }
+      const size_t i = j * FIT_CELLS + k;
+      const float at = (fit.at[i] + 0.5f * lengths[i]) / total;
+      float mine = weight[i];
+      if (at < head + head_blend) {
+        mine = std::max(mine, 1.0f - head_kept);
+      }
+      else if (at > 1.0f - tail - tail_blend) {
+        mine = std::max(mine, 1.0f - tail_kept);
+      }
+      fit.width[i] = 1.0f + (wide - 1.0f) * mine * reach;
+    }
+  }
+  return fit;
+}
+
+namespace {
+struct FitPlace {
+  float along, density, width;
+};
+}  // namespace
+
+/* Where the place `s` along the line at rest is along it now, and how stretched and how wide the drawing is there. */
+static FitPlace fit_place(const BoneCurveFit &fit, float s)
+{
+  if (fit.density.empty()) {
+    return {s, 1.0f, 1.0f};
+  }
+  if (s <= 0.0f) {
+    return {fit.to.front() + s * fit.before, fit.before, fit.width.front()};
+  }
+  if (s >= fit.at.back()) {
+    return {fit.to.back() + (s - fit.at.back()) * fit.after, fit.after, fit.width.back()};
+  }
+  const size_t n = fit.density.size();
+  const size_t i = std::min(size_t(std::upper_bound(fit.at.begin(), fit.at.end(), s) - fit.at.begin()), n) - 1;
+  const float cell = fit.at[i + 1] - fit.at[i];
+  const float u = cell > 0.0f ? (s - fit.at[i]) / cell : 0.0f;
+  /* Between the middles of the pieces (of the same bone: two may stretch unlike each other). */
+  const size_t to = u < 0.5f ? (i % FIT_CELLS == 0 ? i : i - 1) : (i % FIT_CELLS == FIT_CELLS - 1 ? i : i + 1);
+  const float part = std::abs(u - 0.5f);
+  return {mix(fit.to[i], fit.to[i + 1], u), mix(fit.density[i], fit.density[to], part),
+          mix(fit.width[i], fit.width[to], part)};
+}
+
+float bone_curve_fit_along(const BoneCurveFit &fit, float s)
+{
+  return fit_place(fit, s).along;
+}
+
+BoneCurvePlace bone_curve_line_at(const BoneCurveLine &line, float along)
+{
+  if (line.empty()) {
+    return {};
+  }
+  const LinePlace place = line_place(line, along);
+  return {place.at, place.tangent};
+}
+
+Transform2D bone_curve_line_skin(const BoneCurveLine &rest, const BoneCurveLine &now, const BoneCurveFit &fit, float2 q)
 {
   if (rest.empty() || now.empty()) {
     return {};
@@ -394,20 +603,14 @@ Transform2D bone_curve_line_skin(const BoneCurveLine &rest, const BoneCurveLine 
   const LinePlace was = line_place(rest, s);
   const float2 r = q - was.at;
   const float along = dot(r, was.tangent), across = dot(r, perpendicular(was.tangent));
-  const float s_now = from == BoneAttach::Head   ? s
-                      : from == BoneAttach::Tail ? now.along.back() - (rest.along.back() - s)
-                                                 : line_remap(s, rest.bone_starts, now.bone_starts);
-  const LinePlace is = line_place(now, s_now);
-  if (line_side(now, s_now) < 0.0f) {
-    /* Flipped: on the line's other side, mirrored across it. */
-    const float2 moved = is.at + is.tangent * along - perpendicular(is.tangent) * across;
-    return Transform2D::translate(moved) * Transform2D::rotate(angle_of(is.tangent)) *
-           Transform2D::scaling({1.0f, -1.0f}) * Transform2D::rotate(-angle_of(was.tangent)) *
-           Transform2D::translate(-q);
-  }
-  const float2 moved = is.at + is.tangent * along + perpendicular(is.tangent) * across;
-  const float turn = std::atan2(cross(was.tangent, is.tangent), dot(was.tangent, is.tangent));
-  return Transform2D::translate(moved) * Transform2D::rotate(turn) * Transform2D::translate(-q);
+  const FitPlace place = fit_place(fit, s);
+  const LinePlace is = line_place(now, place.along);
+  /* Along a flipped bone, on the line's other side, mirrored across it. */
+  const float width = line_side(now, place.along) < 0.0f ? -place.width : place.width;
+  const float2 moved = is.at + is.tangent * along + perpendicular(is.tangent) * (across * width);
+  return Transform2D::translate(moved) * Transform2D::rotate(angle_of(is.tangent)) *
+         Transform2D::scaling({place.density, width}) * Transform2D::rotate(-angle_of(was.tangent)) *
+         Transform2D::translate(-q);
 }
 
 bool bone_curve_chain_reaches(const Layer &armature, uint64_t start, uint64_t end)
@@ -426,7 +629,7 @@ bool layer_curve_chain_extend(const Layer &armature, const Layer &layer, uint64_
                               bool *inside, std::string *why)
 {
   top = layer.parent_bone;
-  end = layer.parent_bone_curve && layer.parent_bone_chain_end != 0 ? layer.parent_bone_chain_end : top;
+  end = layer.points_follow_bone() && layer.parent_bone_chain_end != 0 ? layer.parent_bone_chain_end : top;
   if (inside) {
     *inside = false;
   }
@@ -460,9 +663,10 @@ bool layer_curve_chain_extend(const Layer &armature, const Layer &layer, uint64_
   return false;
 }
 
-std::vector<size_t> layer_curve_chain(const Layer &armature, const Layer &layer)
+/* The bones Deform: Curve runs along, whether or not they do more to the drawing than the one bone's move. */
+static std::vector<size_t> curve_bones(const Layer &armature, const Layer &layer)
 {
-  if (!layer.points_follow_bone() || !layer.parent_bone_curve) {
+  if (!layer.points_follow_bone()) {
     return {};
   }
   const int start = bone_index(armature, layer.parent_bone);
@@ -482,10 +686,28 @@ std::vector<size_t> layer_curve_chain(const Layer &armature, const Layer &layer)
   return {size_t(start)};
 }
 
+std::vector<size_t> layer_curve_chain(const Layer &armature, const Layer &layer)
+{
+  std::vector<size_t> chain = curve_bones(armature, layer);
+  /* One straight bone stretching all of it: its own move says the same, and holds a skew too. */
+  if (chain.size() == 1 && layer.parent_bone_head <= 0.0f && layer.parent_bone_tail <= 0.0f &&
+      !bone_curve_has(armature.bones[chain.front()]))
+  {
+    return {};
+  }
+  return chain;
+}
+
+bool layer_bends_along_curve(const Document &doc, const Layer &layer)
+{
+  const Layer *armature = layer_armature(doc, layer.id);
+  return armature && !layer_curve_chain(*armature, layer).empty();
+}
+
 bool layer_curve_bones_bendy(Layer &armature, const Layer &layer)
 {
   bool changed = false;
-  for (const size_t i : layer_curve_chain(armature, layer)) {
+  for (const size_t i : curve_bones(armature, layer)) {
     changed = changed || !armature.bones[i].bendy;
     armature.bones[i].bendy = true;
   }

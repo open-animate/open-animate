@@ -359,4 +359,37 @@ for how in ("merge", "distance", "connect"):
     now = layer.shown()[1][0]
     assert len(now[0]) == 2 and now[1] and str(layer.shapes[0]) == was, (how, now, was, layer.shapes[0])
 
+# --- With Mirror X, on a layer that shows sheared or turned in an unevenly sized group, a gap shows wider on one side than on
+# the other: what joins on one side joins on the other, with one side's lines picked or both
+for how in ("plain", "sheared", "turned in an uneven group"):
+    for one_side in (False, True):
+        joined = []
+        for gap in [0.08 + 0.01 * i for i in range(19)]:
+            ops.wm.read_homefile(confirmed="1")
+            layer = L.active
+            assert ops.layer.mirror_x_set(on="1") == DONE
+            for s in (1, -1):
+                layer.add_curve([(s * .5, .3), (s * .35, .2), (s * .2, .1)], closed=False)
+                layer.add_curve([(s * .12, 0), (s * .2, -.15), (s * .3, -.3)], closed=False)
+            if how == "sheared":
+                layer.shear_x = 25
+            elif how != "plain":
+                name = layer.name
+                assert ops.layer.group() == DONE
+                L.active.scale_x, L.active.scale_y = 1.5, .8
+                ops.layer.select_none()
+                L.active = L[name]
+                layer = L[name]
+                layer.rotation = 30
+            ops.mesh.select_none()
+            layer.select_points([i for i, p in enumerate(layer.points) if p[0] > 0 or not one_side])
+            ops.mesh.connect_lines(max_gap=repr(gap), trim="0", fill="0")
+            layer = L.active
+            sides = [sum(sum(layer.points[p][0] for p in layer.curve_points(c)) * s > 0 for c in range(layer.curve_count))
+                     for s in (1, -1)]
+            assert sides[0] == sides[1], (how, "one side picked" if one_side else "both picked", gap, sides)
+            joined.append(sides[0] == 1)
+        # Too wide at the first gaps, near enough at the last.
+        assert joined == sorted(joined) and joined[-1] and not joined[0], (how, one_side, joined)
+
 print("connect lines: ok")

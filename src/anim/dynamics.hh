@@ -99,6 +99,8 @@ struct DynamicsBakeNotes {
   std::vector<std::string> driven, strand;
   /* And those in a chain IK holds that those hang from, which keep theirs for that. */
   std::vector<std::string> around;
+  /* And those in (or around) a chain IK holds that has bones a driver sets, without springs: `chain_driven`. */
+  std::vector<std::string> chain, chain_driven;
   /* Of all those that keep their springs, the ones that move differently for what was baked around them all the same. */
   std::vector<std::string> kept_differ;
   /* The timelines not baked in which the springs moved those bones too ("" the mainline, else an action's name): the

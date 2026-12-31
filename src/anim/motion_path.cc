@@ -19,6 +19,7 @@
 
 #include "anim/animation.hh"
 #include "anim/edit_pose.hh"
+#include "anim/fix_between.hh"
 #include "anim/controller.hh"
 #include "assets/asset_library.hh"
 #include "anim/deform.hh"
@@ -1008,6 +1009,13 @@ MotionPathTarget &motion_path_style_ensure(Document &doc, const MotionPathTarget
   return doc.path_targets.back();
 }
 
+/* Whether a bone's head goes anywhere of its own: one not connected to its parent, a pin or a controller's knob, but not
+ * a slider's (it only goes back and forth along its line). */
+static bool bone_head_free(const Bone &b)
+{
+  return (!b.connected || bone_is_point(b)) && !controller_is_slider(b);
+}
+
 bool motion_path_target_free(const Document &doc, const MotionPathTarget &t)
 {
   if (!t.channel.empty()) {
@@ -1021,7 +1029,25 @@ bool motion_path_target_free(const Document &doc, const MotionPathTarget &t)
     return layer && ik_target_index(*layer, t) >= 0;
   }
   const Bone *b = layer ? bone_find(*layer, t.bone) : nullptr;
-  return b && t.head && (!b->connected || bone_is_point(*b));
+  return b && t.head && bone_head_free(*b);
+}
+
+std::vector<MotionPathTarget> motion_path_slider_targets(const Document &doc)
+{
+  std::vector<MotionPathTarget> out;
+  for (const Layer *layer : document_layers_flat(doc)) {
+    if ((layer->id != doc.active_layer && !(layer->selected && layer->shown())) || !layer_keys_editable(doc, layer->id)) {
+      continue;
+    }
+    for (const Bone &b : layer->bones) {
+      if (b.selected && controller_is_slider(b)) {
+        MotionPathTarget head{layer->id, b.id, 0};
+        head.head = true;
+        out.push_back(head);
+      }
+    }
+  }
+  return out;
 }
 
 std::vector<MotionPathTarget> motion_path_targets(const Document &doc, const std::vector<Layer *> &editing,
@@ -1070,11 +1096,11 @@ std::vector<MotionPathTarget> motion_path_targets(const Document &doc, const std
     }
     else if (layer->is_bone_layer()) {
       /* Only what has a place of its own has a path: a bone's head where it isn't connected to its parent (a pin, at
-       * the pin). A tip, or a connected head, goes where the bones above it put it: no path (picked alone, nothing
-       * shows, and the layer's origin doesn't stand in). */
+       * the pin; a controller that is only a slider has none). A tip, or a connected head, goes where the bones above
+       * it put it: no path (picked alone, nothing shows, and the layer's origin doesn't stand in). */
       for (const Bone &b : layer->bones) {
         if (b.selected) {
-          if (!b.connected || bone_is_point(b)) {
+          if (bone_head_free(b)) {
             MotionPathTarget head{layer->id, b.id, 0};
             head.head = true;
             add(head);
@@ -4515,8 +4541,19 @@ bool motion_path_stretch_at(const Document &doc, const MotionPathTarget &target,
   std::shared_ptr<const std::set<int>> kept = facts ? facts->frames : nullptr;
   if (!kept) {
     g_drawing_walks += target.drawing ? 1 : 0;
-    kept = std::make_shared<const std::set<int>>(
-        layers_filtered_key_frames(motion_path_key_layers(doc, target), motion_path_key_filter(doc, target)));
+    std::set<int> found;
+    /* The keys the path goes by: a bone's turn doesn't cut its head's path in two. (With none, all its own.) */
+    if (!target.drawing && !target.ik) {
+      with_path_channel(const_cast<Document &>(doc), target, [&](auto &ch) {
+        for (const auto &key : ch.keys) {
+          found.insert(key.frame);
+        }
+      });
+    }
+    if (found.size() < 2) {
+      found = layers_filtered_key_frames(motion_path_key_layers(doc, target), motion_path_key_filter(doc, target));
+    }
+    kept = std::make_shared<const std::set<int>>(std::move(found));
     if (facts) {
       facts->frames = kept;
     }
@@ -5397,7 +5434,7 @@ bool key_add_in_place(Channel<float2> &pos, int frame)
   float old_length = 0.0f;
   /* The new key ends the first half: it arrives as the old stretch did (its interpolation and settings), and plays on
    * as the key before it did (its interval), holding nothing. */
-  const KeySettings arriving = key_settings(b);
+  const KeySettings arriving = key_settings_arriving(b);
   const int interval = a.interval;
   const int start = std::min(a.frame + std::max(a.hold, 0), b.frame);
   const bool controls = !b.path_controls.empty();
@@ -5606,7 +5643,7 @@ bool scalar_key_add_in_place(Channel<float> &ch, int frame)
     return true;
   }
   const Key<float> &a = *(b - 1);
-  const KeySettings arriving = key_settings(*b);
+  const KeySettings arriving = key_settings_arriving(*b);
   const int interval = a.interval;
   const int start = std::min(a.frame + std::max(a.hold, 0), b->frame), end = b->frame;
   const TimingCurve timing = b->timing;
@@ -5650,9 +5687,35 @@ static void ik_keys_take(Channel<T> &ch, const T &value, const Channel<T> &from,
   }
 }
 
-IKWays ik_ways(const Document &doc, uint64_t armature, size_t i, int frame)
+/* `copy` evaluated on `f`, one of `was`'s frames (the one keyed first, where that is taken with its edits not keyed yet). */
+static void ik_ways_evaluate(Document &copy, const IKWays &was, int f)
+{
+  if (was.shown && f == was.frame) {
+    animation_evaluate_kept(copy);
+    return;
+  }
+  copy.frame_current = frame_played(f);
+  animation_evaluate(copy, copy.frame_current);
+}
+
+/* The frames of `was`, the one keyed first: going to another drops the edits not keyed yet. */
+static std::vector<int> ik_ways_frames(const IKWays &was)
+{
+  std::set<int> frames;
+  for (const IKWays::Bone &b : was.bones) {
+    for (const auto &[f, way] : b.ways) {
+      frames.insert(f);
+    }
+  }
+  std::vector<int> out(frames.begin(), frames.end());
+  std::stable_partition(out.begin(), out.end(), [&](int f) { return f == was.frame; });
+  return out;
+}
+
+IKWays ik_ways(const Document &doc, uint64_t armature, size_t i, int frame, bool shown)
 {
   IKWays out;
+  out.shown = shown;
   const Layer *rig = layer_find(doc, armature);
   if (!rig || i >= rig->bones.size() || !bone_ik_end(rig->bones[i])) {
     return out;
@@ -5669,7 +5732,6 @@ IKWays ik_ways(const Document &doc, uint64_t armature, size_t i, int frame)
   if (out.poses.end() - next >= 2) {
     to = *(next + 1);
   }
-  std::set<int> frames;
   for (const auto &[layer, j] : armature_ik_kept_bones(doc, *rig, i)) {
     /* (Outside the bone layer whose action is open it is held at its setup, and not keyed.) */
     if (!doc.action.empty() && !layer_inside(doc, layer, doc.action_layer)) {
@@ -5681,9 +5743,6 @@ IKWays ik_ways(const Document &doc, uint64_t armature, size_t i, int frame)
         b.ways.emplace_back(k.frame, 0.0f);
       }
     }
-    for (const auto &[f, way] : b.ways) {
-      frames.insert(f);
-    }
     out.bones.push_back(std::move(b));
   }
   if (out.bones.empty()) {
@@ -5691,12 +5750,11 @@ IKWays ik_ways(const Document &doc, uint64_t armature, size_t i, int frame)
   }
   Document copy = doc;
   g_doc_copies++;
-  for (const int f : frames) {
-    copy.frame_current = f;
-    animation_evaluate(copy, f);
+  for (const int f : ik_ways_frames(out)) {
+    ik_ways_evaluate(copy, out, f);
     for (IKWays::Bone &b : out.bones) {
       for (auto &[at, way] : b.ways) {
-        way = at == f ? bone_own_way(*layer_find(copy, b.layer), b.bone) : way;
+        way = at == f ? bone_kept_way(*layer_find(copy, b.layer), b.bone) : way;
       }
     }
   }
@@ -5715,7 +5773,7 @@ std::vector<IKWays> ik_ways_before_keys(const Document &doc, const std::vector<L
       }
       const std::vector<int> poses = armature_ik_frames(*layer, i);
       if (!std::binary_search(poses.begin(), poses.end(), frame)) {
-        out.push_back(ik_ways(doc, layer->id, i, frame));
+        out.push_back(ik_ways(doc, layer->id, i, frame, true));
       }
     }
   }
@@ -5729,22 +5787,17 @@ void ik_ways_hold(Document &doc, const IKWays &was, KeyType type)
   }
   Document copy = doc;
   g_doc_copies++;
-  std::vector<std::vector<std::pair<int, float>>> turns(was.bones.size());
-  std::set<int> frames;
-  for (const IKWays::Bone &b : was.bones) {
-    for (const auto &[f, way] : b.ways) {
-      frames.insert(f);
-    }
-  }
-  for (const int f : frames) {
-    copy.frame_current = f;
-    animation_evaluate(copy, f);
+  /* (What shows is its keys' with what a Replace fix being edited adds between them there, Channel::fix_between.) */
+  std::vector<std::vector<std::pair<int, float>>> turns(was.bones.size()), between(was.bones.size());
+  for (const int f : ik_ways_frames(was)) {
+    ik_ways_evaluate(copy, was, f);
     for (size_t n = 0; n < was.bones.size(); n++) {
       const IKWays::Bone &b = was.bones[n];
       for (const auto &[at, way] : b.ways) {
-        const float turn = at == f ? bone_own_turn(*layer_find(copy, b.layer), b.bone, way) : 0.0f;
+        const float turn = at == f ? bone_own_turn_to(*layer_find(copy, b.layer), b.bone, way) : 0.0f;
         if (std::fabs(turn) > 1e-6f) {
           turns[n].emplace_back(f, turn);
+          between[n].emplace_back(f, layer_find(copy, b.layer)->bones[b.bone].angle_keys.fix_between);
         }
       }
     }
@@ -5756,8 +5809,8 @@ void ik_ways_hold(Document &doc, const IKWays &was, KeyType type)
     Bone &b = layer_find(doc, was.bones[n].layer)->bones[was.bones[n].bone];
     Channel<float> keys = b.angle_keys;
     const float still = b.turn - keys.from_action_bones;
-    for (auto &[f, turn] : turns[n]) {
-      turn += keys.animated() ? keys.evaluate(f) : still;
+    for (size_t t = 0; t < turns[n].size(); t++) {
+      turns[n][t].second += keys.animated() ? keys.evaluate(turns[n][t].first) + between[n][t].second : still;
     }
     for (const auto &[f, value] : turns[n]) {
       const bool made = !keys.key_at(f);
@@ -5880,7 +5933,7 @@ static float2 path_actions_move(const Document &doc, const MotionPathTarget &tar
     return float2{0.0f, 0.0f};
   }
   *r_past = !channel_on_path_at(ch, frame);
-  return *r_past ? bone_actions_move_at(*owner, size_t(i), frame) : channel_path_offset_at(ch, frame);
+  return *r_past ? bone_actions_move_at(doc, *owner, size_t(i), frame) : channel_path_offset_at(ch, frame);
 }
 
 bool motion_path_key_add(Document &doc, const MotionPathTarget &target, int frame, KeyType type, int *r_frame)
@@ -5952,7 +6005,23 @@ bool motion_path_key_add(Document &doc, const MotionPathTarget &target, int fram
   if (first) {
     first_keys_add(doc, target, *pos, frame);
   }
-  bool added = first || (pos && key_add_in_place(*pos, frame));
+  /* (In a Replace fix, where it shows is more than its keys give.) */
+  const FixBetween fix(doc);
+  const auto put_in_place = [&](auto &ch) {
+    const auto between = fix.at(ch, frame);
+    bool put = false;
+    if constexpr (std::is_same_v<std::decay_t<decltype(between)>, float2>) {
+      put = key_add_in_place(ch, frame);
+    }
+    else {
+      put = scalar_key_add_in_place(ch, frame);
+    }
+    if (put) {
+      ch.key_at(frame)->value += between;
+    }
+    return put;
+  };
+  bool added = first || (pos && put_in_place(*pos));
   if (added && target.bone && channel_on_path(*pos)) {
     Key<float2> *k = pos->key_at(frame);
     k->value += past ? offset : float2{0.0f, 0.0f};
@@ -5975,12 +6044,7 @@ bool motion_path_key_add(Document &doc, const MotionPathTarget &target, int fram
       if (static_cast<void *>(&ch) == static_cast<void *>(pos) || ch.key_at(frame)) {
         return true;
       }
-      if constexpr (std::is_same_v<std::decay_t<decltype(ch.keys[0].value)>, float2>) {
-        added = key_add_in_place(ch, frame) || added;
-      }
-      else {
-        added = scalar_key_add_in_place(ch, frame) || added;
-      }
+      added = put_in_place(ch) || added;
       typed(ch);
       return true;
     });
@@ -6001,17 +6065,13 @@ bool motion_path_key_add(Document &doc, const MotionPathTarget &target, int fram
       /* In a stretch with a timing curve, its curve shared out, as the position's. */
       const auto b = std::find_if(ch.keys.begin(), ch.keys.end(), [&](const Key<T> &k) { return k.frame > frame; });
       if (b != ch.keys.begin() && b != ch.keys.end() && b->interp == Interp::Custom) {
-        if constexpr (std::is_same_v<T, float2>) {
-          key_add_in_place(ch, frame);
-        }
-        else {
-          scalar_key_add_in_place(ch, frame);
-        }
+        put_in_place(ch);
         added = true;
         return;
       }
     }
-    Key<T> &k = ch.set_key(frame, ch.evaluate(frame));
+    const T shown = ch.evaluate(frame) + fix.at(ch, frame);
+    Key<T> &k = ch.set_key(frame, shown);
     if constexpr (std::is_same_v<std::decay_t<decltype(ch.keys[0].value)>, float2>) {
       /* The control points of the stretch it splits stay where they are. */
       key_controls_split(ch.keys, size_t(&k - ch.keys.data()));
@@ -7249,7 +7309,7 @@ static Bone *on_path_bone(Document &doc, const MotionPathTarget &t, Layer **r_ow
   MotionPathTarget head = t;
   head.head = true;
   Layer *owner = t.bone && !t.ik ? layer_find(doc, t.layer) : nullptr;
-  if (!owner || (!doc.action.empty() && doc.action_layer == owner->id) || !handle_channel(doc, head)) {
+  if (!owner || (!doc.action.empty() && layer_keys_editable(doc, owner->id)) || !handle_channel(doc, head)) {
     return nullptr;
   }
   Bone &b = owner->bones[size_t(bone_index(*owner, t.bone))];
@@ -7380,8 +7440,23 @@ std::string motion_path_on_path_refusal(const Document &doc, const MotionPathTar
          "interpolation first";
 }
 
+const Layer *motion_path_target_locked(const Document &doc, const MotionPathTarget &target)
+{
+  const Layer *layer = target.bone ? nullptr : layer_find(doc, target.layer);
+  return layer && layer->locked && motion_path_channel_bone(*layer, target.channel) == 0 ? layer : nullptr;
+}
+
+std::string motion_path_locked_refusal(const Document &doc, const MotionPathTarget &target)
+{
+  const Layer *layer = motion_path_target_locked(doc, target);
+  return layer ? "\"" + layer->name + "\" is locked: unlock it in the Layers editor" : std::string();
+}
+
 std::string motion_path_edit_refusal(const Document &doc, const MotionPathTarget &target)
 {
+  if (std::string locked = motion_path_locked_refusal(doc, target); !locked.empty()) {
+    return locked;
+  }
   const Bone *b = target.ik ? nullptr : on_path_bone(const_cast<Document &>(doc), target);
   return !b || b->position_keys.follow_action ? std::string() : motion_path_on_path_refusal(doc, target);
 }
@@ -8746,7 +8821,7 @@ static bool path_channel_change(const MotionPathTarget &target, const std::strin
 /* Keyed in place on the copied frames (each where it is now), those keys given the copied timing; frame 0, the
  * setup, takes only its hold and interval (how the stretch leaving it plays). `change`: as first_keys_add. */
 template<typename T, typename C>
-static int paste_timing_keys(Channel<T> &ch, const T &value, const std::vector<Key<C>> &copied, bool change)
+static int paste_timing_keys(Channel<T> &ch, const T &value, const std::vector<Key<C>> &copied, bool change, const FixBetween &fix)
 {
   /* Unkeyed: its own value, without what actions add on the frame shown (keys never hold that). */
   const T own = value - ch.from_action_bones;
@@ -8755,7 +8830,7 @@ static int paste_timing_keys(Channel<T> &ch, const T &value, const std::vector<K
     if (c.frame > 0 && !ch.key_at(c.frame)) {
       Key<T> k;
       k.frame = c.frame;
-      k.value = ch.keys.empty() ? own : ch.evaluate(c.frame);
+      k.value = ch.keys.empty() ? own : ch.evaluate(c.frame) + fix.at(ch, c.frame);
       added.push_back(k);
     }
   }
@@ -8787,13 +8862,14 @@ static int paste_timing_keys(Channel<T> &ch, const T &value, const std::vector<K
 /* `move`: what actions add to the target on the first copied frame besides what its keys have there. */
 template<typename T>
 static int paste_path_keys(Channel<T> &ch, T &value, const std::vector<Key<T>> &copied, const std::string &name,
-                           float unit, const PathAxes &axes, PathPaste how, bool flip, bool change, const T &move)
+                           float unit, const PathAxes &axes, PathPaste how, bool flip, bool change, const T &move,
+                           const FixBetween &fix)
 {
   const int first = g_copied_path.first, last = g_copied_path.last;
   /* Where the target is on the first copied frame: what the copied changes go from. Unkeyed, its own value, without
    * what actions add on the frame shown (keys never hold that). */
   const T own = value - ch.from_action_bones;
-  const T base = ch.keys.empty() ? own : ch.evaluate(first) + move;
+  const T base = ch.keys.empty() ? own : ch.evaluate(first) + fix.at(ch, first) + move;
   /* A move on screen, flipped there, as the target's own change. */
   const auto turned = [&](const T &change) { return path_from_screen(path_flip(change, name, flip), name, unit, axes); };
   const auto placed = [&](const T &change) { return T(base + turned(change)); };
@@ -8843,7 +8919,7 @@ static int paste_path_keys(Channel<T> &ch, T &value, const std::vector<Key<T>> &
       break;
     }
     case PathPaste::Timing:
-      set = paste_timing_keys(ch, value, copied, change);
+      set = paste_timing_keys(ch, value, copied, change, fix);
       break;
   }
   return set;
@@ -8871,7 +8947,7 @@ static int paste_place_keys(const Document &doc, const MotionPathTarget &target,
   bool past = false;
   const float2 first = path_actions_move(doc, target, ch, g_copied_path.first, &past);
   const int set = paste_path_keys(ch, *c.ref.vector_value, copied, c.name, c.unit, axes, how, flip, change,
-                                  past ? first : float2{0.0f, 0.0f});
+                                  past ? first : float2{0.0f, 0.0f}, FixBetween(doc));
   if (how == PathPaste::Shape) {
     return set;
   }
@@ -8895,6 +8971,8 @@ int motion_path_paste(Document &doc, const MotionPathTarget &target, PathPaste h
   }
   const PathAxes axes = path_screen_axes(doc, target, g_copied_path.first);
   const std::vector<PathOwnChannel> own = path_own_channels(doc, target);
+  /* (In a Replace fix, what each shows between its keys is more than those give.) */
+  const FixBetween fix(doc);
   int set = 0;
   /* Timed as one with others (a point keyed with its whole drawing): the
    * copied timing goes to them all, each keyed in place on the copied frames, then this path takes the copied line
@@ -8910,8 +8988,8 @@ int motion_path_paste(Document &doc, const MotionPathTarget &target, PathPaste h
       }
       const bool change = path_channel_change(target, c.name);
       lead = lead && lead->name == "position" ? lead : copied;
-      c.ref.vector ? (void)paste_timing_keys(*c.ref.vector, *c.ref.vector_value, copied->vec, change) :
-                     (void)paste_timing_keys(*c.ref.scalar, *c.ref.scalar_value, copied->scalar, change);
+      c.ref.vector ? (void)paste_timing_keys(*c.ref.vector, *c.ref.vector_value, copied->vec, change, fix) :
+                     (void)paste_timing_keys(*c.ref.scalar, *c.ref.scalar_value, copied->scalar, change, fix);
       mine.push_back(c.ref.vector ? static_cast<const void *>(c.ref.vector) : c.ref.scalar);
     }
     if (lead) {
@@ -8920,8 +8998,8 @@ int motion_path_paste(Document &doc, const MotionPathTarget &target, PathPaste h
           return;
         }
         const auto value = ch.keys.front().value;
-        lead->vector ? (void)paste_timing_keys(ch, value, lead->vec, false) :
-                       (void)paste_timing_keys(ch, value, lead->scalar, false);
+        lead->vector ? (void)paste_timing_keys(ch, value, lead->vec, false, fix) :
+                       (void)paste_timing_keys(ch, value, lead->scalar, false, fix);
       });
     }
   }
@@ -8934,7 +9012,7 @@ int motion_path_paste(Document &doc, const MotionPathTarget &target, PathPaste h
     const bool change = path_channel_change(target, c.name);
     set += c.ref.vector ? paste_place_keys(doc, target, c, copied->vec, axes, mode, flipped, change) :
                           paste_path_keys(*c.ref.scalar, *c.ref.scalar_value, copied->scalar, c.name, c.unit, axes, mode,
-                                          flipped, change, 0.0f);
+                                          flipped, change, 0.0f, fix);
   }
   return set;
 }

@@ -136,17 +136,18 @@ def in_a_window():
                 "    doc.frame_current = 20; face.set_point(0, to); doc.frame_current = 21; doc.action = ''; doc.frame_current = 0\n"
                 "rig.select_bone('joy')\nops.armature.bone_convert(type='CONTROLLER_2D')\n"
                 "ops.armature.controller_side(side='RIGHT', action='turn_r')\nops.armature.controller_side(side='UP', action='look_up')\n"
-                "ops.armature.controller_spot_add(name='Far', x='15', y='15')\ndoc.frame_current = 5\nwm.properties_tab('BONE')")
+                "ops.armature.controller_spot_add(name='Far', x='15', y='15')\ndoc.frame_current = 5\nwm.properties_tab('BONE_ACTIONS')\n"
+                "for card in ('Actions', 'Fix Actions'): wm.properties_panel_click('Bone Actions', card, False)")
         go(spot, 0.8)
-        click(1391, 371)
-        time.sleep(0.3)
-        click(1391, 458)
-        time.sleep(0.4)
         pose = lambda: get("_oanim.controller_preview_points([l.id for l in L.all() if l.name == 'Face'][0])")
         assert pose() is None
-        mouse(1500, 519)
-        mouse(1506, 519)
-        time.sleep(0.6)
+        # (Where the spot is down the panel, the panels above it folded.)
+        for y in range(449, 600, 9):
+            mouse(1500, y)
+            mouse(1506, y)
+            time.sleep(0.6)
+            if pose() is not None:
+                break
         assert pose() is not None, "the spot isn't shown"
         key("PageDown", ctrl=True)
         time.sleep(0.4)

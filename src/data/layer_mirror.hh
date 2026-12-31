@@ -8,6 +8,8 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -15,8 +17,38 @@
 
 namespace oanim {
 
-/* The layer `id` mirrors into: a drawing layer with its other side's name, beside it if there is
- * one, else anywhere; null for a layer without a side or without a partner. */
+/* The name of a layer's other side, the same for one with no side. A patch shape's is by the layer it is named after
+ * ("Lower_L Patch Shape"). */
+std::string layer_other_side_name(const Layer &layer);
+/* Whether two layers' names are the same but for the numbers added to names taken ("Eye_R 1", "Eye_R 1 1" beside another of
+ * that): `numbers` 0 the very same, 1 one of them with one number more, 2 whatever their numbers. */
+constexpr int LAYER_NAMES_NUMBERS = 3;
+std::string layer_name_unnumbered(const std::string &name);
+bool layer_names_match(const std::string &a, const std::string &b, int numbers);
+/* Where a layer's other side is, or belongs, by the groups it is in: Face_L / Brow_L goes with Face_R / Brow_R. Symmetrize
+ * Layers and Mirror X both go by it. */
+struct LayerOtherSide {
+  /* The layer on the other side (itself, for one with no side in no sided group), or 0: none is there. */
+  uint64_t partner = 0;
+  /* The group it is in, or a new one goes in (0: in none). */
+  uint64_t parent = 0;
+  /* `partner` is beside the layer though its group's other side is there: `parent`, where it goes when made anew. */
+  bool moves = false;
+  /* With no partner: the group whose other side isn't there, a new one going beside the layer. */
+  std::string missing;
+};
+/* (`avoid`: layers that aren't taken for it.) */
+LayerOtherSide layer_other_side(const Document &doc, uint64_t id, const std::set<uint64_t> &avoid = {});
+/* Where among the layers in `group` layer `id`'s other side goes: next to its neighbours' as it is next to them. */
+int layer_other_side_index(const Document &doc, uint64_t id, uint64_t group);
+/* Whether what is made for the other side can go in `group` (0: in none, it can): not in a live copy, nor among a
+ * frame-by-frame group's drawings. */
+bool layer_other_side_fits(const Document &doc, uint64_t group);
+/* What Symmetrize will do with layer `id`, for its menu item: "Replaces Brow_R in Face_R". */
+std::string layer_symmetrize_tells(const Document &doc, uint64_t id);
+
+/* The layer `id` mirrors into: the drawing layer on its other side (layer_other_side); null for a layer without a side or
+ * without a partner. */
 Layer *layer_mirror_partner(Document &doc, uint64_t id);
 /* Turns Mirror X on or off for layer `id`, and for its other side's layer or group: which of the two is edited then
  * doesn't matter. Returns whether anything changed. */
@@ -33,8 +65,8 @@ Layer &document_add_layer_mirrored(Document &doc, LayerType type);
 void document_mirror_layer_names(Document &doc, const Document &previous);
 
 /* X mirror editing for layer order: a sided group (Arm_L) whose layers changed order since `previous`
- * reorders its partner group's (Arm_R) layers to match, each going where its counterpart (the same
- * name for the other side) went; layers without one keep their places. Not when both changed. */
+ * reorders its partner group's (Arm_R) layers to match, each going where its counterpart (its
+ * other side, layer_other_side) went; layers without one keep their places. Not when both changed. */
 void document_mirror_layer_order(Document &doc, const Document &previous);
 
 /* Whether edits in layer `id` mirror across its own vertical axis with X on: only while it has no
@@ -58,7 +90,8 @@ struct PartnerMirror {
 PartnerMirror layer_mirror_partners_begin(Document &doc, const std::vector<uint64_t> &ids, int force = -1);
 /* Each point (or handle) the edit changed in those layers moves its partner's image to match,
  * reflected; selected points of a partner that is being edited too move by themselves and are left
- * alone. Returns how many partner points changed. */
+ * alone. A locked partner stays as it is, the edit its layer's alone (never mirrored inside that layer instead: so it is for
+ * looks, new geometry and a line being drawn below). Returns how many partner points changed. */
 int layer_mirror_partners_end(Document &doc, const PartnerMirror &mirror);
 
 /* A brush as it is on a line's mirror image: its tip turned over and the other way round, so its stamps are the line's
@@ -72,7 +105,7 @@ void drawing_shape_mirror_add(VectorDrawing &d, int s, const Transform2D &to);
 VectorDrawing drawing_shape_mirrored(VectorDrawing d, int s, const Transform2D &to, int shapes_before);
 
 /* Mirror X on: how a line drawn on `layer` is reflected into its image, in the layer's own space (its other side's drawing
- * taken as it shows from here). False with it off, or for a partner that takes no drawing. */
+ * taken as it shows from here). False with it off, or for a partner that takes no drawing (a locked one). */
 bool layer_mirror_line_to(const Document &doc, const Layer &layer, Transform2D &r_to);
 
 /* The shape of `layer` whose points are the mirror images of shape `shape`'s: in the partner of a

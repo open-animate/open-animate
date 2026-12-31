@@ -103,19 +103,19 @@ near(top, (-0.2, 2), "round: as wide across as along")
 doc.frame_current = 0
 near(shown((1.2, 0.0)), (1.2, 0.0), "Setup: where it was drawn")
 
-# Deform said Points: attached to an end it is Rigid, moving as a whole, as round; Points again back on Body.
+# Deform said Curve: attached to an end it is Layer, moving as a whole, as round; and still Layer back on Body.
 scene()
 doc.frame_current = 0
 layers.active = cap
 assert ops.layer.parent_bone_set(deform="POINTS") == {'FINISHED'}
 assert attach("TAIL") == {'FINISHED'}
-assert cap.parent_bone_deform == "RIGID"
+assert cap.parent_bone_deform == "LAYER"
 pose(upper=math.pi / 2, stretch=2.0)
 mid, right, top = mark()
-near(mid, (0, 2), "Points: on the stretched tip")
-near(top, (-0.2, 2), "Points: as round")
+near(mid, (0, 2), "on the stretched tip")
+near(top, (-0.2, 2), "as round")
 assert attach("BODY") == {'FINISHED'}
-assert cap.parent_bone_deform == "POINTS", "Deform kept for when it is Body again"
+assert cap.parent_bone_deform == "LAYER"
 
 # Apply Pose as Rest (which leaves stretches out of the rest): the cap shows where it did, on Setup and on the frame
 # posed.
@@ -172,7 +172,8 @@ ops.ed.undo()
 assert cap.parent_bone_attached_to == "BODY", "one undo step takes it back"
 doc.frame_current = 10
 layers.active = cap
-assert ops.layer.parent_bone_set(attached_to="TAIL") == {'CANCELLED'}, "Setup only"
+assert ops.layer.parent_bone_set(attached_to="TAIL") == {'FINISHED'} and doc.frame_current == 10, "set on any frame"
+ops.ed.undo()
 assert attach("ELBOW") == {'CANCELLED'}
 assert attach("TAIL", "SIDEWAYS") == {'CANCELLED'}
 assert attach("TAIL") == {'FINISHED'}

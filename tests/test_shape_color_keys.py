@@ -181,6 +181,7 @@ assert sum("Fill Color" in r for r in rows) == 1 and sum("Line Color" in r for r
 assert ops.anim.keys_select(frame_start="10", layers=str(layer.id), path=FILL) == DONE
 assert [k["frame"] for k in layer.keyframes(FILL + ".b") if k["selected"]] == [10]
 assert not any(k["selected"] for k in layer.keyframes(LINE))
+assert _oanim.timeline_key_header()["count"] == 1, "one key, though it is four numbers'"
 assert ops.anim.keys_offset(frames="5") == DONE
 assert frames(layer) == [0, 15] and frames(layer, FILL + ".a") == [0, 15] and frames(layer, LINE) == [0, 10]
 assert ops.anim.keys_interpolation_set(interp="STEP") == DONE

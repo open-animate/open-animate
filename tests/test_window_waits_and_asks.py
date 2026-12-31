@@ -106,6 +106,21 @@ def in_a_window():
             key("Right")
             assert get("doc.frame_current") == frame + 1, "closed, they go on"
 
+        # --- So is a tool's own menu, right-clicked in the toolbar
+        frame = get("doc.frame_current")
+        click(30, 283, 1)
+        time.sleep(0.2)
+        assert menu(), "Annotate's menu"
+        for held in ({}, {"ctrl": True}):
+            key("Z" if held else "Right", **held)
+        assert menu() and get("doc.frame_current") == frame, "nothing behind it"
+        key("Escape")
+        if menu():
+            click(500, 470)
+        assert not menu()
+        key("Right")
+        assert get("doc.frame_current") == frame + 1, "closed, they go on"
+
         # --- Tab in Adjust Last Operation goes to the next field, not to the setup frame
         go("ops.wm.read_homefile(confirmed='1')\nops.wm.tool_select()", 0.6)
         go("ops.layer.new()\nL.active.add_primitive('BOX', [(-1, -1), (1, 1)], fill=True)\nops.mesh.select_all()", 0.4)

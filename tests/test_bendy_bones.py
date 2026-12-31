@@ -223,10 +223,10 @@ outline = [(-0.08, 0.12), (0.5, 0.15), (0.95, 0.15), (1.2, -0.1), (1.75, -0.92),
            (1.05, -0.25), (0.5, -0.12), (-0.08, -0.12)]
 art.add_curve(outline)
 assert ops.layer.parent_bone_set(bone="Upper") == {'FINISHED'}
-assert not any(b["bendy"] for b in rig.bones), "Deform: Points leaves the bones straight"
+assert not any(b["bendy"] for b in rig.bones), "Deform: Curve leaves the bones straight"
 assert ops.layer.parent_bone_set(chain_end="Hand") == {'FINISHED'}
 assert art.parent_bone_deform == "CURVE" and list(_oanim.layer_parent_bone_chain(art.id)) == ["Upper", "Fore", "Hand"]
-assert all(b["bendy"] for b in rig.bones), "Deform: Curve turns Bendy Bones on along the chain"
+assert all(b["bendy"] for b in rig.bones), "Chain To turns Bendy Bones on along the chain"
 assert ops.layer.parent_bone_set(chain_end="Fore") == {'FINISHED'}
 assert list(_oanim.layer_parent_bone_chain(art.id)) == ["Upper", "Fore"]
 assert ops.layer.parent_bone_set(chain_end="Upper") == {'CANCELLED'} or \
@@ -316,7 +316,7 @@ assert ops.layer.move_to_group(group=str(rig.id)) == {'FINISHED'}
 art = next(l for l in layers.all() if l.id == art.id)
 art.add_curve([(1.0, 0.1), (3.5, 0.1), (3.5, -0.1), (1.0, -0.1)])
 assert ops.layer.parent_bone_set(bone="B") == {'FINISHED'}
-assert art.parent_bone_deform != "CURVE"
+assert not _oanim.layer_parent_bone_chain(art.id), "one straight bone: nothing to bend along"
 assert ops.layer.parent_bone_set(extend_to="C") == {'FINISHED'}
 assert art.parent_bone_deform == "CURVE" and list(_oanim.layer_parent_bone_chain(art.id)) == ["B", "C"]
 assert sorted(b["name"] for b in rig.bones if b["bendy"]) == ["B", "C"], "the chain's bones made bendy, no others"
@@ -329,7 +329,9 @@ assert ops.layer.parent_bone_set(extend_to="Nobody") == {'CANCELLED'}
 assert ops.ed.undo() == {'FINISHED'}
 assert list(_oanim.layer_parent_bone_chain(art.id)) == ["B", "C"], "one undo step"
 doc.frame_current = 10
-assert ops.layer.parent_bone_set(extend_to="Root") == {'CANCELLED'}, "frame 0 only"
+assert ops.layer.parent_bone_set(extend_to="Root") == {'FINISHED'}, "on any frame"
+assert ops.ed.undo() == {'FINISHED'}
+assert list(_oanim.layer_parent_bone_chain(art.id)) == ["B", "C"]
 doc.frame_current = 0
 assert ops.layer.parent_bone_set(extend_to="Root") == {'FINISHED'}
 assert list(_oanim.layer_parent_bone_chain(art.id)) == ["Root", "A", "B", "C"]
@@ -424,7 +426,8 @@ with tempfile.TemporaryDirectory() as tmp:
             if item.filename == "document.json":
                 root = json.loads(data)
                 root["version"] = 9
-                data = json.dumps(root).replace('"bendy": true, ', '').replace(', "bendy": true', '').encode()
+                data = json.dumps(root).replace('"bendy": true, ', '').replace(', "bendy": true', '')
+                data = data.replace('"parent_bone_deform": "POINTS"', '"parent_bone_deform": "CURVE"').encode()
                 assert b'"bendy"' not in data
             out.writestr(item, data)
     assert ops.wm.open_mainfile(filepath=str(old), confirmed="1") == {'FINISHED'}

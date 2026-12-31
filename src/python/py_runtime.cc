@@ -69,6 +69,7 @@
 #include "media/media.hh"
 #include "assets/asset_library.hh"
 #include "anim/drivers.hh"
+#include "anim/joint_patch.hh"
 #include "anim/layer_pick.hh"
 #include "assets/brush_import.hh"
 #include "assets/brush_pack.hh"
@@ -147,7 +148,7 @@ UiColor mask_row_icon_color(bool picked, bool active, bool on, UiColor plain);
 unsigned int ui_field_hint_color();
 unsigned int brush_preview_line_rgb();
 bool ui_layer_eyedropper_active();
-void ui_layer_eyedropper_pick(Context &C, uint64_t layer);
+void ui_layer_eyedropper_pick(Context &C, uint64_t layer, bool shift);
 /* editors/ui.hh: where Properties' key buttons were drawn last. */
 const std::map<std::string, std::array<float, 4>> &ui_key_button_places();
 /* editors/ui.hh: where checkboxes on rows of their own were drawn last. */
@@ -158,6 +159,8 @@ void ui_fold_scope_set(const std::string &scope);
 std::string ui_fold_scope_of(const std::string &window);
 bool ui_fold_state(const std::string &key, bool default_open);
 void ui_fold_record(const std::string &key, bool default_open, bool open);
+/* editors/ui.hh: what the status bar shows at its right. */
+const std::vector<std::string> &ui_status_parts_shown();
 /* editors/ui.hh: the status bar's key hints and the colour eyedropper's cue; ui/icons.hh: an icon's width. */
 std::vector<ImVec4> ui_action_panel_fields();
 struct StatusHint {
@@ -168,6 +171,8 @@ std::string ui_color_eyedropper_cue(bool alt, bool shape, const std::string &lab
 std::vector<StatusHint> ui_color_eyedropper_hints(bool alt, bool shape);
 std::vector<StatusHint> viewport_tool_hints(Context &C);
 float ui_icon_width(const char *name, float height);
+/* editors/raster_select.hh */
+int64_t fill_bucket_shown();
 }  // namespace oanim
 
 namespace oanim::python {
@@ -956,6 +961,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     d["label"] = focus.label;
     d["span"] = py::make_tuple(focus.start, focus.end);
     d["picked"] = focus.picked;
+    d["count"] = timeline_selected_key_count(current_context());
     py::list targets;
     for (const MotionPathTarget &t : focus.targets) {
       targets.append(py::make_tuple(t.layer, t.bone, t.head, t.point));
@@ -2926,16 +2932,16 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
   });
   /* A layer clicked while a layer eyedropper is on, as a Layers editor row is (mask.pick's started first): whether
    * one was on. */
-  m.def("layer_eyedropper_pick", [](uint64_t id) {
+  m.def("layer_eyedropper_pick", [](uint64_t id, bool shift) {
     Context &C = current_context();
     ui_mask_pick_update(C);
     if (!ui_layer_eyedropper_active()) {
       return false;
     }
-    ui_layer_eyedropper_pick(C, id);
+    ui_layer_eyedropper_pick(C, id, shift);
     ui_mask_pick_update(C);
     return true;
-  });
+  }, py::arg("id"), py::arg("shift") = false);
   /* Whether the viewport draws the edited layers' wires now (overlay_wires_shown), out of Wireframe shading or in it. */
   m.def(
       "overlay_wires_shown",
@@ -3089,7 +3095,8 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
   static std::map<int, SceneRenderer *> kepts;
   m.def("render_kept", [](int width, int height, float zoom, float cx, float cy, bool fresh, bool cache,
                           bool touch, bool guides, bool forget, uint64_t content, int renderer_number,
-                          bool roomy, bool solid, bool plain, bool final, bool page) -> py::object {
+                          bool roomy, bool solid, bool plain, bool final, bool page,
+                          const std::vector<uint64_t> &local_view) -> py::object {
     SceneRenderer *&kept = kepts[renderer_number];
     if (!kept) {
       kept = new SceneRenderer();
@@ -3114,6 +3121,8 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     /* `plain`: a glaze laid by the blend alone, as the viewport's Solid has it too (SceneRenderer::set_glaze_plain). */
     renderer.set_glaze_plain(plain);
     renderer.set_show_guides(guides);
+    /* `local_view`: only those layers, as a viewport in Local View (SceneRenderer::set_local_view). */
+    renderer.set_local_view(doc, local_view);
     renderer.set_content(content);
     renderer.set_frame_cache(cache ? std::function<bool(uint64_t)>([](uint64_t k) { return keys.count(k) > 0; })
                                    : std::function<bool(uint64_t)>());
@@ -3143,7 +3152,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
      py::arg("cache") = false, py::arg("touch") = false, py::arg("guides") = false,
      py::arg("forget") = false, py::arg("content") = 0, py::arg("renderer") = 0, py::arg("roomy") = false,
      py::arg("solid") = false, py::arg("plain") = false, py::arg("final") = false,
-     py::arg("page") = false);
+     py::arg("page") = false, py::arg("local_view") = std::vector<uint64_t>());
   /* Test hook: render_kept's kept renderer `renderer` drew everything in its last render but brushed lines whose stamps
    * are still being made in the background (SceneRenderer::stamps_coming); whether it is complete; and whether it stood
    * in only for lines whose stamps were being made (come since or not). */
@@ -3234,6 +3243,8 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
   m.def("mask_images_taken", [](py::object on) {
     return mask_images_taken(on.is_none() ? -1 : on.cast<bool>() ? 1 : 0);
   }, py::arg("on") = py::none());
+  /* What the menu's Symmetrize says it will do with a layer. */
+  m.def("symmetrize_tells", [](uint64_t layer) { return layer_symmetrize_tells(*current_context().document, layer); });
   /* Small pictured layers' pictures side by side in one image: on or off (measuring and tests); returns whether on. */
   m.def("picture_slots", [](py::object on) {
     return picture_slots(on.is_none() ? -1 : on.cast<bool>() ? 1 : 0);
@@ -3420,6 +3431,8 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     d["longest"] = longest;
     return d;
   });
+  /* Test hook: how many pixels the fill shown by the Fill Bucket's drag covers. */
+  m.def("fill_bucket_shown", []() { return fill_bucket_shown(); });
   /* Test hook: what the last Fill Bucket fill from vector line art made (data/vector_fill.hh): segments copied or
    * made, bridges crossed and holes. */
   m.def("vector_fill_last", []() {
@@ -4337,6 +4350,9 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
   m.def("select_click", [](float x, float y, float zoom, bool shift, bool ctrl) {
     select_click_test(current_context(), {x, y}, zoom, shift, ctrl);
   }, py::arg("x"), py::arg("y"), py::arg("zoom"), py::arg("shift") = false, py::arg("ctrl") = false);
+  /* Where a layer is in memory, for checking that an edit refused leaves it there. */
+  m.def("layer_address", [](uint64_t id) { return uint64_t(uintptr_t(layer_find(*current_context().document, id))); },
+        py::arg("id"));
   m.def("move_menu_rows", [](const std::string &search) { return move_menu_rows_test(current_context(), search); },
         py::arg("search") = "");
   m.def("move_pick_click", [](uint64_t layer, uint64_t bone) { return move_pick_test(current_context(), layer, bone); },
@@ -4674,7 +4690,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     const std::vector<MotionPathTarget> targets = motion_path_targets(C);
     motion_path_tool_on(C.wm->tool_settings.tool == Tool::MotionPath);
     int first = 0, last = 0;
-    if (doc.motion_paths && motion_path_range(doc, targets, first, last)) {
+    if (motion_paths_shown(C) && motion_path_range(doc, targets, first, last)) {
       for (const MotionPath &p : motion_paths_make(doc, targets, first, last)) {
         py::list pieces;
         for (const PathLinePiece &k : motion_path_line_pieces(doc, p, &under, pixel * 6.0f)) {
@@ -4735,7 +4751,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     const std::vector<MotionPathTarget> targets = motion_path_targets(C);
     g_held_paths.clear();
     int first = 0, last = 0;
-    if (doc.motion_paths && motion_path_range(doc, targets, first, last)) {
+    if (motion_paths_shown(C) && motion_path_range(doc, targets, first, last)) {
       motion_path_tool_sync(C);
       g_held_paths = motion_paths_make(doc, targets, first, last);
     }
@@ -4769,13 +4785,16 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     }
     return out;
   });
+  /* What the status bar last showed at its right, left to right, and the app's version. */
+  m.def("status_parts_shown", []() { return ui_status_parts_shown(); });
+  m.def("app_version", []() { return std::string(app_version()); });
   m.def("motion_paths", [](bool kept) {
     Context &C = current_context();
     const Document &doc = *C.document;
     const std::vector<MotionPathTarget> targets = motion_path_targets(C);
     py::list out;
     int first = 0, last = 0;
-    if (!doc.motion_paths || !motion_path_range(doc, targets, first, last)) {
+    if (!motion_paths_shown(C) || !motion_path_range(doc, targets, first, last)) {
       return out;
     }
     motion_path_tool_sync(C);
@@ -5166,7 +5185,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     }
     motion_path_tool_sync(C);
     std::vector<MotionPath> paths;
-    if (doc.motion_paths && motion_path_range(doc, targets, first, last)) {
+    if (motion_paths_shown(C) && motion_path_range(doc, targets, first, last)) {
       paths = motion_paths_make(doc, targets, first, last);
     }
     /* Control points picked with keys: the middle of them all, as the viewport's G R S has it. */
@@ -5939,6 +5958,20 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
   });
   /* The layers drawn at (x, y) (document space), top first, as Select Layer finds them: a fill's hole
    * shows what is under it. */
+  /* What the viewports draw, bottom first: each step's layer, and for a piece of one (a mask's Follow Draw Order) what it
+   * lies on, (layer, [onto, ...], whether it is what is left in the layer's own place). */
+  m.def("draw_order_steps", []() {
+    const Document &doc = *current_context().document;
+    py::list out;
+    for (const DrawStep &step : draw_order_drawings(doc, [](const Layer &l) { return l.shown(); })) {
+      py::list pieces;
+      for (const MaskPiece &p : step.pieces) {
+        pieces.append(py::make_tuple(p.layer, p.onto, p.rest));
+      }
+      out.append(py::make_tuple(step.layer->id, pieces));
+    }
+    return out;
+  });
   m.def("layers_at", [](float x, float y) {
     return layers_at(*current_context().document, {x, y}, LayerPickOptions());
   });
@@ -6395,6 +6428,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     cut.shows = [&](float2 p) { return line_cutter_shows(cutter, to_doc.apply(p)); };
     cut.taper = !cutter.flat;
     cut.reach = cutter.reach;
+    joint_cut_set(cut, cutter, to_doc);
     if (!traced_line_dabs(drawing, shape, has_rest ? &setup : nullptr, has_rest ? &setup.shapes[size_t(index)] : nullptr,
                           shape.style.brush, shape.style.line, shape.style.sub,
                           pixel > 0.0f ? pixel : 2.0f / std::max(float(doc.height), 1.0f),
@@ -8503,6 +8537,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
         d["stands_in_for"] = swap_bone ? py::object(py::make_tuple(swap_layer->name, swap_bone->name)) : py::object(py::none());
       }
       d["inherit_scale"] = b.inherit_scale == InheritScale::Full      ? "FULL"
+                           : b.inherit_scale == InheritScale::Stretch ? "STRETCH"
                            : b.inherit_scale == InheritScale::Uniform ? "UNIFORM"
                                                                       : "NONE";
       d["local_location"] = b.local_location;
@@ -8938,6 +8973,8 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
       d["shape_region"] = c.shape_region.size();
       d["weight"] = c.weight;
       d["wind_catch"] = c.wind_catch;
+      d["push_position"] = c.push_position;
+      d["push_rotation"] = c.push_rotation;
       d["own_gravity"] = c.own_gravity;
       d["own_wind"] = c.own_wind;
       d["gravity"] = c.gravity;
@@ -9216,6 +9253,9 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
       else if (key == "wind_catch") {
         c.wind_catch = std::clamp(finite_number(value), 0.0f, 10.0f);
       }
+      else if (key == "push_position" || key == "push_rotation") {
+        (key == "push_position" ? c.push_position : c.push_rotation) = std::clamp(finite_number(value), -100.0f, 100.0f);
+      }
       else if (key == "gravity") {
         c.gravity = value.cast<float>();
         c.own_gravity_set = true;
@@ -9341,10 +9381,11 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
   });
   m.def("layer_parent_bone_deform", [layer_or_raise](uint64_t id) {
     const Layer &l = layer_or_raise(id);
-    if (l.attached_to_end()) {
-      return std::string(l.end_curve() ? "CURVE" : "RIGID");
-    }
-    return std::string(!l.parent_bone_points ? "LAYER" : l.parent_bone_curve ? "CURVE" : "POINTS");
+    return std::string(!l.parent_bone_points || l.attached_to_end() ? "LAYER" : "CURVE");
+  });
+  m.def("layer_parent_bone_ends", [layer_or_raise](uint64_t id) {
+    const Layer &l = layer_or_raise(id);
+    return py::make_tuple(l.parent_bone_head, l.parent_bone_tail);
   });
   m.def("layer_parent_bone_attach", [layer_or_raise](uint64_t id) {
     const Layer &l = layer_or_raise(id);
@@ -9352,7 +9393,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     const char *turn = l.parent_bone_turn == BoneAttachTurn::Half ? "HALF" : l.parent_bone_turn == BoneAttachTurn::None ? "NONE" : "BONE";
     return py::make_tuple(std::string(at), std::string(turn));
   });
-  /* The bones a Deform: Curve drawing bends along, head to tail (empty: it doesn't bend). */
+  /* The bones a Deform: Curve drawing bends along, head to tail (empty: one straight bone moves all of it). */
   m.def("layer_parent_bone_chain", [layer_or_raise](uint64_t id) {
     const Document &doc = *current_context().document;
     const Layer &layer = layer_or_raise(id);
@@ -9740,6 +9781,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
         d["pre_blend"] = mod.deform_pre_blend;
         d["post_blend"] = mod.deform_post_blend;
         d["curve_method"] = curve_method_id(mod.deform_curve_method);
+        d["even_spacing"] = mod.deform_even_spacing;
         if (mod.type == ModifierType::FollowDeform) {
           const auto pair = [](float2 v) { return py::make_tuple(v.x, v.y); };
           d["point"] = pair(mod.deform_point);
@@ -10176,6 +10218,9 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
         if (!curve_method_from_id(value.cast<std::string>(), mod.deform_curve_method)) {
           throw py::value_error("curve_method is SMOOTH or ENVELOPE");
         }
+      }
+      else if (modifier_is_deform(mod.type) && key == "even_spacing") {
+        mod.deform_even_spacing = value.cast<bool>();
       }
       else {
         throw py::key_error("unknown modifier setting '" + key + "'");
@@ -10695,6 +10740,22 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     }
     return std::string(viewport_bone_drawn_as(*current_context().document, *bone));
   });
+  /* A pin bone as it is drawn and clicked at a zoom. */
+  m.def("pin_shown", [layer_or_raise](uint64_t id, const std::string &name, float zoom, float x, float y) {
+    const Layer &armature = layer_or_raise(id);
+    const Bone *bone = bone_find_by_name(armature, name);
+    if (!bone) {
+      throw py::value_error("no bone " + name);
+    }
+    const PinShown p =
+        viewport_pin_shown(*current_context().document, armature, size_t(bone - armature.bones.data()), zoom, {x, y});
+    py::dict d;
+    d["radii"] = py::make_tuple(p.major, p.minor);
+    d["turn"] = p.turn;
+    d["points"] = py::make_tuple(p.points.x, p.points.y);
+    d["hit"] = p.hit;
+    return d;
+  });
   /* A bone layer's actions, and what of them plays now. */
   m.def("layer_actions", [layer_or_raise](uint64_t id) {
     Layer &layer = layer_or_raise(id);
@@ -10873,6 +10934,53 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
     const LineCutter cutter = line_cutter(*current_context().document, layer, render);
     return line_cutter_shows(cutter, float2(x, y));
   });
+  /* How much of its width a layer's line has at a place (document space) by Joint Patches, 0 to 1. */
+  m.def("layer_line_width", [layer_or_raise](uint64_t id, float x, float y, bool render) {
+    return line_cutter_width(line_cutter(*current_context().document, layer_or_raise(id), render), float2(x, y));
+  }, py::arg("id"), py::arg("x"), py::arg("y"), py::arg("render") = false);
+  m.def("joint_patches", []() {
+    const Document &doc = *current_context().document;
+    py::list result;
+    for (const JointPatch &p : doc.joint_patches) {
+      const auto name = [&](uint64_t id) {
+        const Layer *l = layer_find(doc, id);
+        return l ? l->name : std::string();
+      };
+      const uint64_t front = joint_patch_front(doc, p);
+      py::dict d;
+      d["id"] = p.id;
+      d["layers"] = py::make_tuple(name(p.a), name(p.b));
+      d["front"] = name(front);
+      const JointSettings settings = joint_settings(doc, p);
+      d["length"] = settings.length;
+      d["side"] = settings.side;
+      d["ends"] = p.flat ? "FLAT" : "BRUSH";
+      d["crease"] = joint_crease_identifier(p.crease);
+      d["shape"] = name(p.shape);
+      d["enabled"] = p.enabled;
+      d["render"] = p.render;
+      /* From the corner on, with how much of its width the line has at each place. */
+      py::list creases, widths;
+      if (const Layer *l = layer_find(doc, front)) {
+        for (const LineCutter::Joint::Crease &crease : joint_line_cuts(doc, *l, false).creases) {
+          if (crease.patch != p.id) {
+            continue;
+          }
+          py::list points, wide;
+          for (size_t i = crease.from; i < crease.points.size(); i++) {
+            points.append(py::make_tuple(crease.points[i].x, crease.points[i].y));
+            wide.append(crease.widths[i]);
+          }
+          creases.append(points);
+          widths.append(wide);
+        }
+      }
+      d["widths"] = widths;
+      d["creases"] = creases;
+      result.append(d);
+    }
+    return result;
+  });
   m.def("layer_masks", [layer_or_raise](uint64_t id) {
     Document &doc = *current_context().document;
     const auto step_dict = [&](auto &&self, const MaskStep &s, py::dict &d) -> void {
@@ -10923,6 +11031,7 @@ PYBIND11_EMBEDDED_MODULE(_oanim, m)
       d["end_lines"] = card.end_lines;
       d["ends"] = card.end_lines_flat ? "FLAT" : "BRUSH";
       d["reach"] = card.line_reach;
+      d["follow_order"] = card.follow_order;
       d["cuts"] = mask_cuts_identifier(card.cuts);
       d["lines_only"] = card.cuts == MaskCuts::Lines;
       py::list steps;

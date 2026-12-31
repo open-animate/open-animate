@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <vector>
 
 #include <SDL3/SDL_opengl.h>
 #include <imgui_internal.h>
 
+#include "anim/edit_frame_zero.hh"
 #include "core/profile.hh"
 #include "data/document.hh"
 #include "data/layer.hh"
@@ -874,6 +876,8 @@ struct BucketDrag {
   RasterMaskPtr preview;
   /* Filling a vector layer from vector line art: the bridges that closed it, shown faintly (they aren't lines). */
   std::vector<VectorFillBridge> bridges;
+  /* In Edit Frame 0 on another frame, the lines as they show there, by layer. */
+  std::map<uint64_t, VectorDrawing> shown;
   bool stale = true;
 };
 BucketDrag g_bucket;
@@ -882,6 +886,12 @@ BucketDrag g_bucket;
 bool fill_bucket_busy(int area)
 {
   return g_bucket.active && (area == 0 || g_bucket.area == area);
+}
+
+int64_t fill_bucket_shown()
+{
+  const RasterMaskPtr &shown = g_bucket.preview;
+  return g_bucket.active && shown ? std::count_if(shown->px.begin(), shown->px.end(), [](uint8_t v) { return v > 127; }) : 0;
 }
 
 static OpArgs bucket_args(const ToolSettings &ts, float2 at)
@@ -996,6 +1006,16 @@ void fill_bucket_input(Context &C, const RasterToolView &view, bool hovered, boo
       std::vector<VectorFillSource> sources;
       int target = -1;
       if (bucket_vector_sources(doc, *layer, ts.fill_bucket.sample, sources, &target)) {
+        if (doc.edit_frame_zero && frame_number(doc.frame_current) != 0) {
+          for (VectorFillSource &src : sources) {
+            const auto [it, fresh] = d.shown.try_emplace(src.layer);
+            if (fresh) {
+              it->second = drawing_drawn(doc, *layer_find(doc, src.layer));
+              drawing_fits_add(it->second, VectorDrawing(it->second));
+            }
+            src.drawing = &it->second;
+          }
+        }
         VectorFillPlan plan;
         d.preview = vector_fill_plan(sources, q * ps, ts.fill_bucket.close_gaps * ps, ps, plan) ?
                         vector_fill_mask(plan, ps) :

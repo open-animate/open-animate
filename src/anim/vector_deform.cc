@@ -445,6 +445,13 @@ struct DeformShape {
   /* The rest places again in doubles, x and y in turn, and each band's way as its chord (a fallen chord's way, its
    * band's): which band holds a point on the line between two exactly is told by these (envelope_band_map). */
   std::vector<double> env_band_rest_xy, env_band_chord_xy;
+  /* Curve Deform's Even Spacing (envelope_even_make): for each segment, where each band starts now (the segment and its
+   * t, ENVELOPE_BANDS + 1 to a segment), and how much longer its stretch is now than at rest (0: this segment by t); and
+   * which segments start at a point a modifier added, not one of the line's own. */
+  bool env_even = false;
+  std::vector<double> env_even_at, env_even_grown;
+  std::vector<uint32_t> env_even_seg;
+  std::vector<char> env_added;
   bool env_closed = false;
   /* Its Method's Blended, with its Pre-Blend and Post-Blend. */
   bool env_weighted = false;
@@ -965,13 +972,14 @@ static bool deform_shape_inputs(const Document &doc, const Layer &layer, const M
       return false;
     }
     /* The shape as it draws, whoever is asking (the edit wire too, or a line and what follows it part ways). When it
-     * is bent by a deform of its own, that deform's Precision adds points: a line is followed by distance along it and
-     * takes them, but a cage's or a mesh's shape is read sample for sample against its rest, so it gets its own points
-     * only, each segment bent as near as one Bezier can be. */
+     * is bent by a deform of its own, that deform's Precision adds points, more as it bends more: a line is followed by
+     * distance along it and takes them, but a cage's or a mesh's shape, and an Envelope's line, is read piece for piece
+     * against its rest, so it gets its own points only, each segment bent as near as one Bezier can be. */
     const int wire = g_wire;
     const bool read = g_shape_read;
-    g_wire = m.type == ModifierType::CurveDeform ? 0 : 1;
-    g_shape_read = m.type != ModifierType::CurveDeform;
+    const bool along = m.type == ModifierType::CurveDeform && m.deform_curve_method != CurveMethod::Envelope;
+    g_wire = along ? 0 : 1;
+    g_shape_read = !along;
     g_deforming.push_back(layer.id);
     {
       const GroupDeformReading reading(layer.id);
@@ -1153,21 +1161,160 @@ static void envelope_frames_make(const std::vector<std::array<float2, 4>> &segme
 static void envelope_cubic_at(const std::array<float2, 4> &c, double t, double r_at[2], double r_way[2],
                               double r_bend[2]);
 
+/* How far along a segment it is from `t0` to `t1`: its speed summed at Gauss and Legendre's four places between them,
+ * exact to far below a float's last digit over a stretch as short as a band. */
+static double envelope_length_between(const std::array<float2, 4> &c, double t0, double t1)
+{
+  static constexpr double AT[2] = {0.33998104358485626, 0.86113631159405258};
+  static constexpr double SAY[2] = {0.65214515486254614, 0.34785484513745386};
+  const double mid = 0.5 * (t0 + t1), half = 0.5 * (t1 - t0);
+  double at[2], way[2], bend[2], sum = 0.0;
+  for (int k = 0; k < 2; k++) {
+    for (const double side : {-1.0, 1.0}) {
+      envelope_cubic_at(c, mid + side * half * AT[k], at, way, bend);
+      sum += SAY[k] * std::sqrt(way[0] * way[0] + way[1] * way[1]);
+    }
+  }
+  return sum * half;
+}
+
+/* The place between `t0` and `t1` that lies `want` along the segment from `t0` (Newton's method on the length, its
+ * slope the speed, kept inside the bracket). */
+static double envelope_place_along(const std::array<float2, 4> &c, double t0, double t1, double want)
+{
+  const double whole = envelope_length_between(c, t0, t1);
+  if (!(want > 0.0) || !(whole > 0.0)) {
+    return t0;
+  }
+  if (want >= whole) {
+    return t1;
+  }
+  double lo = t0, hi = t1, t = t0 + (t1 - t0) * want / whole, at[2], way[2], bend[2];
+  for (int step = 0; step < 24; step++) {
+    const double over = envelope_length_between(c, t0, t) - want;
+    if (std::abs(over) <= whole * 1e-10) {
+      break;
+    }
+    (over > 0.0 ? hi : lo) = t;
+    envelope_cubic_at(c, t, at, way, bend);
+    const double speed = std::sqrt(way[0] * way[0] + way[1] * way[1]);
+    double next = speed > 0.0 ? t - over / speed : 0.5 * (lo + hi);
+    if (!(next > lo && next < hi)) {
+      next = 0.5 * (lo + hi);
+    }
+    t = next;
+  }
+  return t;
+}
+
+/* Even Spacing: each band's start now, as far through its stretch between two of the line's own points by length as it is
+ * at rest (r.env_even_seg and env_even_at), so the bands at rest, and the places found by them, stay as they are. (The points
+ * a modifier added to the line come and go and lie anywhere on it: they hold nothing.) A stretch that hasn't changed, or has
+ * no length at rest or now, goes by t. */
+static void envelope_even_make(DeformShape &r)
+{
+  const size_t segs = r.env_rest.size(), bands = size_t(ENVELOPE_BANDS), per = bands + 1;
+  r.env_even_at.assign(segs * per, 0.0);
+  r.env_even_seg.assign(segs * per, 0);
+  r.env_even_grown.assign(segs, 0.0);
+  std::vector<double> rest, now;
+  for (size_t from = 0, to = 0; from < segs; from = to) {
+    to = from + 1;
+    while (to < segs && to < r.env_added.size() && r.env_added[to]) {
+      to++;
+    }
+    bool same = true;
+    for (size_t s = from; s < to; s++) {
+      for (size_t i = 0; i < per; i++) {
+        r.env_even_at[s * per + i] = double(i) / double(bands);
+        r.env_even_seg[s * per + i] = uint32_t(s);
+      }
+      same = same && r.env_rest[s] == r.env_now[s];
+    }
+    if (same) {
+      continue;
+    }
+    const size_t count = (to - from) * bands;
+    rest.assign(count + 1, 0.0);
+    now.assign(count + 1, 0.0);
+    for (size_t i = 0; i < count; i++) {
+      const size_t s = from + i / bands;
+      const double t0 = double(i % bands) / double(bands), t1 = double(i % bands + 1) / double(bands);
+      rest[i + 1] = rest[i] + envelope_length_between(r.env_rest[s], t0, t1);
+      now[i + 1] = now[i] + envelope_length_between(r.env_now[s], t0, t1);
+    }
+    if (rest[count] < double(MIN_LINE_LENGTH) || now[count] < double(MIN_LINE_LENGTH)) {
+      continue;
+    }
+    const double grown = now[count] / rest[count];
+    uint32_t seg = uint32_t(from);
+    double at = 0.0;
+    for (size_t i = 1, j = 0; i < count; i++) {
+      const double want = rest[i] * grown;
+      while (j + 1 < count && now[j + 1] < want) {
+        j++;
+      }
+      const uint32_t on = uint32_t(from + j / bands);
+      const double t = envelope_place_along(r.env_now[on], double(j % bands) / double(bands),
+                                            double(j % bands + 1) / double(bands), want - now[j]);
+      at = on == seg ? std::max(at, t) : t;
+      seg = on;
+      const size_t s = from + i / bands;
+      r.env_even_at[s * per + i % bands] = at;
+      r.env_even_seg[s * per + i % bands] = seg;
+      if (i % bands == 0) {
+        r.env_even_at[s * per - 1] = at;
+        r.env_even_seg[s * per - 1] = seg;
+      }
+    }
+    std::fill(r.env_even_grown.begin() + ptrdiff_t(from), r.env_even_grown.begin() + ptrdiff_t(to), grown);
+  }
+}
+
+/* Where now the place at `t` on segment `s` at rest goes, in band `i` of it: at the same t, or with Even Spacing as far
+ * along from the band's start as at rest, by how much its stretch has grown (r_seg: the segment that is on). */
+static double envelope_now_place(const DeformShape &d, size_t s, size_t i, double t, size_t &r_seg)
+{
+  r_seg = s;
+  if (!d.env_even || s >= d.env_even_grown.size() || d.env_even_grown[s] <= 0.0) {
+    return t;
+  }
+  const size_t k = s * size_t(ENVELOPE_BANDS + 1) + i;
+  const size_t last = d.env_even_seg[k + 1];
+  double along = envelope_length_between(d.env_rest[s], double(i) / double(ENVELOPE_BANDS), t);
+  along = along * d.env_even_grown[s];
+  double from = d.env_even_at[k];
+  for (r_seg = d.env_even_seg[k]; r_seg < last; r_seg++) {
+    const double left = envelope_length_between(d.env_now[r_seg], from, 1.0);
+    if (along <= left) {
+      return envelope_place_along(d.env_now[r_seg], from, 1.0, along);
+    }
+    along -= left;
+    from = 0.0;
+  }
+  return envelope_place_along(d.env_now[r_seg], from, d.env_even_at[k + 1], along);
+}
+
 /* Envelope's Standard bands: the places they start, ENVELOPE_BANDS to a segment evenly in t (an open line's end added
  * as a place of its own, a loop's join once), and each band's way, along the chord to its first place from the place
  * before it (an open line's first along its own chord). A chord of no length (a segment fallen to a point) takes the
  * way of the band before, else after, and a whole shape fallen to a point runs along x. The chords are read in doubles: a
- * small shape's are so short that the places' last digits as floats turned them by enough to see far from it. */
+ * small shape's are so short that the places' last digits as floats turned them by enough to see far from it.
+ * `even`: the shape whose Even Spacing says where each band starts instead (env_even_seg, env_even_at), or null. */
 static void envelope_bands_make(const std::vector<std::array<float2, 4>> &segments, bool closed,
-                                std::vector<float2> &r_at, std::vector<float2> &r_way)
+                                std::vector<float2> &r_at, std::vector<float2> &r_way,
+                                const DeformShape *even = nullptr)
 {
   r_at.clear();
   std::vector<std::array<double, 2>> fine;
   double at[2], unused[2], unused2[2];
-  for (const std::array<float2, 4> &c : segments) {
+  for (size_t s = 0; s < segments.size(); s++) {
     for (int i = 0; i < ENVELOPE_BANDS; i++) {
-      r_at.push_back(bezier_sample(c.data(), i, ENVELOPE_BANDS));
-      envelope_cubic_at(c, double(i) / double(ENVELOPE_BANDS), at, unused, unused2);
+      const size_t k = s * size_t(ENVELOPE_BANDS + 1) + size_t(i);
+      const std::array<float2, 4> &c = segments[even ? size_t(even->env_even_seg[k]) : s];
+      const double t = even ? even->env_even_at[k] : double(i) / double(ENVELOPE_BANDS);
+      envelope_cubic_at(c, t, at, unused, unused2);
+      r_at.push_back(even ? float2(float(at[0]), float(at[1])) : bezier_sample(c.data(), i, ENVELOPE_BANDS));
       fine.push_back({at[0], at[1]});
     }
   }
@@ -1314,6 +1461,11 @@ static bool envelope_deform_make(const VectorDrawing &rest, const Shape &rest_sh
     if (!segment(rest, o, at_rest) || !segment(bent ? *bent : rest, o, at_now)) {
       return false;
     }
+    /* (Told by the drawing as it is now: at rest what a modifier adds isn't marked.) */
+    const VectorDrawing &marked = bent ? *bent : rest;
+    int from, to;
+    curve_segment_points(marked.curves[size_t(o.edge.curve)], o.edge.segment, &from, &to);
+    r.env_added.push_back(marked.points[size_t(o.reversed ? to : from)].made_by >= 0);
     r.env_rest.push_back(at_rest);
     r.env_now.push_back(at_now);
   }
@@ -1335,7 +1487,10 @@ static bool envelope_shape_finish(DeformShape &r)
   envelope_frames_make(r.env_rest, r.env_frame_rest, r.env_way_rest);
   envelope_frames_make(r.env_now, r.env_frame_now, r.env_way_now);
   envelope_bands_make(r.env_rest, closed, r.env_band_rest, r.env_band_way_rest);
-  envelope_bands_make(r.env_now, closed, r.env_band_now, r.env_band_way_now);
+  if (r.env_even) {
+    envelope_even_make(r);
+  }
+  envelope_bands_make(r.env_now, closed, r.env_band_now, r.env_band_way_now, r.env_even ? &r : nullptr);
   envelope_band_slack_make(r.env_band_rest, closed, r.env_band_slack);
   envelope_band_exact_make(r.env_rest, closed, r.env_band_way_rest, r.env_band_rest_xy, r.env_band_chord_xy);
   for (size_t s = 0; s < r.env_rest.size(); s++) {
@@ -1468,6 +1623,7 @@ static bool deform_shape_make(const Modifier &m, bool now, const VectorDrawing &
   const bool curve_envelope = m.type == ModifierType::CurveDeform && m.deform_curve_method == CurveMethod::Envelope;
   const bool cage_envelope = m.type == ModifierType::CageDeform && m.deform_cage_method == CageMethod::Envelope;
   if (curve_envelope || cage_envelope) {
+    r.env_even = curve_envelope && m.deform_even_spacing;
     if (shape_grid(rest, line) || !envelope_deform_make(rest, line, now ? &bent : nullptr, r) ||
         r.env_closed != cage_envelope)
     {
@@ -5110,7 +5266,9 @@ static float2 envelope_band_map(const DeformShape &d, float2 p)
   const size_t s = k / size_t(ENVELOPE_BANDS);
   double rest_at[2], now_at[2], unused[2], unused2[2];
   envelope_cubic_at(d.env_rest[s], t, rest_at, unused, unused2);
-  envelope_cubic_at(d.env_now[s], t, now_at, unused, unused2);
+  size_t on;
+  const double place = envelope_now_place(d, s, k % size_t(ENVELOPE_BANDS), t, on);
+  envelope_cubic_at(d.env_now[on], place, now_at, unused, unused2);
   const float2 off(float(double(p.x) - rest_at[0]), float(double(p.y) - rest_at[1]));
   return float2(float(now_at[0]), float(now_at[1])) + envelope_turned(turn, off);
 }

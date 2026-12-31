@@ -242,6 +242,10 @@ assert close(now["spacing"], 0.4), now["spacing"]
 tilt = brush(dynamics={"size": {"pressure": on(min=0.7), "tilt": on()}})
 now = applied(ink, brush(dynamics={"size": {"pressure": on(min=0.6)}}, spacing=0.4), tilt)
 assert close(now["dynamics"]["size"]["pressure"]["min"], 0.6) and "tilt" in now["dynamics"]["size"], now["dynamics"]
+# (One end of a line's range changed leaves its other end its own.)
+now = applied(ink, brush(dynamics={"size": {"pressure": on(min=0.6)}}, spacing=0.4), brush(dynamics={"size": {"pressure": on(max=0.8)}}))
+assert close(now["dynamics"]["size"]["pressure"]["min"], 0.6), now["dynamics"]
+assert close(now["dynamics"]["size"]["pressure"]["max"], 0.8), now["dynamics"]
 
 
 def layers_of(b):

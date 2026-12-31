@@ -119,8 +119,6 @@ static std::vector<std::pair<const char *, bool Preferences::*>> preference_flag
           {"brush_settings_advanced", &Preferences::brush_settings_advanced},
           {"status_statistics", &Preferences::status_statistics},
           {"status_frame", &Preferences::status_frame},
-          /* (Not "status_version", saved as on by everyone while on was its default.) */
-          {"status_show_version", &Preferences::status_version},
           {"layers_auto_focus", &Preferences::layers_auto_focus},
           {"layers_drag_open_groups", &Preferences::layers_drag_open_groups},
           {"timeline_alternate_rows", &Preferences::timeline_alternate_rows},

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -180,6 +181,16 @@ static KeyFilter op_key_filter(Context &C)
   filter.point_layers = editable_layer_ids(*C.document);
   filter.path = op_arg(C, "path");
   filter.pinned_only = op_arg_bool(C, "pinned");
+  if (op_has_arg(C, "pins_of")) {
+    auto of = std::make_shared<std::set<uint64_t>>();
+    const std::string list = op_arg(C, "pins_of");
+    for (size_t at = 0; at < list.size();) {
+      const size_t comma = std::min(list.find(',', at), list.size());
+      of->insert(std::strtoull(list.substr(at, comma - at).c_str(), nullptr, 10));
+      at = comma + 1;
+    }
+    filter.pins_of = std::move(of);
+  }
   if (op_arg_bool(C, "summary")) {
     filter.channels = timeline_summary_channels(C);
   }
@@ -204,11 +215,17 @@ void timeline_hidden_keys_let_go(Context &C)
   /* Only Selected: a bone's keys are listed while it is picked, or, locked, while none in its rig is. (A script may work
    * on any bone's.) */
   const bool picked_bones = doc.timeline_only_selected && !C.by_script;
-  if (!filtered && !picked_bones) {
+  const std::vector<Layer *> layers = timeline_layers(C), rows = timeline_shown_layers(C);
+  /* The layers here for their pinned channels alone: the rest of their keys have no row. */
+  std::set<const Layer *> pins_of;
+  if (!C.by_script) {
+    std::copy_if(layers.begin(), layers.end(), std::inserter(pins_of, pins_of.end()),
+                 [&](const Layer *l) { return std::find(rows.begin(), rows.end(), l) == rows.end(); });
+  }
+  if (!filtered && !picked_bones && pins_of.empty()) {
     return;
   }
   KeyFilter listed;
-  const std::vector<Layer *> layers = timeline_layers(C);
   if (filtered) {
     listed.channels = timeline_summary_channels(C);
   }
@@ -217,6 +234,12 @@ void timeline_hidden_keys_let_go(Context &C)
     const auto show = [&](const ChannelRef &ref) {
       shown.insert(ref.scalar ? static_cast<const void *>(ref.scalar) : static_cast<const void *>(ref.vector));
     };
+    if (pins_of.contains(layer)) {
+      for (const ChannelRef &ref : layer_filtered_channels(*layer, KeyFilter{KEY_ALL, false, "", true})) {
+        show(ref);
+      }
+      continue;
+    }
     std::vector<std::string> unlisted;
     for (const Bone &bone : layer->bones) {
       if (picked_bones && !timeline_bone_listed(*layer, bone)) {
@@ -1126,6 +1149,7 @@ void anim_operators_register()
                       std::set<uint64_t> switches;
                       std::string linked;
                       const std::vector<IKWays> ways = ik_ways_before_keys(doc, keying_layers(C));
+                      const std::shared_ptr<IKPosesKeep> poses = ik_poses_before_keys(doc, keying_layers(C));
                       for (Layer *layer : keying_layers(C)) {
                         keys += layer_insert_keys(*layer, frame);
                         if (const std::string too = driver_two_way_halves_start(doc, layer->id); !too.empty()) {
@@ -1146,8 +1170,14 @@ void anim_operators_register()
                           }
                         }
                       }
+                      ik_frame_hold(doc, poses.get());
                       for (const IKWays &was : ways) {
                         ik_ways_hold(doc, was);
+                      }
+                      ik_poses_hold(doc, poses.get());
+                      /* A hand in a bone layer of its own, keyed to point as it did now that the arm stands by its keys, shows so. */
+                      if (!ways.empty()) {
+                        animation_evaluate_kept(doc);
                       }
                       linked_keyed_report(linked);
                       return keys > 0 ? OpStatus::Finished : OpStatus::Cancelled;
@@ -1224,12 +1254,15 @@ void anim_operators_register()
       }
       const bool adding = layer_key_state(*layer, paths, doc.frame_current) != 2;
       const std::vector<IKWays> ways = adding ? ik_ways_before_keys(doc, {layer}) : std::vector<IKWays>();
+      const std::shared_ptr<IKPosesKeep> poses = adding ? ik_poses_before_keys(doc, {layer}) : nullptr;
       const IKKeysBefore before = adding ? IKKeysBefore() : ik_keys_before_delete(doc, {layer});
       int changed = layer_toggle_keys(*layer, paths, doc.frame_current);
       ik_keys_deleted(doc, before);
+      ik_frame_hold(doc, poses.get());
       for (const IKWays &was : ways) {
         ik_ways_hold(doc, was);
       }
+      ik_poses_hold(doc, poses.get());
       for (Layer *inside : group_descendants(*layer)) {
         changed += std::abs(layer_toggle_keys(*inside, paths, doc.frame_current, adding ? 1 : -1));
       }
@@ -1274,6 +1307,7 @@ void anim_operators_register()
                       const int frame = doc.frame_current;
                       int keys = 0;
                       const std::vector<IKWays> ways = ik_ways_before_keys(doc, op_layers(C));
+                      const std::shared_ptr<IKPosesKeep> poses = ik_poses_before_keys(doc, op_layers(C));
                       for (Layer *layer : op_layers(C)) {
                         keys += layer_insert_filtered_keys(*layer, filter, frame);
                         std::vector<std::string> paths;
@@ -1282,9 +1316,11 @@ void anim_operators_register()
                         }
                         linked_keyed_report(driver_two_way_halves_start(doc, layer->id, &paths));
                       }
+                      ik_frame_hold(doc, poses.get());
                       for (const IKWays &was : ways) {
                         ik_ways_hold(doc, was);
                       }
+                      ik_poses_hold(doc, poses.get());
                       if (keys == 0) {
                         report(ReportType::Info, "Nothing in this row to key");
                         return OpStatus::Cancelled;
@@ -1479,7 +1515,7 @@ void anim_operators_register()
                          * Summary's channels are the rows shown). */
                         KeyFilter filter;
                         filter.picked_bones_only = C.document->timeline_only_selected && !C.document->timeline_lock;
-                        filter.channels = timeline_summary_channels(C);
+                        filter.channels = timeline_summary_channels(C, &filter.pins_of);
                         /* Locked, a rig with bones picked lists those alone, though its own row sums up every bone's. */
                         if (C.document->timeline_only_selected && C.document->timeline_lock) {
                           filter.channels = timeline_channels_without_unlisted(layers, filter.channels);

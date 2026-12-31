@@ -25,6 +25,7 @@
 #include "anim/line_align.hh"
 #include "anim/draw_order.hh"
 #include "anim/dynamics.hh"
+#include "anim/joint_patch.hh"
 #include "anim/layer_pick.hh"
 #include "assets/brushes.hh"
 #include "core/log.hh"
@@ -809,7 +810,7 @@ unsigned int SceneRenderer::render(const Document &doc, int width, int height, c
   std::vector<char> clean;
   skip_prepare_.clear();
   if (in_runs) {
-    steps = draw_order_steps(doc, doc.layers, [this](const Layer &l) { return shown(l); });
+    steps = steps_of(doc, doc.layers);
     clean = clean_steps(doc, steps, runs_view());
     if (ghosts_.look != last_ghosts_) {
       std::fill(clean.begin(), clean.end(), char(0));
@@ -833,12 +834,12 @@ unsigned int SceneRenderer::render(const Document &doc, int width, int height, c
   const bool keyed =
       interactive_ && !final_render_ && background == nullptr && mask_preview_layer_ == 0 && frame_cache_;
   if (keyed && !in_runs) {
-    steps = draw_order_steps(doc, doc.layers, [this](const Layer &l) { return shown(l); });
+    steps = steps_of(doc, doc.layers);
   }
   ghosts_under_ = nullptr;
   if (ghosts_.texture != 0) {
     if (!in_runs && !keyed) {
-      steps = draw_order_steps(doc, doc.layers, [this](const Layer &l) { return shown(l); });
+      steps = steps_of(doc, doc.layers);
     }
     const std::function<bool(const Layer &)> holds = [&](const Layer &layer) {
       return std::find(ghosts_.layers.begin(), ghosts_.layers.end(), layer.id) != ghosts_.layers.end() ||
@@ -846,6 +847,7 @@ unsigned int SceneRenderer::render(const Document &doc, int width, int height, c
     };
     const auto at = std::find_if(steps.begin(), steps.end(), [&](const DrawStep &s) { return holds(*s.layer); });
     ghosts_under_ = at != steps.end() ? at->layer : nullptr;
+    ghosts_step_ = at != steps.end() ? draw_step_id(*at) : 0;
   }
   const auto frame_key = [&] {
     uint64_t k = hash_mix(hash_mix(settings, uint64_t(uint32_t(width_)) | uint64_t(uint32_t(height_)) << 32),
@@ -920,6 +922,7 @@ unsigned int SceneRenderer::render(const Document &doc, int width, int height, c
   /* What's left to make one at a time (brushed lines, masks' shapes) has its own time: only making counts, so each
    * render makes some however long drawing the rest takes. */
   made_ms_ = 0.0;
+  bounds_begun_.clear();
   /* Each step's signature, to see which changed (not when the view has just moved: draw_layers_in_runs). */
   std::vector<uint64_t> signatures;
   rests_now_.clear();
@@ -1172,12 +1175,10 @@ std::shared_ptr<SceneRenderer::SharedDabs> SceneRenderer::live_dabs_take()
   const std::lock_guard<std::mutex> lock(line_dabs_mutex_);
   for (std::shared_ptr<SharedDabs> &spare : live_dabs_) {
     if (spare.use_count() == 1) {
-      spare->filled = ++live_dabs_filled_;
       return spare;
     }
   }
   live_dabs_.push_back(std::make_shared<SharedDabs>());
-  live_dabs_.back()->filled = ++live_dabs_filled_;
   return live_dabs_.back();
 }
 
@@ -1194,6 +1195,11 @@ void SceneRenderer::live_kept_free()
     }
   }
   live_kept_ = LiveKept();
+}
+
+const std::set<uint64_t> *SceneRenderer::layers_drawn() const
+{
+  return final_render_ || local_view_.empty() ? nullptr : &local_view_;
 }
 
 void SceneRenderer::set_local_view(const Document &doc, const std::vector<uint64_t> &ids)
@@ -1234,14 +1240,14 @@ bool SceneRenderer::shown(const Layer &layer) const
     return final_render_ ? !layer.switched_out : !layer.edit_out;
   }
   if (!force_shown_.empty() && force_shown_.contains(layer.id)) {
-    return layer.visible;
+    return layer.visible && !layer.patch_shape;
   }
   if (!final_render_ && !local_view_.empty() && !local_view_.contains(layer.id)) {
     return false;
   }
   /* A layer not rendered is a guide: in the viewport only while it shows guides (its overlays). */
   /* The viewport shows a hidden switch child being edited; a render the switches' picks. */
-  const bool visible = final_render_ ? layer.shown_in_render() : layer.shown();
+  const bool visible = !layer.patch_shape && (final_render_ ? layer.shown_in_render() : layer.shown());
   return visible && (layer.render_visible || (!final_render_ && show_guides_));
 }
 
@@ -1264,19 +1270,63 @@ float SceneRenderer::layer_opacity_through_parents(const Document &doc, const La
   return opacity;
 }
 
+/* The piece being drawn (DrawStep::pieces), null while anything else is. */
+static thread_local const DrawStep *g_piece_step = nullptr;
+
+namespace {
+/* While it lives, a step's pieces are what its layers are masked for, and it is the piece drawn. */
+class StepScope {
+ public:
+  explicit StepScope(const DrawStep &step)
+      : pieces_(step.pieces), was_(std::exchange(g_piece_step, step.pieces.empty() ? nullptr : &step))
+  {
+  }
+  ~StepScope()
+  {
+    g_piece_step = was_;
+  }
+  StepScope(const StepScope &) = delete;
+  StepScope &operator=(const StepScope &) = delete;
+
+ private:
+  MaskPiecesScope pieces_;
+  const DrawStep *was_;
+};
+}  // namespace
+
+/* The layers cut to their Alpha Mask area's parts (AreaParts::trims) are masked, by themselves, with masks or none. */
+static void area_steps_masked(std::vector<DrawStep> &steps);
+
+std::vector<DrawStep> SceneRenderer::steps_of(const Document &doc, const std::vector<Layer> &layers) const
+{
+  /* (In a masking layer's picture, each layer in its own place: what it lies on may be outside it.) */
+  std::vector<DrawStep> steps = draw_order_steps(doc, layers, [this](const Layer &l) { return shown(l); },
+                                                 alpha_source_pass_ ? DrawPieces::None :
+                                                 final_render_      ? DrawPieces::Render :
+                                                                      DrawPieces::Viewport);
+  area_steps_masked(steps);
+  return steps;
+}
+
+bool SceneRenderer::ghosts_before(const DrawStep &step) const
+{
+  return step.layer == ghosts_under_ && draw_step_id(step) == ghosts_step_;
+}
+
 void SceneRenderer::draw_layers(const Document &doc, const std::vector<Layer> &layers, const Transform2D & /*parent*/,
                                 Target *target, float opacity)
 {
   /* Bottom first, in Draw Order, each with the masks of it and the groups holding it. */
-  const std::vector<DrawStep> steps = draw_order_steps(doc, layers, [this](const Layer &l) { return shown(l); });
+  const std::vector<DrawStep> steps = steps_of(doc, layers);
   const unsigned outer_required = required_stencil_, outer_line_free = line_free_stencil_,
                  outer_edge_free = edge_free_stencil_, outer_fill_free = fill_free_stencil_,
                  outer_depth = depth_required_;
   const std::vector<const Layer *> outer_step = step_masks_;
   for (const DrawStep &step : steps) {
-    if (step.layer == ghosts_under_ && &layers == &doc.layers && !alpha_source_pass_) {
+    if (&layers == &doc.layers && !alpha_source_pass_ && ghosts_before(step)) {
       draw_ghosts(target);
     }
+    const StepScope scope(step);
     if (masks_outer_.empty()) {
       step_masks_ = step.masked;
       required_stencil_ = outer_required | apply_masks(doc, step.masked);
@@ -1296,7 +1346,7 @@ void SceneRenderer::draw_layers(const Document &doc, const std::vector<Layer> &l
       edge_free_stencil_ = applied_edge_free_;
       fill_free_stencil_ = applied_fill_free_;
     }
-    draw_layer(doc, *step.layer, Transform2D(), target, opacity);
+    draw_layer(doc, *step.layer, Transform2D(), target, opacity * step.opacity);
   }
   step_masks_ = outer_step;
   required_stencil_ = outer_required;
@@ -1336,16 +1386,17 @@ void SceneRenderer::draw_ghosts(Target *target)
 
 void SceneRenderer::draw_step(const Document &doc, const DrawStep &step, Target *target)
 {
-  if (step.layer == ghosts_under_ && !alpha_source_pass_) {
+  if (!alpha_source_pass_ && ghosts_before(step)) {
     draw_ghosts(target);
   }
+  const StepScope scope(step);
   step_masks_ = step.masked;
   required_stencil_ = apply_masks(doc, step.masked);
   depth_required_ = applied_depth_;
   line_free_stencil_ = applied_line_free_;
   edge_free_stencil_ = applied_edge_free_;
   fill_free_stencil_ = applied_fill_free_;
-  draw_layer(doc, *step.layer, Transform2D(), target, 1.0f);
+  draw_layer(doc, *step.layer, Transform2D(), target, step.opacity);
   step_masks_.clear();
   required_stencil_ = 0;
   depth_required_ = 0;
@@ -1358,9 +1409,51 @@ void SceneRenderer::draw_step(const Document &doc, const DrawStep &step, Target 
  * says how it shows (0: none). */
 static thread_local uint64_t g_clip_aside = 0;
 
+namespace {
+/* Which parts of its vector layers an Alpha Mask's area is made of (its step's Mask With, Fill Every Shape and Grow);
+ * its other layers count as drawn. Fills end at their lines' inner edge. */
+struct AreaParts {
+  bool fills_only = false;
+  bool strokes_only = false;
+  bool filled = false;
+  float grow = 0.0f;
+  bool operator==(const AreaParts &) const = default;
+  AreaParts() = default;
+  explicit AreaParts(const MaskStep &s)
+      : fills_only(s.fills_only), strokes_only(s.strokes_only), filled(s.filled && !s.strokes_only), grow(s.grow)
+  {
+  }
+  /* Whether something is cut away from what is drawn: worked out in the stencil, as a Shape Mask's (cards_of). */
+  bool trims() const { return fills_only || grow < 0.0f; }
+};
+}  // namespace
+
+/* Those of the masking layer being drawn for an Alpha Mask: null as drawn. */
+static thread_local const AreaParts *g_area = nullptr;
+/* Whether a masking layer's picture for an Alpha Mask is being drawn, its parts or all of it. */
+static thread_local bool g_in_mask_picture = false;
+
+static bool area_takes(const Layer &layer)
+{
+  return g_area && !layer.is_group() && layer.has_shapes() && !layer.is_gradient();
+}
+
 static bool clip_pictured(const Document &doc, const Layer &layer, bool stamp_alpha);
+static bool piece_on_pictured(const Document &doc, const Layer &layer, bool render, bool stamp_alpha);
 static std::vector<LayerMask> alpha_cards_pictured(const Document &doc, const Layer &layer, bool render,
                                                     bool stamp_alpha);
+
+static void area_steps_masked(std::vector<DrawStep> &steps)
+{
+  if (!g_area || !g_area->trims()) {
+    return;
+  }
+  for (DrawStep &step : steps) {
+    if (area_takes(*step.layer) && (step.masked.empty() || step.masked.back() != step.layer)) {
+      step.masked.push_back(step.layer);
+    }
+  }
+}
 
 void SceneRenderer::draw_layer(const Document &doc, const Layer &layer, const Transform2D & /*parent*/, Target *target,
                                float opacity)
@@ -1418,7 +1511,8 @@ void SceneRenderer::draw_layer(const Document &doc, const Layer &layer, const Tr
   }
   /* Alpha Masks or Line: Under: its picture made whole first, a layer's masking this one too. */
   if (picturing_layer_ != layer.id && !lines_only_ && !coverage_pass_ &&
-      (layer_masks_need_picture(layer) || clip_pictured(doc, layer, !solid_)) &&
+      (layer_masks_need_picture(layer) || (!alpha_source_pass_ && !layer_lines_over(doc, layer, final_render_, layers_drawn()).empty()) ||
+        clip_pictured(doc, layer, !solid_) || piece_on_pictured(doc, layer, final_render_, !solid_)) &&
       std::find(clip_busy_.begin(), clip_busy_.end(), layer.id) == clip_busy_.end())
   {
     /* (One reached again through its own masks' layers, drawn plainly.) */
@@ -1433,7 +1527,9 @@ void SceneRenderer::draw_layer(const Document &doc, const Layer &layer, const Tr
   if (!layer.is_group()) {
     /* Drawn anew: its place noted as it is drawn (its steps, a media clip's picture, raster tiles; a gradient fills the
      * camera frame, which a canvas holds). */
-    layer_bounds_[layer.id] = LayerBounds();
+    if (bounds_begun_.insert(layer.id).second) {
+      layer_bounds_[layer.id] = LayerBounds();
+    }
     /* Another file's layers have the same ids: a drawing of this one's id is off the image now. */
     if ((layer.is_media() || layer.is_raster() || layer.is_gradient()) && !coverage_pass_ && !preparing_) {
       last_drawn_.erase(layer.id);
@@ -1583,7 +1679,7 @@ bool SceneRenderer::draw_layer_pictured(const Document &doc, const Layer &layer,
 {
   const std::vector<LayerMask> alpha = alpha_cards_pictured(doc, layer, final_render_, !solid_);
   /* Under with a hidden masking layer is Middle: no line there to draw again. */
-  std::vector<uint64_t> under = layer_under_lines(doc, layer, final_render_);
+  std::vector<uint64_t> under = layer_lines_over(doc, layer, final_render_, layers_drawn());
   std::erase_if(under, [&](uint64_t id) {
     const Layer *l = layer_find(const_cast<Document &>(doc), id);
     return !l || !layer_shown_through_parents(doc, *l);
@@ -1659,7 +1755,25 @@ bool SceneRenderer::draw_layer_pictured(const Document &doc, const Layer &layer,
       clear(Color{0, 0, 0, 0});
       lines_only_ = true;
       for (const uint64_t id : under) {
-        draw_layer(doc, *layer_find(const_cast<Document &>(doc), id), Transform2D(), lines, 1.0f);
+        const Layer &other = *layer_find(const_cast<Document &>(doc), id);
+        const auto draw_lines = [&] {
+          lines_over_ = joint_patch_shaped(doc, layer, other) ? layer.id : 0;
+          draw_layer(doc, other, Transform2D(), lines, 1.0f);
+          lines_over_ = 0;
+        };
+        /* A piece this one is patched over shows its line as its own masks leave it. */
+        if (joint_patch_over(doc, layer, other)) {
+          std::vector<const Layer *> own_masks;
+          for (const Layer *l = &other; l; l = layer_parent(doc, l->id)) {
+            if (!layer_holds(doc, *l, layer.id)) {
+              own_masks.insert(own_masks.begin(), l);
+            }
+          }
+          draw_masked_within(doc, own_masks, draw_lines);
+        }
+        else {
+          draw_lines();
+        }
       }
       lines_only_ = false;
       flush_batch();
@@ -1688,7 +1802,7 @@ bool SceneRenderer::draw_layer_pictured(const Document &doc, const Layer &layer,
           draw_clip_source(doc, id, step->fills_only, slots.target);
         }
         else {
-          draw_alpha_source(doc, id, step->left_out, slots.target);
+          draw_alpha_source(doc, id, *step, slots.target);
         }
       });
     }
@@ -1885,7 +1999,7 @@ SceneRenderer::AlphaMaskImage SceneRenderer::alpha_mask_area(const Document &doc
       draw_clip_source(doc, id, step.fills_only, picture);
     }
     else {
-      draw_alpha_source(doc, id, step.left_out, picture);
+      draw_alpha_source(doc, id, step, picture);
     }
     resolve(picture);
   };
@@ -1922,8 +2036,9 @@ SceneRenderer::AlphaMaskImage SceneRenderer::alpha_mask_area(const Document &doc
   return {area, true, false};
 }
 
-void SceneRenderer::draw_alpha_source(const Document &doc, uint64_t id, const std::vector<uint64_t> &left_out, Target *into)
+void SceneRenderer::draw_alpha_source(const Document &doc, uint64_t id, const MaskStep &area, Target *into)
 {
+  const std::vector<uint64_t> &left_out = area.left_out;
   if (!std::exchange(slot_clear_, false)) {
     bind_target(into);
     clear(Color{0, 0, 0, 0});
@@ -1939,6 +2054,11 @@ void SceneRenderer::draw_alpha_source(const Document &doc, uint64_t id, const st
     /* What is left out is left out of this one's picture alone, not of those of its layers' own masks. */
     const std::vector<uint64_t> *left_out_was = std::exchange(alpha_left_out_, left_out.empty() ? nullptr : &left_out);
     const uint64_t aside_was = std::exchange(g_clip_aside, id);
+    /* Its parts are its own too: a layer masking one of its layers is drawn with those its own area asks for. */
+    const AreaParts parts(area);
+    const AreaParts *parts_was = std::exchange(g_area, parts == AreaParts() ? nullptr : &parts);
+    const bool in_mask_was = std::exchange(g_in_mask_picture, true);
+    auto area_regions_was = std::exchange(area_regions_, {});
     /* As it renders: under its own masks. (Masked by itself through others, it is drawn without them the second time,
      * alpha_sources_.) */
     const bool again = std::find(alpha_sources_.begin(), alpha_sources_.end(), id) != alpha_sources_.end();
@@ -1966,6 +2086,9 @@ void SceneRenderer::draw_alpha_source(const Document &doc, uint64_t id, const st
     alpha_source_pass_ = was;
     alpha_sources_.pop_back();
     g_clip_aside = aside_was;
+    g_area = parts_was;
+    g_in_mask_picture = in_mask_was;
+    area_regions_ = std::move(area_regions_was);
   });
 }
 
@@ -1999,12 +2122,14 @@ void SceneRenderer::draw_clip_source(const Document &doc, uint64_t id, bool fill
   draw_unmasked([&] {
     const bool source_was = std::exchange(alpha_source_pass_, false);
     const bool fills_was = std::exchange(fills_only_, fills_only);
+    const AreaParts *parts_was = std::exchange(g_area, nullptr);
     DrawStep step;
     step.layer = source;
     step.masked = {source};
     draw_step(doc, step, into);
     flush_batch();
     fills_only_ = fills_was;
+    g_area = parts_was;
     alpha_source_pass_ = source_was;
   });
 }
@@ -2058,7 +2183,7 @@ static bool alpha_card_hard(const Document &doc, const LayerMask &card, bool sta
     }
     for (const uint64_t id : s.layers) {
       const Layer *l = layer_find(doc, id);
-      if (l && !layer_draws_hard(*l, false, stamp_alpha)) {
+      if (l && !layer_draws_hard(*l, false, stamp_alpha, &s)) {
         return false;
       }
     }
@@ -2077,10 +2202,138 @@ static bool clip_pictured(const Document &doc, const Layer &layer, bool stamp_al
           (!g_alpha_stencil_on && !layer.is_group() && layer_clip_base(doc, layer)));
 }
 
+/* --- Cuts tucked under what cuts them ----------------------------------------------------------------------------
+ * A layer cut away by one drawn over it: both edges are smoothed over the same pixels, each half clear there, so what is
+ * under them showed between the two as a thin rim. Such a cut ends this many pixels further in, under the layer over it,
+ * which hides it (a stamped line's soft edge is up to a pixel and a half wide). */
+static constexpr float CUT_TUCK = 1.5f;
+
+/* Each layer's place in the drawing order, bottom first, as the viewport or a render shows them; worked out again only
+ * once a revision has been given since. */
+static const std::unordered_map<uint64_t, int> &drawn_places(const Document &doc, bool render)
+{
+  struct Kept {
+    uint64_t latest = ~uint64_t(0);
+    const Document *doc = nullptr;
+    std::unordered_map<uint64_t, int> places;
+  };
+  static thread_local Kept kept[2];
+  Kept &k = kept[render ? 1 : 0];
+  if (k.latest != revision_latest() || k.doc != &doc) {
+    k.places.clear();
+    int place = 0;
+    for (const Layer *l : draw_order_layers(doc, [render](const Layer &l) {
+           return !l.patch_shape && (render ? l.shown_in_render() && l.render_visible : l.shown());
+         }))
+    {
+      k.places[l->id] = place++;
+    }
+    k.latest = revision_latest();
+    k.doc = &doc;
+  }
+  return k.places;
+}
+
+/* Whether nothing makes what is drawn of a layer clearer than its drawings are (their edges then hide what is under). */
+static bool lies_solid(const Layer &l)
+{
+  return l.opacity >= 1.0f && l.blend_mode == 0 && !l.clip_to_below && !l.is_reference() &&
+         std::none_of(l.masks.begin(), l.masks.end(), [](const LayerMask &m) { return (m.enabled || m.render) && !m.steps.empty(); });
+}
+
+/* Whether a masking layer, in the picture over place `under`, covers the edge of the area it makes: by a solid line along
+ * it, or a solid fill where there is none. */
+static bool covers_its_edge(const Layer &l, const MaskStep &s, bool alpha, int under,
+                            const std::unordered_map<uint64_t, int> &places)
+{
+  if (!lies_solid(l)) {
+    return false;
+  }
+  if (l.is_group()) {
+    return std::all_of(l.children.begin(), l.children.end(), [&](const Layer &c) {
+      return (alpha && c.switched_out) || covers_its_edge(c, s, alpha, under, places);
+    });
+  }
+  const auto place = places.find(l.id);
+  if (place == places.end() || place->second <= under || l.type != LayerType::Vector || l.is_gradient()) {
+    return false;
+  }
+  const bool points_solid = std::all_of(l.drawing.points.begin(), l.drawing.points.end(),
+                                        [](const MeshPoint &p) { return p.opacity >= 1.0f; });
+  for (const Shape &shape : l.drawing.shapes) {
+    if (shape.hidden || !shape.shown) {
+      continue;
+    }
+    if (shape.has_outline && shape.style.line_width > 0.0f) {
+      /* (Fills end inside their line, or in its middle: not at an edge of what is drawn.) */
+      if (s.fills_only || shape.style.line.a < 1.0f || !points_solid) {
+        return false;
+      }
+    }
+    else if (!s.strokes_only && (shape.has_fill ? shape.style.fill.a < 1.0f : s.filled)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* `cards` (a layer's) with the cuts by layers drawn over it tucked under them (CUT_TUCK). One with a Grow of its own ends
+ * where that puts it. */
+static void cuts_tuck(const Document &doc, const Layer &layer, bool render, std::vector<LayerMask> &cards)
+{
+  /* (In an Alpha Mask's picture the layer over it isn't drawn; pieces lie in more places than one.) */
+  if (g_in_mask_picture || std::any_of(cards.begin(), cards.end(), [](const LayerMask &m) { return m.follow_order; })) {
+    return;
+  }
+  /* The highest place of what the layer draws, looked up for the first cut. */
+  int under = -1;
+  const auto highest = [&](auto &&self, const Layer &l, const std::unordered_map<uint64_t, int> &places) -> void {
+    if (const auto it = places.find(l.id); it != places.end()) {
+      under = std::max(under, it->second);
+    }
+    for (const Layer &c : l.children) {
+      self(self, c, places);
+    }
+  };
+  for (LayerMask &card : cards) {
+    for (MaskStep &s : card.steps) {
+      if ((s.mode == MaskMode::Subtract) == s.invert || s.grow != 0.0f || s.group || s.whole || s.clip ||
+          s.extend != MaskExtend::None || (s.layers.size() > 1 && s.combine != MaskCombine::Union))
+      {
+        continue;
+      }
+      const std::unordered_map<uint64_t, int> &places = drawn_places(doc, render);
+      if (under < 0) {
+        highest(highest, layer, places);
+        if (under < 0) {
+          return;
+        }
+      }
+      const bool covered = std::all_of(s.layers.begin(), s.layers.end(), [&](uint64_t id) {
+        const Layer *l = layer_find(doc, id);
+        if (!l || id == layer.id) {
+          return true;
+        }
+        /* The groups holding it that don't hold the layer it cuts too. */
+        for (const Layer *g = layer_parent(doc, id); g && !layer_inside(doc, layer.id, g->id); g = layer_parent(doc, g->id)) {
+          if (!lies_solid(*g)) {
+            return false;
+          }
+        }
+        return covers_its_edge(*l, s, card.kind == MaskKind::Alpha, under, places);
+      });
+      if (covered) {
+        s.grow = -CUT_TUCK;
+      }
+    }
+  }
+}
+
 /* A layer's Alpha Masks that are on, and after them its Clip to Below where that is pictured. */
 static std::vector<LayerMask> alpha_cards(const Document &doc, const Layer &layer, bool render, bool stamp_alpha)
 {
   std::vector<LayerMask> cards = layer_alpha_cards(doc, layer, render);
+  cuts_tuck(doc, layer, render, cards);
   LayerMask clip;
   if (clip_pictured(doc, layer, stamp_alpha) && layer_clip_card(doc, layer, MaskKind::Alpha, &clip)) {
     cards.push_back(std::move(clip));
@@ -2096,7 +2349,24 @@ static std::vector<LayerMask> alpha_cards_pictured(const Document &doc, const La
   if (g_alpha_stencil_on && layer_takes_shape_masks(layer)) {
     std::erase_if(cards, [&](const LayerMask &m) { return !m.clip && alpha_card_hard(doc, m, stamp_alpha); });
   }
+  /* A piece (Follow Draw Order) shows as far as the layer it lies on does: that one's pictured masks too (those in the
+   * stencil are the step's own, DrawStep::masked). */
+  if (g_piece_step && g_piece_step->layer->id == layer.id) {
+    for (const MaskPiece &piece : g_piece_step->pieces) {
+      const Layer *onto = piece.rest ? nullptr : layer_find(doc, piece.onto.front());
+      if (onto && onto->id != layer.id) {
+        for (LayerMask &m : alpha_cards_pictured(doc, *onto, render, stamp_alpha)) {
+          cards.push_back(std::move(m));
+        }
+      }
+    }
+  }
   return cards;
+}
+
+static bool piece_on_pictured(const Document &doc, const Layer &layer, bool render, bool stamp_alpha)
+{
+  return g_piece_step && g_piece_step->layer->id == layer.id && !alpha_cards_pictured(doc, layer, render, stamp_alpha).empty();
 }
 
 uint64_t alpha_masks_stencil(int on)
@@ -2245,8 +2515,30 @@ bool SceneRenderer::under_marked(const Document &doc, const Layer &layer, float 
          mask_clauses_.levels.size() < size_t(MASK_LEVELS_MAX) &&
          std::all_of(under.begin(), under.end(), [&](uint64_t id) {
            const Layer *l = layer_find(const_cast<Document &>(doc), id);
-           return l && !l->is_group();
+           /* (Nor a piece it is patched over that has masks of its own: its line goes under those.) */
+           return l && !l->is_group() && !(joint_patch_over(doc, layer, *l) && joint_masked_apart(doc, layer, *l));
          });
+}
+
+bool SceneRenderer::lines_twice_show(const Document &doc, const Layer &layer, const Layer &other)
+{
+  if (!joint_patch_over(doc, layer, other) || !layer_lines_see_through(doc, other)) {
+    return false;
+  }
+  /* With another layer over the first, only the second shows there: all of it. */
+  const std::vector<uint64_t> between = joint_layers_between(
+      doc, layer, other, final_render_, [&](const Layer &l, Transform2D &r_rigid) -> const VectorDrawing * {
+        if (!layer_has_modifier_effect(doc, l, final_render_)) {
+          return &layer_drawing(doc, l);
+        }
+        const Evaluated &e = evaluated(doc, l);
+        r_rigid = e.rigid;
+        return &e.drawing;
+      });
+  return std::none_of(between.begin(), between.end(), [&](uint64_t id) {
+    const Layer *l = layer_find(doc, id);
+    return l && layer_shown_through_parents(doc, *l);
+  });
 }
 
 void SceneRenderer::draw_under_marked(const Document &doc, const Layer &layer, Target *target, float opacity,
@@ -2270,23 +2562,38 @@ void SceneRenderer::draw_under_marked(const Document &doc, const Layer &layer, T
    * its colour is one picture painted on the CPU (a test rig's Bangs: 11 ms of GPU and 11 of CPU a render). */
   const unsigned bit = 1u << mask_clauses_.levels.size();
   const MaskPass pass_was = mask_pass_;
-  mask_pass_ = MaskPass();
-  coverage_test_ = required_stencil_;
-  mask_pass_.covered_lines_plain = true;
-  draw_coverage(doc, layer, Transform2D(), bit, true);
-  coverage_test_ = 0;
-  mask_pass_ = pass_was;
-  /* The lines drawn only there, within the layer's masks (its depth levels and stencil levels); the bit cleared. */
-  const unsigned required_was = required_stencil_;
-  required_stencil_ |= bit;
-  lines_only_ = true;
+  /* (A see-through line of a piece it is patched over shows beside it already, where its own line is cut away: again
+   * there it would be darker.) */
+  std::vector<const Layer *> whole, as_cut;
   for (const uint64_t id : under) {
-    draw_layer(doc, *layer_find(const_cast<Document &>(doc), id), Transform2D(), target, 1.0f);
+    const Layer *other = layer_find(const_cast<Document &>(doc), id);
+    (lines_twice_show(doc, layer, *other) ? as_cut : whole).push_back(other);
   }
-  lines_only_ = false;
-  flush_batch();
-  required_stencil_ = required_was;
-  stencil_fill(bit, false);
+  for (const std::vector<const Layer *> *others : {&whole, &as_cut}) {
+    if (others->empty()) {
+      continue;
+    }
+    mask_pass_ = MaskPass();
+    coverage_test_ = required_stencil_;
+    mask_pass_.covered_lines_plain = true;
+    mask_pass_.joint_cut = others == &as_cut;
+    draw_coverage(doc, layer, Transform2D(), bit, true);
+    coverage_test_ = 0;
+    mask_pass_ = pass_was;
+    /* The lines drawn only there, within the layer's masks (its depth levels and stencil levels); the bit cleared. */
+    const unsigned required_was = required_stencil_;
+    required_stencil_ |= bit;
+    lines_only_ = true;
+    for (const Layer *other : *others) {
+      lines_over_ = joint_patch_shaped(doc, layer, *other) ? layer.id : 0;
+      draw_layer(doc, *other, Transform2D(), target, 1.0f);
+      lines_over_ = 0;
+    }
+    lines_only_ = false;
+    flush_batch();
+    required_stencil_ = required_was;
+    stencil_fill(bit, false);
+  }
   scissor(scissor_was);
   use_color_stencil();
 }
@@ -2307,12 +2614,14 @@ static std::vector<CardRows> cards_of(const Document &doc, const Layer &layer, b
   std::vector<CardRows> cards;
   int index = -1;
   const bool alpha_through = g_alpha_stencil_on && layer_takes_shape_masks(layer);
-  for (const LayerMask &m : alpha_through ? layer_mask_cards_both(doc, layer) : layer_mask_cards(doc, layer)) {
+  std::vector<LayerMask> masks = alpha_through ? layer_mask_cards_both(doc, layer) : layer_mask_cards(doc, layer);
+  cuts_tuck(doc, layer, render, masks);
+  for (const LayerMask &m : masks) {
     index++;
     if (!(render ? m.render : m.enabled)) {
       continue;
     }
-    /* An Alpha Mask whose layers are hard (alpha_card_hard) is a Shape Mask of them As Drawn: through the stencil,
+    /* An Alpha Mask whose layers are hard (alpha_card_hard) is a Shape Mask of them: through the stencil,
      * sample for sample, with no images of its own. The others are pictured (draw_layer_pictured). */
     const bool alpha = m.kind == MaskKind::Alpha;
     if (m.clip && (layer.id == g_clip_aside || clip_pictured(doc, layer, stamp_alpha))) {
@@ -2333,13 +2642,13 @@ static std::vector<CardRows> cards_of(const Document &doc, const Layer &layer, b
       row.mode = s.mode;
       row.invert = s.invert;
       row.combine = s.combine;
-      /* An Alpha Mask's areas are its layers as drawn: none of a Shape Mask's ways of taking their shapes. */
+      row.grow = s.grow;
+      row.fills_only = s.fills_only;
+      row.strokes_only = s.strokes_only;
+      row.filled = s.filled;
+      /* (An Alpha Mask's Fills end at their lines' inner edge.) */
+      row.inside_stroke = s.fills_only && (alpha || s.inside_stroke);
       if (!alpha) {
-        row.grow = s.grow;
-        row.fills_only = s.fills_only;
-        row.strokes_only = s.strokes_only;
-        row.inside_stroke = s.fills_only && s.inside_stroke;
-        row.filled = s.filled;
         row.extend = int(s.extend);
         row.clip = s.clip;
       }
@@ -2371,6 +2680,20 @@ static std::vector<CardRows> cards_of(const Document &doc, const Layer &layer, b
     }
   }
   std::stable_partition(cards.begin(), cards.end(), [](const CardRows &c) { return c.steps.front().clip; });
+  /* Drawn for an Alpha Mask's area of its fills, or a shrunk one: cut to that part of its own shapes. */
+  if (area_takes(layer) && g_area->trims()) {
+    SceneRenderer::MaskRow row;
+    row.layers = {layer.id};
+    row.grow = g_area->grow;
+    row.fills_only = row.inside_stroke = g_area->fills_only;
+    row.strokes_only = g_area->strokes_only;
+    row.filled = g_area->filled;
+    row.as_drawn = true;
+    CardRows card;
+    card.index = -1;
+    card.steps.push_back(std::move(row));
+    cards.push_back(std::move(card));
+  }
   return cards;
 }
 
@@ -2383,21 +2706,40 @@ static const std::vector<CardRows> &kept_cards(const Document &doc, const Layer 
     uint64_t latest = ~uint64_t(0);
     const Document *doc = nullptr;
     bool alpha_on = true, clip_aside = false;
+    /* (Nor as an Alpha Mask's area of only some of it.) */
+    AreaParts area;
+    /* (Nor in an Alpha Mask's picture: cuts_tuck.) */
+    bool in_mask = false;
     /* (In a hidden group's picture they aren't what they are elsewhere: MasksShownWithin.) */
     std::vector<uint64_t> within;
+    /* (Nor for one piece of it: MaskPiecesScope.) */
+    MaskPiece piece;
     std::vector<CardRows> cards;
   };
   static std::unordered_map<uint64_t, Kept> kept;
-  Kept &k = kept[layer.id << 2 | (render ? 1 : 0) | (stamp_alpha ? 2 : 0)];
+  const MaskPiece *now = mask_piece_now(layer.id);
+  const MaskPiece piece = now ? *now : MaskPiece();
+  const AreaParts area = area_takes(layer) && g_area->trims() ? *g_area : AreaParts();
+  /* (Pieces kept side by side, by the layer they lie on; and areas.) */
+  Kept &k = kept[(layer.id << 2 | (render ? 1 : 0) | (stamp_alpha ? 2 : 0) |
+                  (now && !now->onto.empty() ? now->onto.front() << 32 : 0)) ^
+                 (g_in_mask_picture ? uint64_t(1) << 59 : 0) ^
+                 (area == AreaParts() ? 0 :
+                                        (uint64_t(area.fills_only) << 61 | uint64_t(area.strokes_only) << 62 |
+                                         uint64_t(area.filled) << 63 | uint64_t(1) << 60))];
   if (k.latest != revision_latest() || k.doc != &doc || k.alpha_on != g_alpha_stencil_on ||
-      k.within != masks_shown_within() || k.clip_aside != (layer.id == g_clip_aside))
+      k.within != masks_shown_within() || !(k.piece == piece) || k.clip_aside != (layer.id == g_clip_aside) ||
+      !(k.area == area) || k.in_mask != g_in_mask_picture)
   {
     k.cards = cards_of(doc, layer, render, stamp_alpha);
     k.latest = revision_latest();
     k.doc = &doc;
     k.alpha_on = g_alpha_stencil_on;
     k.within = masks_shown_within();
+    k.piece = piece;
     k.clip_aside = layer.id == g_clip_aside;
+    k.area = area;
+    k.in_mask = g_in_mask_picture;
   }
   return k.cards;
 }
@@ -2630,7 +2972,7 @@ bool SceneRenderer::changed_region(const Document &doc, const std::vector<DrawSt
   const std::vector<uint64_t> &rests = rests_now_;
   bool known = true;
   for (size_t i = 0; i < steps.size() && known; i++) {
-    if (steps[i].layer->id != last_layers_[i]) {
+    if (draw_step_id(steps[i]) != last_layers_[i]) {
       whole_reason_ = "layers reordered";
       known = false;
       break;
@@ -2639,6 +2981,7 @@ bool SceneRenderer::changed_region(const Document &doc, const std::vector<DrawSt
       continue;
     }
     const Layer &layer = *steps[i].layer;
+    const MaskPiecesScope pieces(steps[i].pieces);
     const float2 lo_was = lo, hi_was = hi;
     lo = float2(1e30f, 1e30f);
     hi = float2(-1e30f, -1e30f);
@@ -2767,7 +3110,7 @@ void SceneRenderer::step_bounds(PaintStep &step)
 
 SceneRenderer::PixelRect SceneRenderer::layer_region(const Document &doc, const Layer &layer)
 {
-  auto &regions = regions_[alpha_source_pass_];
+  auto &regions = g_area ? area_regions_ : regions_[alpha_source_pass_];
   if (auto it = regions.find(layer.id); it != regions.end()) {
     return it->second;
   }
@@ -2827,12 +3170,14 @@ SceneRenderer::PixelRect SceneRenderer::layer_region(const Document &doc, const 
       }
     }
   }
+  /* An Alpha Mask's area of its shapes filled, or grown, reaches past what is drawn. */
+  whole |= area_takes(layer) && g_area->filled;
   PixelRect r;
   if (!whole) {
     r.whole = false;
     if (lo.x <= hi.x) {
       /* A few pixels more all round: a drawing standing in as made for a nearby zoom lies a little differently. */
-      constexpr int PAD = 3;
+      const int PAD = 3 + (area_takes(layer) ? int(std::ceil(std::max(g_area->grow, 0.0f) * 1.1f)) : 0);
       r.x0 = std::clamp(int(std::floor(lo.x)) - PAD, 0, width_);
       r.y0 = std::clamp(int(std::floor(lo.y)) - PAD, 0, height_);
       r.x1 = std::clamp(int(std::ceil(hi.x)) + PAD, 0, width_);
@@ -2895,6 +3240,15 @@ bool SceneRenderer::masks_bound(const Document &doc, const Layer &layer, PixelRe
 {
   bool bounded = false;
   PixelRect bound;
+  /* (An Alpha Mask's Fill Every Shape fills shapes that draw nothing, whose place isn't known.) */
+  const auto fills_unseen = [](const auto &s) {
+    if constexpr (requires { s.as_drawn; }) {
+      return s.as_drawn;
+    }
+    else {
+      return true;
+    }
+  };
   /* A card bounds the layer where it starts with nothing shown, masks all of it, and every step that adds paints its
    * layers' own shapes (not their outside, a group's, Show All, an Extend or a Grow outwards): only where those
    * layers show can anything. Steps that take away only take away. */
@@ -2902,12 +3256,17 @@ bool SceneRenderer::masks_bound(const Document &doc, const Layer &layer, PixelRe
     if (start_shown || cuts != MaskCuts::All || steps.empty()) {
       return false;
     }
+    /* (Its layers' places as they are drawn, whatever area the layer itself is drawn for.) */
+    struct AreaAway {
+      const AreaParts *was = std::exchange(g_area, nullptr);
+      ~AreaAway() { g_area = was; }
+    } area_away;
     float2 lo(1e30f, 1e30f), hi(-1e30f, -1e30f);
     for (const auto &s : steps) {
       if (s.mode != MaskMode::Add) {
         continue;
       }
-      if (s.invert || s.group || s.whole || int(s.extend) != 0 || s.grow > 0.0f) {
+      if (s.invert || s.group || s.whole || int(s.extend) != 0 || s.grow > 0.0f || (s.filled && fills_unseen(s))) {
         return false;
       }
       for (const uint64_t id : s.layers) {
@@ -3122,6 +3481,7 @@ void SceneRenderer::evaluate_mask_rows(const Document &doc, const std::vector<Ma
    * to bottom. */
   stencil_fill(result, rows.front().start_shown);
   const bool as_drawn_was = coverage_as_drawn_;
+  const AreaParts *area_was = std::exchange(g_area, nullptr);
   for (const MaskRow &row : rows) {
     coverage_as_drawn_ = row.as_drawn;
     /* Painted on the result: where the row's shape is (or with Invert, where it isn't). */
@@ -3169,7 +3529,7 @@ void SceneRenderer::evaluate_mask_rows(const Document &doc, const std::vector<Ma
       if (!per_leaf) {
         for (int s = 0; s < (shrink ? 3 : 1); s++) {
           mask_pass_ = {row.grow, shrink ? SHRINK[s] : GROW[0], row.fills_only, row.filled, row.extend,
-                        row.strokes_only, row.inside_stroke};
+                        row.strokes_only, row.inside_stroke, row.as_drawn};
           draw_mask_source(doc, source, bit, nested);
         }
         return;
@@ -3183,7 +3543,8 @@ void SceneRenderer::evaluate_mask_rows(const Document &doc, const std::vector<Ma
           return;
         }
         for (const MaskPass::Stage stage : SHRINK) {
-          mask_pass_ = {row.grow, stage, row.fills_only, row.filled, row.extend, row.strokes_only, row.inside_stroke};
+          mask_pass_ = {row.grow, stage, row.fills_only, row.filled, row.extend, row.strokes_only, row.inside_stroke,
+                        row.as_drawn};
           draw_mask_source(doc, layer, own, nested);
         }
         /* Into the shape, and the bit cleared for the next. */
@@ -3231,7 +3592,7 @@ void SceneRenderer::evaluate_mask_rows(const Document &doc, const std::vector<Ma
       for (const uint64_t id : row.layers) {
         if (const Layer *source = layer_find(doc, id)) {
           mask_pass_ = {row.grow, shrink ? SHRINK[s] : GROW[0], row.fills_only, row.filled, row.extend,
-                        row.strokes_only, row.inside_stroke};
+                        row.strokes_only, row.inside_stroke, row.as_drawn};
           if (row.clip) {
             /* Clip to Below: what the base shows, not every shape in it. */
             std::vector<const Layer *> chain;
@@ -3249,6 +3610,7 @@ void SceneRenderer::evaluate_mask_rows(const Document &doc, const std::vector<Ma
     paint();
   }
   coverage_as_drawn_ = as_drawn_was;
+  g_area = area_was;
 }
 
 void SceneRenderer::draw_mask_preview(const Document &doc, const Layer &layer)
@@ -3510,7 +3872,8 @@ static uint64_t hash_transform(uint64_t h, const Transform2D &t)
 static uint64_t line_art_hash(const Document &doc, const Layer &layer)
 {
   uint64_t h = 0x6c696e65ull;
-  for (const Layer *l : line_art_sources(doc, layer)) {
+  const std::vector<const Layer *> sources = line_art_sources(doc, layer);
+  for (const Layer *l : sources) {
     h = hash_transform(hash_mix(h, l->id), layer_relative_transform(doc, layer.id, l->id));
     if (l->is_raster()) {
       h = hash_float(h, l->raster.pixel_size);
@@ -3519,7 +3882,7 @@ static uint64_t line_art_hash(const Document &doc, const Layer &layer)
       }
     }
     else {
-      h = hash_mix(h, drawing_geometry_hash(line_art_drawing(doc, *l)));
+      h = hash_mix(hash_mix(h, drawing_geometry_hash(line_art_drawing(doc, *l))), line_art_cuts(doc, *l, sources).mark);
     }
   }
   return h;
@@ -3905,11 +4268,15 @@ void SceneRenderer::draw_steps(std::vector<PaintStep> &steps, const Transform2D 
   if (bounds_layer_ != 0 && !coverage_pass_) {
     note_layer_bounds(steps, transform);
   }
+  /* (Lines alone are what is laid on: a shape masking them masks whole.) */
+  const auto left_out = [&](const PaintStep &step) {
+    return (lines_only_ && !coverage_pass_ && !step.is_line) || (fills_only_ && step.is_line);
+  };
   if (key != 0 && !coverage_pass_ && device_->caps().batching) {
     const Transform2D step_to_clip = to_clip(transform);
     for (size_t i = 0; i < steps.size(); i++) {
       PaintStep &step = steps[i];
-      if ((lines_only_ && !step.is_line) || (fills_only_ && step.is_line)) {
+      if (left_out(step)) {
         continue;
       }
       if (track_bounds_) {
@@ -3944,7 +4311,7 @@ void SceneRenderer::draw_steps(std::vector<PaintStep> &steps, const Transform2D 
    * fills the Lines Only ones. */
   const bool lines_apart = !coverage_pass_ && (line_free_stencil_ | fill_free_stencil_) != 0;
   for (PaintStep &step : steps) {
-    if ((lines_only_ && !step.is_line) || (fills_only_ && step.is_line)) {
+    if (left_out(step)) {
       continue;
     }
     if (track_bounds_) {
@@ -4005,6 +4372,16 @@ uint64_t SceneRenderer::geometry_hash(const Layer &layer, const VectorDrawing &d
 
 void SceneRenderer::note_drawn(uint64_t layer, uint64_t key, const Transform2D &transform)
 {
+  if (lines_over_ != 0) {
+    return;
+  }
+  /* (Some of it, for an Alpha Mask's area: not what the image holds of it.) */
+  if (mask_pass_.area) {
+    if (const auto it = last_drawn_.find(layer); it != last_drawn_.end() && it->second.serial != render_serial_) {
+      last_drawn_.erase(it);
+    }
+    return;
+  }
   LastDrawn &d = last_drawn_[layer];
   if (d.serial == render_serial_) {
     d.mixed = d.mixed || d.key != key || std::memcmp(&d.transform, &transform, sizeof(Transform2D)) != 0;
@@ -4042,7 +4419,8 @@ uint64_t SceneRenderer::paint_step_hash(PaintStep &step)
                       uint64_t(step.by_edges) << 4 | uint64_t(step.is_line) << 5 | uint64_t(step.stencil_fan) << 6 |
                       uint64_t(step.even_odd) << 7 | uint64_t(step.own_colors) << 8);
   if (step.shared) {
-    h = hash_mix(hash_mix(h, uint64_t(reinterpret_cast<uintptr_t>(step.shared.get()))), step.shared->filled);
+    /* (Both drawings compared hold theirs, so what is filled again for a line being drawn is never either's.) */
+    h = hash_mix(h, uint64_t(reinterpret_cast<uintptr_t>(step.shared.get())));
   }
   else {
     const BrushDabs &d = step.dabs;
@@ -4273,6 +4651,22 @@ static std::vector<StrokeJoin> rim_joins(const std::vector<float2> &outline)
   return joins;
 }
 
+/* `pieces`, whose edges are `loops`, grown by `by` (shrunk, below 0) all round. */
+static std::vector<FillPiece> pieces_grown(std::vector<FillPiece> pieces, const std::vector<std::vector<float2>> &loops,
+                                           float by, float pixel)
+{
+  for (const std::vector<float2> &loop : loops) {
+    if (loop.size() < 2) {
+      continue;
+    }
+    std::vector<float2> round = loop;
+    round.push_back(loop.front());
+    pieces = fill_boolean(pieces, fill_sweep(round, std::vector<float>(round.size(), std::fabs(by)), pixel * 0.1f),
+                          by > 0.0f ? FillBoolean::Union : FillBoolean::Subtract);
+  }
+  return pieces;
+}
+
 std::vector<SceneRenderer::PaintStep> SceneRenderer::make_steps(const MakeArgs &args)
 {
   OANIM_PROFILE("make_steps");
@@ -4340,6 +4734,8 @@ std::vector<SceneRenderer::PaintStep> SceneRenderer::make_steps(const MakeArgs &
   }
   const VectorDrawing &drawing = aligns ? aligned : *args.drawing;
   const LineCutter &cutter = args.cutter;
+  /* An Alpha Mask's area drawn in colour (MaskPass::area) takes only the parts asked for, as a mask's coverage does. */
+  const bool area_pass = !args.coverage && args.mask_pass.area, parts = args.coverage || area_pass;
   constexpr float feather = 0.0f;
   /* A point of a line (layer space) shows by those rows. */
   const auto line_shows = [&](float2 p) { return line_cutter_shows(cutter, transform.apply(p)); };
@@ -4347,6 +4743,7 @@ std::vector<SceneRenderer::PaintStep> SceneRenderer::make_steps(const MakeArgs &
   brush_cut.shows = line_shows;
   brush_cut.taper = !cutter.flat;
   brush_cut.reach = cutter.reach;
+  joint_cut_set(brush_cut, cutter, transform);
   std::vector<PaintStep> steps;
   /* With set_drawn_from: where the steps of the shapes drawn begin (those before only lay down what they mix with). */
   const int drawn_from = args.coverage ? -1 : drawn_from_;
@@ -4573,7 +4970,8 @@ std::vector<SceneRenderer::PaintStep> SceneRenderer::make_steps(const MakeArgs &
    * those kept inside the line art, painted plain (solid_paint). Erasers stay stamps. */
   const auto painted = [&](int i) {
     const BrushSettings &b = drawing.shapes[size_t(i)].style.brush;
-    if (args.coverage || b.blend == int(BrushBlend::Erase)) {
+    /* (An area's Grow makes a line's stamps bigger: it is laid by them.) */
+    if (args.coverage || b.blend == int(BrushBlend::Erase) || (area_pass && args.mask_pass.grow > 0.0f)) {
       return false;
     }
     if (args.paint_all) {
@@ -4689,9 +5087,13 @@ std::vector<SceneRenderer::PaintStep> SceneRenderer::make_steps(const MakeArgs &
        * whole outline; an outline-only one just the edges it draws, so a line with hidden edges (an
        * upper lip drawn from a whole mouth shape) cuts along what shows. */
       const MaskPass::Stage stage = args.coverage ? args.mask_pass.stage : MaskPass::All;
-      const float grow = args.coverage ? args.mask_pass.grow * pixel : 0.0f;
-      const bool is_area = !(args.coverage && args.mask_pass.exclude_fills) &&
-                           ((shape.has_fill && closed) || (args.coverage && args.mask_pass.filled));
+      const float grow = parts ? args.mask_pass.grow * pixel : 0.0f;
+      const bool is_area = !(parts && args.mask_pass.exclude_fills) &&
+                           ((shape.has_fill && closed) || (parts && args.mask_pass.filled));
+      /* A shape with no fill of its own, filled for an Alpha Mask's area: solid. */
+      if (area_pass && !shape.has_fill) {
+        shape.style.fill.a = 1.0f;
+      }
       /* Inside the Stroke: the area ends at its line's inner edge, where the line is seen to end (a Round tip's soft
        * edge is centred on its width): the line's half width in from the outline at each point (as wide as the line
        * is there), less any grow, and wherever the line itself is drawn (a brushed line's dabs, turned or jittered,
@@ -4758,7 +5160,19 @@ std::vector<SceneRenderer::PaintStep> SceneRenderer::make_steps(const MakeArgs &
       /* A mask's Filled Shape: any shape masks with its inside, an open one closed straight across. */
       if (is_area && stage != MaskPass::Lines && !line_as_drawn) {
         batch(false);
-        if (!fills_together) {
+        /* A see-through one grown is one piece: its rim laid over it would show through. */
+        const bool grown_whole = area_pass && grow > 0.0f && shape.style.fill.a < 1.0f;
+        if (grown_whole) {
+          if (!fills_together || !filled_together) {
+            filled_together = fills_together;
+            const std::vector<std::vector<float2>> loops =
+                fills_together ? shape_fill_loops(drawing, whole, quality_, pixel_nearest * 3.0f / float(quality_)) :
+                                 std::vector<std::vector<float2>>{outline};
+            tessellate_fill_pieces(pieces_grown(fill_area(loops, whole.fill_rule), loops, grow, pixel_nearest),
+                                   shape.style.fill, feather, vertices);
+          }
+        }
+        else if (!fills_together) {
           if (fan_fill(outline.size())) {
             /* One outline fills where it winds round (as fill_contains finds), or Even-Odd where it does so an odd
              * number of times. */
@@ -4788,22 +5202,37 @@ std::vector<SceneRenderer::PaintStep> SceneRenderer::make_steps(const MakeArgs &
             tessellate_fill_pieces(fill_area(loops, whole.fill_rule), shape.style.fill, feather, vertices);
           }
         }
-        if (grow > 0.0f && !inside_stroke) {
+        if (grow > 0.0f && !grown_whole && (!inside_stroke || args.mask_pass.as_drawn)) {
           /* A mask's Grow: a rim that wide around the area. */
           const std::vector<StrokeJoin> round = rim_joins(outline);
-          tessellate_stroke(outline, std::vector<float>(outline.size(), grow), true, shape.style.fill, feather,
-                            vertices, &round);
+          std::vector<float> rim(outline.size(), grow);
+          if (inside_stroke) {
+            /* An Alpha Mask's Fills grow from their line's inner edge: out past the line only by what is left. */
+            for (size_t k = 0; k < rim.size(); k++) {
+              rim[k] = std::max(grow - (k < radii.size() ? radii[k] : 1.0f) * shape.style.line_width * 0.5f, 0.0f);
+            }
+          }
+          tessellate_stroke(outline, rim, true, shape.style.fill, feather, vertices, &round);
         }
       }
       if (shape.has_outline && shape.style.line_width > 0.0f &&
-          (line_as_drawn || !(args.coverage && args.mask_pass.exclude_strokes)) && stage != MaskPass::Areas)
+          (line_as_drawn || !(parts && args.mask_pass.exclude_strokes)) && stage != MaskPass::Areas)
       {
-        const float line_grow = line_as_drawn ? 0.0f : grow;
+        /* (An Alpha Mask's Fills grown reach into the line: that much less of it is cleared.) */
+        const float line_grow = !line_as_drawn             ? grow :
+                                args.mask_pass.as_drawn ? -std::max(grow, 0.0f) :
+                                                             0.0f;
         /* A line Envelope Deform bent by its edges (Shape::line_edges): those rings filled where they
          * wind round, in the line's colour, once for the whole shape. */
         if (!whole.line_edges.empty()) {
           if (run_index == 0) {
-            if (gpu_geometry_ && !args.coverage) {
+            if ((area_pass && line_grow > 0.0f) || (line_as_drawn && line_grow < 0.0f)) {
+              batch(!args.coverage, !args.coverage);
+              tessellate_fill_pieces(pieces_grown(fill_area(whole.line_edges, FillRule::NonZero), whole.line_edges,
+                                                  line_grow, pixel_nearest),
+                                     shape.style.line, feather, vertices);
+            }
+            else if (gpu_geometry_ && !args.coverage) {
               std::vector<const std::vector<float2> *> rings;
               for (const std::vector<float2> &ring : whole.line_edges) {
                 rings.push_back(&ring);
@@ -5031,8 +5460,12 @@ std::vector<SceneRenderer::PaintStep> SceneRenderer::make_steps(const MakeArgs &
         if (!any_width) {
           continue;
         }
+        const bool cut = !args.coverage || args.mask_pass.joint_cut;
+        if (cut) {
+          line_joint_widths(cutter, transform, outline, radii, visible, joins, closed, &opacity);
+        }
         /* Hidden edges (and End Lines at Edge) break the outline into open runs, each stroked. */
-        line_runs(outline, radii, visible, joins, closed, cutter.empty() || args.coverage ? nullptr : &cutter,
+        line_runs(outline, radii, visible, joins, closed, cutter.empty() || !cut ? nullptr : &cutter,
                   transform,
                   [&](const std::vector<float2> &pts, const std::vector<float> &half, bool is_closed,
                       const std::vector<StrokeJoin> &stroke_joins, const std::vector<float> &stroke_opacity) {
@@ -5201,8 +5634,17 @@ void SceneRenderer::prepare_drawings(const Document &doc, const std::function<bo
     mask_pass_.covered_lines_plain = true;
     coverage_pass_ = true;
     for (const Layer *l : drawn) {
-      if (!l->is_group() && layer_draws_hard(*l, true, false) && !layer_under_lines(doc, *l, final_render_).empty()) {
+      if (!l->is_group() && layer_draws_hard(*l, true, false) && !layer_lines_over(doc, *l, final_render_, layers_drawn()).empty()) {
         draw_drawing(doc, *l, layer_world_transform(doc, l->id), 1.0f);
+        const std::vector<uint64_t> over = layer_lines_over(doc, *l, final_render_, layers_drawn());
+        mask_pass_.joint_cut = std::any_of(over.begin(), over.end(), [&](uint64_t id) {
+          const Layer *other = layer_find(doc, id);
+          return other && joint_patch_over(doc, *l, *other) && layer_lines_see_through(doc, *other);
+        });
+        if (mask_pass_.joint_cut) {
+          draw_drawing(doc, *l, layer_world_transform(doc, l->id), 1.0f);
+          mask_pass_.joint_cut = false;
+        }
       }
     }
     coverage_pass_ = false;
@@ -5282,7 +5724,7 @@ void SceneRenderer::prepare_drawings(const Document &doc, const std::function<bo
 
 void SceneRenderer::prepare_masks(const Document &doc, const std::vector<Layer> &layers)
 {
-  for (const DrawStep &step : draw_order_steps(doc, layers, [this](const Layer &l) { return shown(l); })) {
+  for (const DrawStep &step : steps_of(doc, layers)) {
     for (const Layer *masked : step.masked) {
       if (!prepared_masks_.insert(masked->id).second) {
         continue;
@@ -5302,18 +5744,34 @@ void SceneRenderer::prepare_masks(const Document &doc, const std::vector<Layer> 
 void SceneRenderer::draw_drawing(const Document &doc, const Layer &layer, const Transform2D &layer_transform,
                                  float opacity)
 {
+  /* For an Alpha Mask's area, only the parts it takes, grown (what is cut away from them is the stencil's, cards_of). */
+  struct AreaPass {
+    MaskPass &pass;
+    const MaskPass was;
+    ~AreaPass() { pass = was; }
+  } area_pass{mask_pass_, mask_pass_};
+  if (!coverage_pass_ && area_takes(layer)) {
+    mask_pass_ = MaskPass();
+    mask_pass_.area = true;
+    mask_pass_.grow = std::max(g_area->grow, 0.0f);
+    mask_pass_.exclude_strokes = g_area->fills_only;
+    mask_pass_.exclude_fills = g_area->strokes_only;
+    mask_pass_.filled = g_area->filled;
+  }
+  const bool area = mask_pass_.area;
   /* Modifiers (the bones, Bevel) draw from an evaluated copy, made once per render; otherwise the
    * drawing itself. A drawing the bones carry as one piece is drawn moved instead, so turning a bone
    * draws again what was made of it before rather than making it anew. */
   /* While only the view has changed since the last render (set_content), what this layer's key holds but the view is
    * as it was: kept (by the pass too: a mask's coverage keys apart). */
   const uint64_t pass = hash_float(
-      hash_mix(layer.id, uint64_t(coverage_pass_) | uint64_t(mask_pass_.stage) << 1 |
+      hash_mix(layer.id ^ (uint64_t(area) << 63 | uint64_t(mask_pass_.as_drawn) << 62), uint64_t(coverage_pass_) | uint64_t(mask_pass_.stage) << 1 |
                              uint64_t(mask_pass_.exclude_strokes) << 4 | uint64_t(mask_pass_.filled) << 5 |
                              uint64_t(mask_pass_.extend) << 6 | uint64_t(mask_pass_.exclude_fills) << 9 |
                              uint64_t(mask_pass_.inside_stroke) << 10 |
-                             uint64_t(mask_pass_.covered_lines_plain) << 11),
-      coverage_pass_ ? mask_pass_.grow : 0.0f);
+                             uint64_t(mask_pass_.covered_lines_plain) << 11 |
+                             uint64_t(local_view_.empty()) << 12 | uint64_t(mask_pass_.joint_cut) << 13 | lines_over_ << 14),
+      coverage_pass_ || area ? mask_pass_.grow : 0.0f);
   KeyMemo *memo = memo_stamp_ != 0 ? &key_memo_[pass] : nullptr;
   const bool memo_hit = memo && memo->made;
   const bool modified = memo_hit ? memo->modified : layer_has_modifier_effect(doc, layer, final_render_);
@@ -5381,12 +5839,16 @@ void SceneRenderer::draw_drawing(const Document &doc, const Layer &layer, const 
                             uint64_t(mask_pass_.exclude_strokes) << 4 | uint64_t(mask_pass_.filled) << 5 |
                             uint64_t(mask_pass_.extend) << 6 | uint64_t(mask_pass_.exclude_fills) << 9 |
                             uint64_t(mask_pass_.inside_stroke) << 10 |
-                            uint64_t(mask_pass_.covered_lines_plain) << 11);
-    key = hash_float(key, coverage_pass_ ? mask_pass_.grow : 0.0f);
+                            uint64_t(mask_pass_.covered_lines_plain) << 11 | uint64_t(area) << 12 |
+                            uint64_t(mask_pass_.as_drawn) << 13 | uint64_t(mask_pass_.joint_cut) << 14);
+    key = hash_float(key, coverage_pass_ || area ? mask_pass_.grow : 0.0f);
     /* End Lines at Edge: where the masks' rows with it on let the lines show (in the colour pass; a
      * layer lends its shapes to masks as drawn). Its shapes and where this layer is go in the key. */
-    if (!coverage_pass_) {
-      own_cutter = line_cutter(doc, layer, final_render_);
+    if (!coverage_pass_ || mask_pass_.joint_cut) {
+      own_cutter = line_cutter(doc, layer, final_render_, lines_over_, layers_drawn());
+      if (coverage_pass_) {
+        own_cutter.levels.clear();
+      }
     }
     if (!own_cutter.empty()) {
       key = hash_float(hash_mix(key, own_cutter.flat ? 0x5eedu : 0xf1a7u), own_cutter.reach);
@@ -5405,6 +5867,43 @@ void SceneRenderer::draw_drawing(const Document &doc, const Layer &layer, const 
           }
         }
       }
+      const auto mix_line = [&](const std::vector<float2> &line) {
+        key = hash_mix(key, line.size());
+        for (const float2 &p : line) {
+          key = hash_float(hash_float(key, p.x), p.y);
+        }
+      };
+      const auto mix_pieces = [&](const std::vector<LineCutter::Piece> &pieces) {
+        key = hash_mix(key, pieces.size());
+        for (const LineCutter::Piece &piece : pieces) {
+          mix_line(piece.outline);
+        }
+      };
+      if (const LineCutter::Joint &joint = own_cutter.joint; joint.on) {
+        key = hash_mix(key, 0x6a6f696e74ull | uint64_t(joint.front) << 48);
+        for (const LineCutter::Joint::Cover &cover : joint.covers) {
+          mix_pieces(cover.pieces);
+          mix_pieces(cover.zone);
+          key = hash_mix(key, uint64_t(cover.zoned));
+        }
+        for (const LineCutter::Joint::Crease &crease : joint.creases) {
+          mix_line(crease.points);
+          for (const float w : crease.widths) {
+            key = hash_float(key, w);
+          }
+          key = hash_float(hash_mix(key, uint64_t(crease.ends)), crease.within);
+        }
+        for (const LineCutter::Joint::Corner &corner : joint.corners) {
+          mix_line(corner.points);
+          for (const float w : corner.widths) {
+            key = hash_float(key, w);
+          }
+        }
+        for (const LineTip &tip : joint.tips) {
+          key = hash_mix(key, uint64_t(tip.flat));
+        }
+      }
+      mix_pieces(own_cutter.only_in);
       for (const float v : {transform.apply({0.0f, 0.0f}).x, transform.apply({0.0f, 0.0f}).y,
                             transform.apply({1.0f, 0.0f}).x, transform.apply({1.0f, 0.0f}).y,
                             transform.apply({0.0f, 1.0f}).x, transform.apply({0.0f, 1.0f}).y})
@@ -5438,12 +5937,12 @@ void SceneRenderer::draw_drawing(const Document &doc, const Layer &layer, const 
    * for a band of zooms ZOOM_BAND_OCTAVES wide, cut for the band's nearest and covered for its farthest, and drawn as
    * it is across the band, so a zoom remakes nothing until it leaves the band. Brushed lines (their dabs' spacing),
    * lines ended at masks' edges, masks' shapes (grown by pixels) and final renders go in steps of 2^(1/8). */
-  const bool banded = interactive_ && !final_render_ && !coverage_pass_ && !brushed && cutter.empty();
+  const bool banded = interactive_ && !final_render_ && !coverage_pass_ && !area && !brushed && cutter.empty();
   const float steps_per_octave = banded ? 1.0f / ZOOM_BAND_OCTAVES : 8.0f;
   const float pixel = std::exp2(std::round(pixel_log2 * steps_per_octave) / steps_per_octave);
   const uint64_t any_zoom = key;
   key = hash_float(key, pixel);
-  if (!coverage_pass_) {
+  if (!coverage_pass_ && !area && lines_over_ == 0) {
     uint64_t drawn = key;
     for (const float v : {transform.a, transform.b, transform.c, transform.d, transform.tx, transform.ty}) {
       drawn = hash_float(drawn, v);
@@ -7037,6 +7536,7 @@ uint64_t SceneRenderer::masks_signature(const Document &doc, const Layer &layer)
                           uint64_t(row.fills_only) << 8 | uint64_t(row.strokes_only) << 9 | uint64_t(row.filled) << 10 |
                           uint64_t(row.inside_stroke) << 11 | uint64_t(row.clip) << 12 |
                           uint64_t(row.start_shown) << 13 | uint64_t(row.group) << 14 | uint64_t(row.whole) << 15 |
+                          uint64_t(row.as_drawn) << 48 |
                           uint64_t(uint32_t(row.extend)) << 16);
       h = hash_float(h, row.grow);
       for (const uint64_t id : row.layers) {
@@ -7057,7 +7557,9 @@ uint64_t SceneRenderer::masks_signature(const Document &doc, const Layer &layer)
     h = hash_mix(h, 0x616c706861ull | uint64_t(card.start_shown) << 40);
     const auto mix_step = [&](auto &&self, const MaskStep &s) -> void {
       h = hash_mix(h, uint64_t(s.mode) | uint64_t(s.invert) << 4 | uint64_t(s.combine) << 5 | uint64_t(s.group) << 8 |
-                          uint64_t(s.whole) << 9 | uint64_t(s.clip) << 10 | uint64_t(s.fills_only) << 11);
+                          uint64_t(s.whole) << 9 | uint64_t(s.clip) << 10 | uint64_t(s.fills_only) << 11 |
+                          uint64_t(s.strokes_only) << 12 | uint64_t(s.filled) << 13);
+      h = hash_float(h, s.grow);
       for (const uint64_t id : s.layers) {
         const Layer *source = layer_find(doc, id);
         h = hash_mix(h, source ? layer_signature(doc, *source) : id);
@@ -7071,9 +7573,10 @@ uint64_t SceneRenderer::masks_signature(const Document &doc, const Layer &layer)
       mix_step(mix_step, s);
     }
   }
-  for (const uint64_t id : layer_under_lines(doc, layer, final_render_)) {
+  for (const uint64_t id : layer_lines_over(doc, layer, final_render_, layers_drawn())) {
     const Layer *source = layer_find(doc, id);
     h = hash_mix(h, source ? layer_signature(doc, *source) ^ 0x756e646572ull : id);
+    h = hash_mix(h, source && lines_twice_show(doc, layer, *source) ? 1 : 2);
   }
   return h;
 }
@@ -7198,16 +7701,42 @@ uint64_t SceneRenderer::layer_signature(const Document &doc, const Layer &layer)
   return h;
 }
 
+uint64_t SceneRenderer::group_steps_signature(const Document &doc, const Layer &group)
+{
+  uint64_t h = 0x67726f7570ull;
+  for (const DrawStep &step : steps_of(doc, group.children)) {
+    h = hash_mix(h, draw_step_id(step));
+    if (!layer_inside(doc, step.layer->id, group.id)) {
+      h = hash_float(hash_mix(h, layer_signature(doc, *step.layer)), step.opacity);
+      for (const Layer *m : step.masked) {
+        if (m != step.layer && !layer_inside(doc, m->id, group.id)) {
+          h = hash_mix(h, masks_signature(doc, *m));
+        }
+      }
+    }
+    if (step.layer->is_group()) {
+      h = hash_mix(h, group_steps_signature(doc, *step.layer));
+    }
+  }
+  return h;
+}
+
 uint64_t SceneRenderer::step_signature(const Document &doc, const DrawStep &step)
 {
   uint64_t h = layer_signature(doc, *step.layer);
+  if (step.layer->is_group()) {
+    h = hash_mix(h, group_steps_signature(doc, *step.layer));
+  }
   for (const Layer *m : step.masked) {
     if (m != step.layer) {
       h = hash_mix(h, masks_signature(doc, *m));
     }
   }
   h = hash_float(h, layer_opacity_through_parents(doc, *step.layer));
-  if (step.layer == ghosts_under_) {
+  if (!step.pieces.empty()) {
+    h = hash_mix(h, draw_step_id(step));
+  }
+  if (ghosts_before(step)) {
     h = hash_mix(h, ghosts_.look);
   }
   return h;
@@ -7229,6 +7758,9 @@ uint64_t SceneRenderer::step_rest_signature(const Document &doc, const DrawStep 
     }
   }
   h = hash_float(h, layer_opacity_through_parents(doc, layer));
+  if (!step.pieces.empty()) {
+    h = hash_mix(h, draw_step_id(step));
+  }
   return h;
 }
 
@@ -7384,7 +7916,8 @@ std::vector<char> SceneRenderer::clean_steps(const Document &doc, const std::vec
     for (const Layer *p = &layer; p && plain; p = layer_parent(read, p->id)) {
       plain = !changed.count(p->id) && p->masks.empty();
     }
-    clean[i] = plain;
+    /* (How a Joint Patch's pieces are drawn goes by the others, and by what lies between them.) */
+    clean[i] = plain && joint_pairs(doc, layer).empty();
   }
   return clean;
 }
@@ -7402,7 +7935,7 @@ void SceneRenderer::draw_layers_in_runs(const Document &doc, const std::vector<D
   std::vector<uint64_t> rests = rests_now_.size() == steps.size() ? rests_now_ : std::vector<uint64_t>(steps.size());
   const bool rests_known = rests_now_.size() == steps.size(), last_rests_known = last_rests_.size() == steps.size();
   for (size_t i = 0; i < steps.size(); i++) {
-    layers[i] = steps[i].layer->id;
+    layers[i] = draw_step_id(steps[i]);
     if (!known) {
       signatures[i] = clean[i] ? last_signatures_[i] : step_signature(doc, steps[i]);
     }

@@ -30,46 +30,51 @@ def names():
 
 
 # --- By operator -------------------------------------------------------------------------------------------------------
-assert not ops.screen.workspace_rename.poll(), "no workspaces to name"
-assert ops.wm.save_as_mainfile(filepath=plain) == DONE
-with zipfile.ZipFile(plain) as z:
-    data = json.loads(z.read("document.json"))
-areas = [{"id": 1, "type": "VIEWPORT"}]
-data["document"]["workspaces"] = {"active": 1, "list": [
-    {"name": "Layout", "kind": "LAYOUT", "areas": areas},
-    {"name": "Animation", "kind": "ANIMATION", "areas": [{"id": 2, "type": "VIEWPORT"}]},
-    {"name": "Drawing.001", "kind": "LAYOUT", "areas": [{"id": 3, "type": "VIEWPORT"}]}]}
-with zipfile.ZipFile(mine, "w") as z:
-    z.writestr("document.json", json.dumps(data))
-assert ops.wm.open_mainfile(filepath=mine, confirmed="1") == DONE and not oanim.data.is_dirty
-rename = ops.screen.workspace_rename
-steps = len(wm.undo_history()[0])
-assert rename(name="  Walk\ncycle ") == DONE and names() == ["Layout", "Walk cycle", "Drawing.001"], names()
-assert oanim.data.is_dirty and len(wm.undo_history()[0]) == steps, "an unsaved change, with nothing to undo"
-assert rename(index=0, name="Walk cycle") == DONE and names()[0] == "Walk cycle.001", "a name taken gets a number"
-assert rename(index=0, name="Drawing.001") == DONE and names()[0] == "Drawing.002", "one with a number, the next"
-for args in ({"name": "  "}, {}, {"name": "Walk cycle"}, {"index": 3, "name": "A"}, {"index": -1, "name": "A"},
-             {"index": "x", "name": "A"}):
-    assert rename(**args) == NOT and names() == ["Drawing.002", "Walk cycle", "Drawing.001"], (args, names())
-# Moved: the one shown stays the one shown, wherever it or the others go.
-move = ops.screen.workspace_move
-assert ops.wm.save_mainfile() == DONE and not oanim.data.is_dirty and wm.workspaces()["active"] == 1
-assert move(index=2, to=0) == DONE and names() == ["Drawing.001", "Drawing.002", "Walk cycle"], names()
-assert wm.workspaces()["active"] == 2 and oanim.data.is_dirty and len(wm.undo_history()[0]) == steps
-assert move(index=0, to=1) == DONE and names() == ["Drawing.002", "Drawing.001", "Walk cycle"], names()
-assert wm.workspaces()["active"] == 2, "the two moved are both before it"
-assert move(to=0) == DONE and names() == ["Walk cycle", "Drawing.002", "Drawing.001"], "the one shown"
-assert wm.workspaces()["active"] == 0
-assert move(index=0, to=1) == DONE and wm.workspaces()["active"] == 1 and names()[1] == "Walk cycle"
-for args in ({}, {"to": 1}, {"index": 0, "to": 0}, {"index": 0, "to": 3}, {"index": 0, "to": -1}, {"index": 3, "to": 0},
-             {"index": 0, "to": "x"}):
-    assert move(**args) == NOT and names() == ["Drawing.002", "Walk cycle", "Drawing.001"], (args, names())
-assert ops.wm.save_mainfile() == DONE and ops.wm.read_homefile(confirmed="1") == DONE
-assert ops.wm.open_mainfile(filepath=mine, confirmed="1") == DONE
-assert names() == ["Drawing.002", "Walk cycle", "Drawing.001"], names()
-assert [w["kind"] for w in wm.workspaces()["list"]] == ["LAYOUT", "ANIMATION", "LAYOUT"], "what it is for stays"
-ops.wm.read_homefile(confirmed="1")
-shutil.rmtree(folder, ignore_errors=True)
+def by_operator():
+    assert not ops.screen.workspace_rename.poll(), "no workspaces to name"
+    assert ops.wm.save_as_mainfile(filepath=plain) == DONE
+    with zipfile.ZipFile(plain) as z:
+        data = json.loads(z.read("document.json"))
+    areas = [{"id": 1, "type": "VIEWPORT"}]
+    data["document"]["workspaces"] = {"active": 1, "list": [
+        {"name": "Layout", "kind": "LAYOUT", "areas": areas},
+        {"name": "Animation", "kind": "ANIMATION", "areas": [{"id": 2, "type": "VIEWPORT"}]},
+        {"name": "Drawing.001", "kind": "LAYOUT", "areas": [{"id": 3, "type": "VIEWPORT"}]}]}
+    with zipfile.ZipFile(mine, "w") as z:
+        z.writestr("document.json", json.dumps(data))
+    assert ops.wm.open_mainfile(filepath=mine, confirmed="1") == DONE and not oanim.data.is_dirty
+    rename = ops.screen.workspace_rename
+    steps = len(wm.undo_history()[0])
+    assert rename(name="  Walk\ncycle ") == DONE and names() == ["Layout", "Walk cycle", "Drawing.001"], names()
+    assert oanim.data.is_dirty and len(wm.undo_history()[0]) == steps, "an unsaved change, with nothing to undo"
+    assert rename(index=0, name="Walk cycle") == DONE and names()[0] == "Walk cycle.001", "a name taken gets a number"
+    assert rename(index=0, name="Drawing.001") == DONE and names()[0] == "Drawing.002", "one with a number, the next"
+    for args in ({"name": "  "}, {}, {"name": "Walk cycle"}, {"index": 3, "name": "A"}, {"index": -1, "name": "A"},
+                 {"index": "x", "name": "A"}):
+        assert rename(**args) == NOT and names() == ["Drawing.002", "Walk cycle", "Drawing.001"], (args, names())
+    # Moved: the one shown stays the one shown, wherever it or the others go.
+    move = ops.screen.workspace_move
+    assert ops.wm.save_mainfile() == DONE and not oanim.data.is_dirty and wm.workspaces()["active"] == 1
+    assert move(index=2, to=0) == DONE and names() == ["Drawing.001", "Drawing.002", "Walk cycle"], names()
+    assert wm.workspaces()["active"] == 2 and oanim.data.is_dirty and len(wm.undo_history()[0]) == steps
+    assert move(index=0, to=1) == DONE and names() == ["Drawing.002", "Drawing.001", "Walk cycle"], names()
+    assert wm.workspaces()["active"] == 2, "the two moved are both before it"
+    assert move(to=0) == DONE and names() == ["Walk cycle", "Drawing.002", "Drawing.001"], "the one shown"
+    assert wm.workspaces()["active"] == 0
+    assert move(index=0, to=1) == DONE and wm.workspaces()["active"] == 1 and names()[1] == "Walk cycle"
+    for args in ({}, {"to": 1}, {"index": 0, "to": 0}, {"index": 0, "to": 3}, {"index": 0, "to": -1}, {"index": 3, "to": 0},
+                 {"index": 0, "to": "x"}):
+        assert move(**args) == NOT and names() == ["Drawing.002", "Walk cycle", "Drawing.001"], (args, names())
+    assert ops.wm.save_mainfile() == DONE and ops.wm.read_homefile(confirmed="1") == DONE
+    assert ops.wm.open_mainfile(filepath=mine, confirmed="1") == DONE
+    assert names() == ["Drawing.002", "Walk cycle", "Drawing.001"], names()
+    assert [w["kind"] for w in wm.workspaces()["list"]] == ["LAYOUT", "ANIMATION", "LAYOUT"], "what it is for stays"
+    ops.wm.read_homefile(confirmed="1")
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+if not ops.screen.workspace_rename.poll():
+    by_operator()  # (Run in a window, there are workspaces from the start: only the tabs are tried.)
 
 
 # --- On its tab --------------------------------------------------------------------------------------------------------
@@ -190,6 +195,12 @@ def in_a_window():
         assert listed() == ["Clean up", "Clean up.001", "Lip sync", "Notes"] and shown() == 1, (listed(), shown())
         assert get("[len(w['areas']) for w in wm.workspaces()['list'][:2]]") == [5, 5] and \
             re.sub(r"\[\d+\]", "", lie(1)) == re.sub(r"\[\d+\]", "", lie(0)) and lie(1) != lie(0), (lie(0), lie(1))
+        # The copy is a workspace of its own: the name typed on the one copied is typed on that alone.
+        click(*middle(0), times=2)
+        assert typing() == 0 and shown() == 0, (typing(), shown())
+        key("Escape")
+        click(*middle(1))
+        assert typing() == -1 and shown() == 1, (typing(), shown())
         path = os.path.join(work, "names.oanim")
         go("ops.wm.save_as_mainfile(filepath=%r)" % path, 0.4)
         click(*middle(1), times=2)

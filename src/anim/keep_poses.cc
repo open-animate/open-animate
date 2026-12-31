@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <map>
+#include <optional>
 #include <set>
 #include <type_traits>
 #include <string>
@@ -233,7 +235,7 @@ using RigsBefore = std::map<uint64_t, RigBefore>;
 static Transform2D end_kept(const Bone &child, float x, float length, float stretch)
 {
   stretch = std::fabs(stretch);
-  if (!child.keep_end_distance || bone_is_controller(child) || std::fabs(stretch - 1.0f) <= 1e-7f || stretch <= 1e-6f ||
+  if (!bone_keeps_end(child) || bone_is_controller(child) || std::fabs(stretch - 1.0f) <= 1e-7f || stretch <= 1e-6f ||
       length <= 1e-9f)
   {
     return Transform2D();
@@ -377,8 +379,11 @@ static Transform2D parent_frame_back(const Document &doc, const RigsBefore &befo
   }
   if (!ways) {
     const ParentSize size = parent_size(doc, before, *layer, *now, name, frame);
-    axes_was = axes_unstretched(size.was, end_kept(*now, rest->second.position.x, size.length_was, size.was.x));
-    axes_now = axes_unstretched(size.now, end_kept(*now, now->setup_position.x, size.length_now, size.now.x));
+    /* (One that takes its parent's stretch hangs from it as it shows.) */
+    if (now->inherit_scale != InheritScale::Stretch) {
+      axes_was = axes_unstretched(size.was, end_kept(*now, rest->second.position.x, size.length_was, size.was.x));
+      axes_now = axes_unstretched(size.now, end_kept(*now, now->setup_position.x, size.length_now, size.now.x));
+    }
     if (now->inherit_scale == InheritScale::None) {
       const float shed = 1.0f / size_shed(doc, before, *layer, *now, name, frame);
       axes_was = axes_was * Transform2D::scaling({shed, shed});
@@ -437,8 +442,8 @@ static int child_keeps_place(Bone &b, float x_was, const Bone &parent, float len
       }
       const auto placed = [&](float2 &t) {
         float2 p = b.setup_position + rotate(t, b.setup_angle);
-        const float shown = along_parent(p.x, s0, b.keep_end_distance, end_was);
-        p.x = b.keep_end_distance ? shown - end_now * (s1 - 1.0f) : shown / s1;
+        const float shown = along_parent(p.x, s0, bone_keeps_end(b), end_was);
+        p.x = bone_keeps_end(b) ? shown - end_now * (s1 - 1.0f) : shown / s1;
         t = rotate(p - b.setup_position, -b.setup_angle);
       };
       if (k.frame != 0 || k.posed) {
@@ -860,6 +865,215 @@ void bone_posed_frames(const Document &doc, const Layer &rig, uint64_t id, std::
   posed_frames_add(doc, rig, id, r_frames, seen);
 }
 
+template<typename T>
+bool put_right_on(const Channel<T> &ch, int frame, bool lands, const std::optional<PlayedOver> &loop)
+{
+  const Key<T> *key = frame > 0 ? ch.key_at(frame) : nullptr;
+  const bool cycle = key && key->interp == Interp::Cycle && (lands || cycle_start(ch, *key) < key->frame);
+  if (lands) {
+    return cycle || (loop && loop->end == frame);
+  }
+  return !cycle && !(loop && frame >= loop->end);
+}
+
+template<typename T> void channel_play_over(Channel<T> &ch, const PlayedOver &loop)
+{
+  if (ch.keys.empty() || ch.keys.back().frame > loop.end) {
+    return;
+  }
+  const T begins = ch.evaluate(frame_played(loop.start));
+  const auto off = [&](const T &v) {
+    if constexpr (std::is_same_v<T, float>) {
+      return std::fabs(v - begins);
+    }
+    else {
+      return length(v - begins);
+    }
+  };
+  if (std::all_of(ch.keys.begin(), ch.keys.end(),
+                  [&](const Key<T> &k) { return k.frame <= loop.start || off(k.value) <= 1e-6f; }))
+  {
+    return;
+  }
+  Key<T> &last = ch.set_key(loop.end, ch.key_at(loop.end) ? ch.key_at(loop.end)->value : ch.evaluate(loop.end));
+  if (last.interp == Interp::Cycle) {
+    return;
+  }
+  last.interp = Interp::Cycle;
+  last.hold = 0;
+  last.interval = 1;
+  last.cycle_absolute = false;
+  last.cycle_back = ch.keys.front().frame == loop.start ? 0 : loop.end - loop.start;
+  channel_keys_changed();
+}
+
+template bool put_right_on(const Channel<float> &, int, bool, const std::optional<PlayedOver> &);
+template bool put_right_on(const Channel<float2> &, int, bool, const std::optional<PlayedOver> &);
+template void channel_play_over(Channel<float> &, const PlayedOver &);
+template void channel_play_over(Channel<float2> &, const PlayedOver &);
+
+std::vector<PlayedOverLooks> played_over_looks(const Document &doc, const std::vector<int> &frames)
+{
+  std::vector<PlayedOverLooks> out;
+  for (const PlayedOver &over : document_played_over(doc)) {
+    if (!over.last || std::find(frames.begin(), frames.end(), over.end) == frames.end()) {
+      continue;
+    }
+    const int round = over.end - over.start;
+    std::vector<int> within, after;
+    for (const int f : frames) {
+      const int at = std::max(f, 0);
+      if (at > over.start && at < over.end) {
+        within.push_back(at + round);
+      }
+      else if (at > over.end) {
+        after.push_back(at);
+      }
+    }
+    /* (A long timeline's hundreds of keyed frames would each be looked at twice: some of them tell.) */
+    constexpr size_t MOST = 8;
+    std::vector<int> looked{over.end, over.end + 1, over.end + round / 2};
+    for (size_t i = 0; i < std::min(within.size(), MOST); i++) {
+      looked.push_back(within[i * within.size() / std::min(within.size(), MOST)]);
+    }
+    looked.insert(looked.end(), after.begin(), after.end());
+    PlayedOverLooks looks{over, {}};
+    for (const int f : looked) {
+      looks.alike.push_back({f, frame_played(over.start + (f - over.start) % round)});
+    }
+    out.push_back(std::move(looks));
+  }
+  return out;
+}
+
+/* Which of the timeline's Cycles each of some things (bones, drawings) plays over with: the first from whose key on every
+ * frame shows it as the frame it starts over from did. `look(frame)` is how they show there, `same(a, b, i)` whether thing
+ * `i` shows alike in both, `frames` those anything they go by is keyed on. */
+template<typename Look, typename Same>
+static std::vector<std::optional<PlayedOver>> played_over_find(const Document &doc, const std::vector<int> &frames, size_t count,
+                                                               Look &&look, Same &&same)
+{
+  std::vector<std::optional<PlayedOver>> out(count);
+  for (const PlayedOverLooks &looks : played_over_looks(doc, frames)) {
+    std::vector<char> plays(count, 1);
+    for (const auto &[f, begins] : looks.alike) {
+      if (std::find(plays.begin(), plays.end(), 1) == plays.end()) {
+        break;
+      }
+      const auto &there = look(f);
+      const auto &here = look(begins);
+      for (size_t i = 0; i < count; i++) {
+        plays[i] = plays[i] && same(there, here, i);
+      }
+    }
+    for (size_t i = 0; i < count; i++) {
+      if (plays[i] && !out[i]) {
+        out[i] = looks.over;
+      }
+    }
+  }
+  return out;
+}
+
+static bool near_places(const std::vector<float2> &a, const std::vector<float2> &b)
+{
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](float2 p, float2 q) {
+    return length(p - q) <= 1e-5f * std::max(1.0f, length(p));
+  });
+}
+
+static bool near_transforms(const Transform2D &a, const Transform2D &b)
+{
+  const auto near = [](float p, float q) { return std::fabs(p - q) <= 1e-5f * std::max(1.0f, std::fabs(p)); };
+  return near(a.a, b.a) && near(a.b, b.b) && near(a.c, b.c) && near(a.d, b.d) && near(a.tx, b.tx) && near(a.ty, b.ty);
+}
+
+/* Whether a layer's points and handles show alike in both, in its own space. */
+static bool near_shown(const DrawingsShown::Layer &a, const DrawingsShown::Layer &b)
+{
+  std::vector<float2> flat[2];
+  for (const auto &[layer, to] : {std::pair{&a, &flat[0]}, std::pair{&b, &flat[1]}}) {
+    *to = layer->points;
+    for (const auto &[in, out] : layer->handles) {
+      to->push_back(in);
+      to->push_back(out);
+    }
+  }
+  return near_places(flat[0], flat[1]);
+}
+
+/* Where the points of `kept` show on each of `frames`, and as their Cycle keys there are arrived at, into `out`. */
+static void drawings_shown_on(Document &doc, const std::vector<uint64_t> &kept, const std::vector<int> &frames, DrawingsShown &out)
+{
+  using Per = std::vector<DrawingsShown::Layer>;
+  const int was = doc.frame_current;
+  animation_record(doc);
+  const auto shown_now = [&] {
+    Per per;
+    for (const uint64_t id : kept) {
+      per.push_back(layer_shown(doc, *layer_find(doc, id)));
+    }
+    return per;
+  };
+  const auto look = [&](int f) {
+    doc.frame_current = f;
+    animation_sync(doc);
+    return shown_now();
+  };
+  for (const int f : frames) {
+    out.frames.push_back(f);
+    out.shown.push_back(look(f));
+    out.lands.push_back(0);
+  }
+  const std::vector<PlayedOver> over = document_played_over(doc);
+  if (!over.empty()) {
+    /* (Only those looked at besides: the keyed frames' are in `out`.) */
+    std::map<int, Per> more;
+    const auto looked = [&](int f) -> const Per & {
+      const auto at = std::find(frames.begin(), frames.end(), f);
+      if (at != frames.end()) {
+        return out.shown[size_t(at - frames.begin())];
+      }
+      const auto it = more.find(f);
+      return it != more.end() ? it->second : more.emplace(f, look(f)).first->second;
+    };
+    const auto loops = played_over_find(doc, frames, kept.size(), looked, [](const Per &a, const Per &b, size_t i) {
+      return near_shown(a[i], b[i]) && near_transforms(a[i].world, b[i].world) &&
+             std::equal(a[i].skins.begin(), a[i].skins.end(), b[i].skins.begin(), b[i].skins.end(), near_transforms);
+    });
+    for (size_t i = 0; i < kept.size(); i++) {
+      /* (Keys of its own after it play what they hold.) */
+      bool later = false;
+      const auto look_after = [&](const auto &ch) { later = later || (!ch.keys.empty() && ch.keys.back().frame > loops[i]->end); };
+      if (loops[i]) {
+        const VectorDrawing &d = layer_find(doc, kept[i])->drawing;
+        for (const MeshPoint &p : d.points) {
+          look_after(p.pos_keys);
+        }
+        for (const Curve &curve : d.curves) {
+          for (const CurvePoint &cp : curve.points) {
+            look_after(cp.handle_in_keys);
+            look_after(cp.handle_out_keys);
+          }
+        }
+      }
+      if (loops[i] && !later) {
+        out.loops.push_back({kept[i], *loops[i]});
+      }
+    }
+    for (const int f : frames) {
+      if (std::any_of(over.begin(), over.end(), [&](const PlayedOver &o) { return o.end == f; })) {
+        const CyclesLanding landing(doc, f);
+        out.frames.push_back(f);
+        out.shown.push_back(shown_now());
+        out.lands.push_back(1);
+      }
+    }
+  }
+  doc.frame_current = was;
+  animation_sync(doc);
+}
+
 DrawingsShown drawings_shown_capture(Document &doc, const std::vector<uint64_t> &layers)
 {
   DrawingsShown out;
@@ -913,20 +1127,7 @@ DrawingsShown drawings_shown_capture(Document &doc, const std::vector<uint64_t> 
   if (kept.empty() || frames.empty()) {
     return out;
   }
-  const int was = doc.frame_current;
-  animation_record(doc);
-  for (const int f : frames) {
-    doc.frame_current = f;
-    animation_sync(doc);
-    std::vector<DrawingsShown::Layer> per;
-    for (const uint64_t id : kept) {
-      per.push_back(layer_shown(doc, *layer_find(doc, id)));
-    }
-    out.frames.push_back(f);
-    out.shown.push_back(std::move(per));
-  }
-  doc.frame_current = was;
-  animation_sync(doc);
+  drawings_shown_on(doc, kept, {frames.begin(), frames.end()}, out);
   return out;
 }
 
@@ -944,20 +1145,7 @@ DrawingsShown drawings_shown_capture_frames(Document &doc, const std::vector<uin
   if (kept.empty() || frames.empty()) {
     return out;
   }
-  const int was = doc.frame_current;
-  animation_record(doc);
-  for (const int f : frames) {
-    doc.frame_current = f;
-    animation_sync(doc);
-    std::vector<DrawingsShown::Layer> per;
-    for (const uint64_t id : kept) {
-      per.push_back(layer_shown(doc, *layer_find(doc, id)));
-    }
-    out.frames.push_back(f);
-    out.shown.push_back(std::move(per));
-  }
-  doc.frame_current = was;
-  animation_sync(doc);
+  drawings_shown_on(doc, kept, {frames.begin(), frames.end()}, out);
   return out;
 }
 
@@ -1009,10 +1197,20 @@ static float2 kept_place(const Transform2D &skin, float2 now, float2 want, bool 
 }
 
 /* What `ch`'s keys (or its value, with none) give on `frame`, without what the actions add there. */
-template<typename T> static T keys_value(const Channel<T> &ch, int frame)
+template<typename T> static T keys_value(const Channel<T> &ch, int frame, bool lands = false)
 {
+  if (const Key<T> *key = lands ? ch.key_at(frame) : nullptr) {
+    return key->value;
+  }
   return ch.animated() ? ch.evaluate(frame) : ch.last - ch.from_action_bones;
 }
+
+/* The frame drawings are put right on, and how (put_right_on). */
+struct PutRight {
+  int frame = 0;
+  bool lands = false;
+  std::optional<PlayedOver> loop;
+};
 
 /* What a layer's points and handles are keyed to on a frame before any is put back: one the change doesn't bend otherwise
  * there needs no key of its own, unless one put back on another frame then draws it away. */
@@ -1023,16 +1221,16 @@ struct KeyedWas {
   std::vector<char> point_done, handle_done;
 };
 
-static KeyedWas keyed_was(const VectorDrawing &d, int frame)
+static KeyedWas keyed_was(const VectorDrawing &d, int frame, bool lands)
 {
   KeyedWas was;
   for (const MeshPoint &p : d.points) {
-    was.points.push_back(keys_value(p.pos_keys, frame));
+    was.points.push_back(keys_value(p.pos_keys, frame, lands));
   }
   for (const Curve &curve : d.curves) {
     for (const CurvePoint &cp : curve.points) {
-      was.handles.push_back(keys_value(cp.handle_in_keys, frame));
-      was.handles.push_back(keys_value(cp.handle_out_keys, frame));
+      was.handles.push_back(keys_value(cp.handle_in_keys, frame, lands));
+      was.handles.push_back(keys_value(cp.handle_out_keys, frame, lands));
     }
   }
   was.point_done.resize(was.points.size());
@@ -1041,29 +1239,32 @@ static KeyedWas keyed_was(const VectorDrawing &d, int frame)
 }
 
 /* Whether keys put on other frames draw point `i` (curve point `h`, counted curve by curve) away on `frame`. */
-static bool drawn_away(const KeyedWas &was, const MeshPoint &p, size_t i, int frame)
+static bool drawn_away(const KeyedWas &was, const MeshPoint &p, size_t i, const PutRight &on)
 {
-  return i < was.points.size() && !was.point_done[i] && length(keys_value(p.pos_keys, frame) - was.points[i]) > 1e-7f;
+  return i < was.points.size() && !was.point_done[i] && put_right_on(p.pos_keys, on.frame, on.lands, on.loop) &&
+         length(keys_value(p.pos_keys, on.frame, on.lands) - was.points[i]) > 1e-7f;
 }
 
-static bool drawn_away(const KeyedWas &was, const CurvePoint &cp, size_t h, int frame)
+static bool drawn_away(const KeyedWas &was, const CurvePoint &cp, size_t h, const PutRight &on)
 {
+  const auto away = [&](const Channel<float2> &ch, float2 then) {
+    return put_right_on(ch, on.frame, on.lands, on.loop) && length(keys_value(ch, on.frame, on.lands) - then) > 1e-7f;
+  };
   return h < was.handle_done.size() && !was.handle_done[h] &&
-         (length(keys_value(cp.handle_in_keys, frame) - was.handles[2 * h]) > 1e-7f ||
-          length(keys_value(cp.handle_out_keys, frame) - was.handles[2 * h + 1]) > 1e-7f);
+         (away(cp.handle_in_keys, was.handles[2 * h]) || away(cp.handle_out_keys, was.handles[2 * h + 1]));
 }
 
-static bool any_drawn_away(const KeyedWas &was, const VectorDrawing &d, int frame)
+static bool any_drawn_away(const KeyedWas &was, const VectorDrawing &d, const PutRight &on)
 {
   for (size_t i = 0; i < d.points.size(); i++) {
-    if (drawn_away(was, d.points[i], i, frame)) {
+    if (drawn_away(was, d.points[i], i, on)) {
       return true;
     }
   }
   size_t h = 0;
   for (const Curve &curve : d.curves) {
     for (const CurvePoint &cp : curve.points) {
-      if (drawn_away(was, cp, h++, frame)) {
+      if (drawn_away(was, cp, h++, on)) {
         return true;
       }
     }
@@ -1074,13 +1275,13 @@ static bool any_drawn_away(const KeyedWas &was, const VectorDrawing &d, int fram
 /* `shown`'s layer put back where it showed on the frame shown (its keys as they were in `was`). `again`: only what keys put
  * on other frames since draw away. `places`: also where the layer itself isn't where it was. Returns how many points and
  * handles it moved. */
-static int drawing_put_back(Document &doc, const DrawingsShown::Layer &shown, KeyedWas &was, bool again, bool places)
+static int drawing_put_back(Document &doc, const DrawingsShown::Layer &shown, KeyedWas &was, bool again, bool places,
+                            const PutRight &on)
 {
   Layer *layer = layer_find(doc, shown.id);
   if (!layer) {
     return 0;
   }
-  const int frame = doc.frame_current;
   DrawingsShown::Layer st = shown;
   /* Moved by its bone as a whole then and not now, or the other way, or with the group it is in: the layer itself isn't
    * where it was, so its points make up for that too. */
@@ -1114,8 +1315,10 @@ static int drawing_put_back(Document &doc, const DrawingsShown::Layer &shown, Ke
   std::vector<PointTarget> targets;
   for (size_t i = 0; i < d.points.size() && i < skins.size() && i < st.skins.size(); i++) {
     /* A detail point is bent by its own bones too, so it is put back as any point is (recording takes its offsets from
-     * there). */
-    if (stays(i, drawn_away(was, d.points[i], i, frame) ||
+     * there). Once a frame: what an action adds to it is no reason to put it back again there, or a point that can't be
+     * put exactly where it showed kept the frame, and this, going for ever. */
+    if ((again && was.point_done[i]) || !put_right_on(d.points[i].pos_keys, on.frame, on.lands, on.loop) ||
+        stays(i, drawn_away(was, d.points[i], i, on) ||
                      added_else(d.points[i].pos_keys.from_action_bones, st.points_added[i])) ||
         length(skins[i].apply(d.points[i].pos) - st.points[i]) < 1e-6f) {
       continue;
@@ -1137,17 +1340,24 @@ static int drawing_put_back(Document &doc, const DrawingsShown::Layer &shown, Ke
   for (Curve &curve : d.curves) {
     for (CurvePoint &cp : curve.points) {
       const size_t pi = size_t(cp.point);
-      if (cp.handles_set && pi < skins.size() && pi < st.skins.size() && h < st.handles.size() &&
-          !stays(pi, drawn_away(was, cp, h, frame) ||
+      if (cp.handles_set && !(again && h < was.handle_done.size() && was.handle_done[h]) && pi < skins.size() &&
+          pi < st.skins.size() && h < st.handles.size() &&
+          !stays(pi, drawn_away(was, cp, h, on) ||
                          added_else(cp.handle_in_keys.from_action_bones, st.handles_added[h].first) ||
                          added_else(cp.handle_out_keys.from_action_bones, st.handles_added[h].second)) &&
           (length(skins[pi].apply_vector(cp.handle_in) - st.handles[h].first) >= 1e-6f ||
            length(skins[pi].apply_vector(cp.handle_out) - st.handles[h].second) >= 1e-6f))
       {
-        cp.handle_in = kept_place(skins[pi], cp.handle_in, st.handles[h].first, true);
-        cp.handle_out = kept_place(skins[pi], cp.handle_out, st.handles[h].second, true);
-        was.handle_done[h] = 1;
-        keyed++;
+        const bool in = put_right_on(cp.handle_in_keys, on.frame, on.lands, on.loop);
+        const bool out = put_right_on(cp.handle_out_keys, on.frame, on.lands, on.loop);
+        if (in) {
+          cp.handle_in = kept_place(skins[pi], cp.handle_in, st.handles[h].first, true);
+        }
+        if (out) {
+          cp.handle_out = kept_place(skins[pi], cp.handle_out, st.handles[h].second, true);
+        }
+        was.handle_done[h] = in || out;
+        keyed += in || out;
       }
       h++;
     }
@@ -1170,11 +1380,20 @@ int drawings_shown_keep(Document &doc, const DrawingsShown &before, bool places)
   doc.auto_key = true;
   doc.auto_key_mode = AutoKeyMode::AddReplace;
   doc.edit_frame_zero = false;
+  const auto on_frame = [&](size_t fi, uint64_t layer) {
+    PutRight on{before.frames[fi], before.lands[fi] != 0, std::nullopt};
+    for (const auto &[id, loop] : before.loops) {
+      if (id == layer) {
+        on.loop = loop;
+      }
+    }
+    return on;
+  };
   std::vector<std::vector<KeyedWas>> keyed_were(before.frames.size());
   for (size_t fi = 0; fi < before.frames.size(); fi++) {
     for (const DrawingsShown::Layer &shown : before.shown[fi]) {
       const Layer *layer = layer_find(doc, shown.id);
-      keyed_were[fi].push_back(layer ? keyed_was(layer->drawing, before.frames[fi]) : KeyedWas());
+      keyed_were[fi].push_back(layer ? keyed_was(layer->drawing, before.frames[fi], before.lands[fi] != 0) : KeyedWas());
     }
   }
   /* What the keys gave on each frame when it was last worked out: where they give the same still, nothing more is put back
@@ -1184,7 +1403,7 @@ int drawings_shown_keep(Document &doc, const DrawingsShown &before, bool places)
     std::vector<KeyedWas> now;
     for (const DrawingsShown::Layer &shown : before.shown[fi]) {
       const Layer *layer = layer_find(doc, shown.id);
-      now.push_back(layer ? keyed_was(layer->drawing, before.frames[fi]) : KeyedWas());
+      now.push_back(layer ? keyed_was(layer->drawing, before.frames[fi], before.lands[fi] != 0) : KeyedWas());
     }
     return now;
   };
@@ -1201,7 +1420,7 @@ int drawings_shown_keep(Document &doc, const DrawingsShown &before, bool places)
       const std::vector<DrawingsShown::Layer> &shown = before.shown[fi];
       const auto away = [&](size_t li) {
         const Layer *layer = layer_find(doc, shown[li].id);
-        return layer && any_drawn_away(keyed_were[fi][li], layer->drawing, before.frames[fi]);
+        return layer && any_drawn_away(keyed_were[fi][li], layer->drawing, on_frame(fi, layer->id));
       };
       std::vector<size_t> on;
       for (size_t li = 0; li < shown.size(); li++) {
@@ -1221,16 +1440,65 @@ int drawings_shown_keep(Document &doc, const DrawingsShown &before, bool places)
       doc.frame_current = before.frames[fi];
       animation_sync(doc);
       int put = 0;
-      for (const size_t li : on) {
-        put += drawing_put_back(doc, shown[li], keyed_were[fi][li], again, places);
+      {
+        std::optional<CyclesLanding> landing;
+        if (before.lands[fi]) {
+          landing.emplace(doc, before.frames[fi]);
+        }
+        for (const size_t li : on) {
+          put += drawing_put_back(doc, shown[li], keyed_were[fi][li], again, places, on_frame(fi, shown[li].id));
+        }
+        animation_record(doc);
       }
-      animation_record(doc);
       keyed += put;
       any = any || !again || put > 0;
     }
   }
+  /* What was put right from where its picture starts over on plays over with it. */
+  for (const auto &[id, loop] : before.loops) {
+    Layer *layer = layer_find(doc, id);
+    if (!layer) {
+      continue;
+    }
+    VectorDrawing &d = layer->drawing;
+    std::vector<char> points(d.points.size()), handles;
+    for (size_t fi = 0; fi < before.frames.size(); fi++) {
+      for (size_t li = 0; li < before.shown[fi].size(); li++) {
+        if (before.shown[fi][li].id != id || std::max(before.frames[fi], 0) < loop.start) {
+          continue;
+        }
+        const KeyedWas &k = keyed_were[fi][li];
+        handles.resize(std::max(handles.size(), k.handle_done.size()));
+        for (size_t i = 0; i < std::min(points.size(), k.point_done.size()); i++) {
+          points[i] = points[i] || k.point_done[i];
+        }
+        for (size_t h = 0; h < k.handle_done.size(); h++) {
+          handles[h] = handles[h] || k.handle_done[h];
+        }
+      }
+    }
+    for (size_t i = 0; i < points.size(); i++) {
+      if (points[i]) {
+        channel_play_over(d.points[i].pos_keys, loop);
+      }
+    }
+    size_t h = 0;
+    for (Curve &curve : d.curves) {
+      for (CurvePoint &cp : curve.points) {
+        if (h < handles.size() && handles[h]) {
+          channel_play_over(cp.handle_in_keys, loop);
+          channel_play_over(cp.handle_out_keys, loop);
+        }
+        h++;
+      }
+    }
+  }
   doc.auto_key = auto_key;
   doc.auto_key_mode = mode;
+  if (!before.loops.empty()) {
+    /* (The frame shown as the keys now have it: not an edit to record.) */
+    animation_evaluate(doc, doc.frame_current);
+  }
   doc.frame_current = was;
   animation_sync(doc);
   doc.edit_frame_zero = edit_frame_zero;
@@ -1347,14 +1615,27 @@ BonesShownAll bones_shown_capture_all(Document &doc, uint64_t armature, const st
     for (const uint64_t id : bones) {
       bone_posed_frames(look, *now, id, frames);
     }
+    /* Without what springs add: they answer to where the keys put the bones, those put back too. */
+    const auto poses_now = [&](Layer &here) {
+      const auto springs = std::exchange(here.dynamics_now, {});
+      const std::vector<BonePose> poses = armature_pose(here, false);
+      here.dynamics_now = springs;
+      return poses;
+    };
+    const auto shown_on = [&](int f, const std::vector<BonePose> &poses) {
+      BonesShownAll::Frame frame;
+      frame.frame = f;
+      for (const uint64_t id : bones) {
+        const BonePose *p = bone_pose_find(poses, id);
+        frame.bones.push_back(p ? bone_shown(*p) : BonesShownAll::Shown{});
+      }
+      return frame;
+    };
     for (const int f : frames) {
       look.frame_current = f;
       animation_sync(look);
       Layer &here = *layer_find(look, armature);
-      /* Without what springs add: they answer to where the keys put the bones, those put back too. */
-      const auto springs = std::exchange(here.dynamics_now, {});
-      const std::vector<BonePose> poses = armature_pose(here, false);
-      here.dynamics_now = springs;
+      const std::vector<BonePose> poses = poses_now(here);
       for (const BoneFix &fix : here.bone_fixes) {
         if (!name.empty() || std::none_of(fix.follows.begin(), fix.follows.end(), [&](uint64_t id) {
               return std::find(bones.begin(), bones.end(), id) != bones.end();
@@ -1367,13 +1648,47 @@ BonesShownAll bones_shown_capture_all(Document &doc, uint64_t armature, const st
           out.fixes.push_back({fix.name, f, int(std::lround(play.frame))});
         }
       }
-      BonesShownAll::Frame frame;
-      frame.frame = f;
-      for (const uint64_t id : bones) {
-        const BonePose *p = bone_pose_find(poses, id);
-        frame.bones.push_back(p ? bone_shown(*p) : BonesShownAll::Shown{});
+      a.frames.push_back(shown_on(f, poses));
+    }
+    a.loops.resize(bones.size());
+    if (const std::vector<PlayedOver> over = document_played_over(look); !over.empty()) {
+      const std::vector<int> keyed(frames.begin(), frames.end());
+      std::map<int, std::vector<BonePose>> looked;
+      a.loops = played_over_find(
+          look, keyed, bones.size(),
+          [&](int f) -> const std::vector<BonePose> & {
+            const auto it = looked.find(f);
+            if (it != looked.end()) {
+              return it->second;
+            }
+            look.frame_current = f;
+            animation_sync(look);
+            return looked.emplace(f, poses_now(*layer_find(look, armature))).first->second;
+          },
+          [&](const std::vector<BonePose> &there, const std::vector<BonePose> &here, size_t i) {
+            /* It and what it hangs from. */
+            const Bone *bone = bone_find(*layer_find(look, armature), bones[i]);
+            const auto alike = [&](uint64_t id) {
+              const BonePose *p = bone_pose_find(there, id), *q = bone_pose_find(here, id);
+              return !p || !q || near_transforms(p->pose, q->pose);
+            };
+            return bone && alike(bone->id) && alike(bone->parent);
+          });
+      for (size_t i = 0; i < bones.size(); i++) {
+        const Bone *bone = bone_find(*layer_find(look, armature), bones[i]);
+        /* (Keys of its own after it play what they hold.) */
+        const auto later = [&](const auto &ch) { return !ch.keys.empty() && ch.keys.back().frame > a.loops[i]->end; };
+        if (a.loops[i] && (!bone || later(bone->angle_keys) || later(bone->scale_keys))) {
+          a.loops[i].reset();
+        }
       }
-      a.frames.push_back(std::move(frame));
+      for (const int f : keyed) {
+        if (std::any_of(over.begin(), over.end(), [&](const PlayedOver &o) { return o.end == f; })) {
+          const CyclesLanding landing(look, f);
+          a.frames.push_back(shown_on(f, poses_now(*layer_find(look, armature))));
+          a.frames.back().lands = true;
+        }
+      }
     }
     out.actions.push_back(std::move(a));
   }
@@ -1389,8 +1704,8 @@ struct BoneKeyedWas {
 };
 
 /* The bones put right on the frame shown (`frame`'s). Returns how many keys it set. */
-static int bones_put_back(Document &doc, const BonesShownAll &before, const BonesShownAll::Frame &frame,
-                          std::vector<BoneKeyedWas> &keyed_were)
+static int bones_put_back(Document &doc, const BonesShownAll &before, const std::vector<std::optional<PlayedOver>> &loops,
+                          const BonesShownAll::Frame &frame, std::vector<BoneKeyedWas> &keyed_were)
 {
   Layer *rig = layer_find(doc, before.armature);
   if (!rig) {
@@ -1422,6 +1737,8 @@ static int bones_put_back(Document &doc, const BonesShownAll &before, const Bone
     /* A stretched parent skews its children (Inherit Scale Full), so one correction can fall short:
      * measured again until it shows as it did. */
     bool turned = false, scaled = false;
+    const bool turns = put_right_on(bone->angle_keys, frame.frame, frame.lands, loops[i]);
+    const bool scales = put_right_on(bone->scale_keys, frame.frame, frame.lands, loops[i]);
     for (int pass = 0; pass < 8; pass++) {
       const std::vector<BonePose> poses = armature_pose(*rig, false);
       const BonePose *p = bone_pose_find(poses, bone->id);
@@ -1429,9 +1746,9 @@ static int bones_put_back(Document &doc, const BonesShownAll &before, const Bone
         break;
       }
       const BonesShownAll::Shown now = bone_shown(*p);
-      const float turn = within_half_turn(was_shown.angle - now.angle);
-      const bool off_x = std::abs(now.size.x - was_shown.size.x) > 1e-6f && now.size.x > 1e-9f;
-      const bool off_y = std::abs(now.size.y - was_shown.size.y) > 1e-6f && now.size.y > 1e-9f;
+      const float turn = turns ? within_half_turn(was_shown.angle - now.angle) : 0.0f;
+      const bool off_x = scales && std::abs(now.size.x - was_shown.size.x) > 1e-6f && now.size.x > 1e-9f;
+      const bool off_y = scales && std::abs(now.size.y - was_shown.size.y) > 1e-6f && now.size.y > 1e-9f;
       if (std::abs(turn) <= 1e-6f && !off_x && !off_y) {
         break;
       }
@@ -1539,18 +1856,21 @@ static int bones_shown_keep_in(Document &doc, const BonesShownAll &before, bool 
     for (size_t fi = 0; fi < it->frames.size(); fi++) {
       for (size_t i = 0; i < before.bones.size(); i++) {
         if (const Bone *b = bone_at(i)) {
-          keyed_were[fi][i].angle = keys_value(b->angle_keys, it->frames[fi].frame);
-          keyed_were[fi][i].scale = keys_value(b->scale_keys, it->frames[fi].frame);
+          keyed_were[fi][i].angle = keys_value(b->angle_keys, it->frames[fi].frame, it->frames[fi].lands);
+          keyed_were[fi][i].scale = keys_value(b->scale_keys, it->frames[fi].frame, it->frames[fi].lands);
         }
       }
     }
     const auto drawn_away = [&](size_t fi) {
       const int f = it->frames[fi].frame;
+      const bool lands = it->frames[fi].lands;
       for (size_t i = 0; i < before.bones.size(); i++) {
         const Bone *b = bone_at(i);
         const BoneKeyedWas &k = keyed_were[fi][i];
-        if (b && ((!k.turned && std::fabs(keys_value(b->angle_keys, f) - k.angle) > 1e-7f) ||
-                  (!k.scaled && length(keys_value(b->scale_keys, f) - k.scale) > 1e-7f)))
+        if (b && ((!k.turned && put_right_on(b->angle_keys, f, lands, it->loops[i]) &&
+                   std::fabs(keys_value(b->angle_keys, f, lands) - k.angle) > 1e-7f) ||
+                  (!k.scaled && put_right_on(b->scale_keys, f, lands, it->loops[i]) &&
+                   length(keys_value(b->scale_keys, f, lands) - k.scale) > 1e-7f)))
         {
           return true;
         }
@@ -1567,10 +1887,34 @@ static int bones_shown_keep_in(Document &doc, const BonesShownAll &before, bool 
         }
         doc.frame_current = it->frames[fi].frame;
         animation_sync(doc);
-        const int put = bones_put_back(doc, before, it->frames[fi], keyed_were[fi]);
+        std::optional<CyclesLanding> landing;
+        if (it->frames[fi].lands) {
+          landing.emplace(doc, it->frames[fi].frame);
+        }
+        const int put = bones_put_back(doc, before, it->loops, it->frames[fi], keyed_were[fi]);
         keyed += put;
         any = any || put > 0;
       }
+    }
+    /* What was put right from where it starts over on plays over with what it hangs from. */
+    for (size_t i = 0; i < before.bones.size(); i++) {
+      bool turned = false, scaled = false;
+      for (size_t fi = 0; it->loops[i] && fi < it->frames.size(); fi++) {
+        const bool from = std::max(it->frames[fi].frame, 0) >= it->loops[i]->start;
+        turned = turned || (from && keyed_were[fi][i].turned);
+        scaled = scaled || (from && keyed_were[fi][i].scaled);
+      }
+      if (Bone *b = const_cast<Bone *>(bone_at(i))) {
+        if (turned) {
+          channel_play_over(b->angle_keys, *it->loops[i]);
+        }
+        if (scaled) {
+          channel_play_over(b->scale_keys, *it->loops[i]);
+        }
+      }
+    }
+    if (std::any_of(it->loops.begin(), it->loops.end(), [](const auto &loop) { return loop.has_value(); })) {
+      animation_evaluate(doc, doc.frame_current);
     }
   }
   return keyed;

@@ -229,6 +229,10 @@ ops.armature.select_none()
 arm_rig.select_bone("stick")
 assert ops.armature.bone_convert(type="CONTROLLER_2D") == {'FINISHED'}
 assert ops.armature.controller_side(side="UP", action="raise") == {'FINISHED'}
+assert ops.anim.action_new(name="across") == {'FINISHED'}  # (two axes: a slider has no path)
+doc.action = ""
+layers.active = arm_rig
+assert ops.armature.controller_side(side="RIGHT", action="across") == {'FINISHED'}
 doc.frame_current = 20
 arm_rig.bone_set("arm", angle=0.5)
 doc.frame_current = 10
@@ -272,6 +276,10 @@ ops.armature.select_none()
 ops.armature.bone_add(name="stick2", head_x="6", head_y="4", tail_x="6.5", tail_y="4", parent="")
 assert ops.armature.bone_convert(type="CONTROLLER_2D") == {'FINISHED'}
 assert ops.armature.controller_side(side="UP", action="lift") == {'FINISHED'}
+assert ops.anim.action_new(name="along") == {'FINISHED'}
+doc.action = ""
+layers.active = arm_rig
+assert ops.armature.controller_side(side="RIGHT", action="along") == {'FINISHED'}
 ops.armature.select_none()
 ops.armature.bone_add(name="free", head_x="8", head_y="0", tail_x="9", tail_y="0", parent="")
 

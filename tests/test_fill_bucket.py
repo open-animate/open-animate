@@ -120,6 +120,55 @@ assert bucket(500, 400, sample="ACTIVE") == {"CANCELLED"}, "nothing of the area 
 assert pixel(layer, 590, 400)[3] == 0.0 and pixel(layer, 500, 400)[3] == 0.0
 ops.raster.select_none()
 
+# --- Where the camera looks, off the document's frame: the line art there holds the fill ------------------------------
+for by in (0, 5200):
+    layer = fresh()
+    assert ops.layer.new() == {"FINISHED"}
+    lines = oanim.data.layers.active
+    lines.add_curve([((x + by - W / 2) * PS, (H / 2 - y) * PS) for x, y in ((400, 300), (600, 300), (600, 500), (400, 500))],
+                    closed=True, fill=False)
+    lines.line_art = True
+    ops.layer.select_none()
+    oanim.data.layers.active = layer
+    if by:
+        assert bucket(500 + by, 400, sample="LINE_ART", close_gaps=0) == {"CANCELLED"}, "nothing is read that far off"
+    oanim.data.camera.location_x = by * PS
+    assert bucket(500 + by, 400, sample="LINE_ART", close_gaps=0) == {"FINISHED"}, by
+    assert near(pixel(layer, 500 + by, 400), RED) and pixel(layer, 700 + by, 400)[3] == 0.0, by
+
+# --- Slanted sides, closed: no Close Gaps takes the strips beside them for a leak and cuts a corner off ----------------
+SLANTS = [(690, 564), (939, 300), (1200, 513), (985, 716)]
+layer = fresh()
+for i, (x, y) in enumerate(SLANTS):
+    x1, y1 = SLANTS[(i + 1) % 4]
+    for k in range(401):
+        px, py = round(x + (x1 - x) * k / 400), round(y + (y1 - y) * k / 400)
+        paint(layer, px - 4, py - 4, px + 4, py + 4)
+layer.line_art = True
+corners = [(710, 562), (939, 322), (1180, 514), (985, 698)]
+for gaps in (0, 12, 20, 30, 40):
+    assert ops.layer.new_raster() == {"FINISHED"}
+    colour = oanim.data.layers.active
+    assert bucket(960, 540, sample="LINE_ART", close_gaps=gaps) == {"FINISHED"}
+    for at in corners:
+        assert near(pixel(colour, *at), RED), ("Close Gaps", gaps, "leaves the corner at", at)
+    assert pixel(colour, 700, 320)[3] == 0.0
+# Nor does it get through a slanted line a pixel thin.
+layer = fresh()
+ring(layer, 0)
+for i in range(188):
+    paint(layer, 406 + i, 306 + i, 407 + i, 307 + i)
+assert bucket(450, 450, sample="ACTIVE", close_gaps=40) == {"FINISHED"}
+for i in range(4, 184, 7):  # (Right into the sharp corners too.)
+    assert near(pixel(layer, 404 + i, 306 + i), RED) and pixel(layer, 408 + i, 306 + i)[3] == 0.0, i
+# A small place past a gap widens again, unlike a corner: it stays empty.
+layer = fresh()
+ring(layer, 10)
+for box in ((600, 380, 624, 384), (600, 416, 624, 420), (620, 380, 624, 420)):
+    paint(layer, *box)
+assert bucket(450, 450, sample="ACTIVE", close_gaps=40) == {"FINISHED"}
+assert near(pixel(layer, 408, 308), RED) and pixel(layer, 610, 400)[3] == 0.0
+
 # --- Behind half-transparent paint -----------------------------------------------------------------------------------
 layer = fresh()
 ring(layer, 0)

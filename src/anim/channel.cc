@@ -768,15 +768,13 @@ bool channel_loops_on(const Channel<float2> &ch)
   if (ch.keys.size() < 2 || ch.keys.back().interp != Interp::Cycle) {
     return false;
   }
-  /* (From where evaluate() has it start.) */
-  const Key<float2> &k = ch.keys.back();
-  const int start = k.cycle_absolute ? k.cycle_frame : k.cycle_back > 0 ? k.frame - k.cycle_back : ch.keys.front().frame;
-  return start < k.frame;
+  return cycle_start(ch, ch.keys.back()) < ch.keys.back().frame;
 }
 
 bool channel_on_path(const Channel<float2> &ch)
 {
-  return ch.on_path && ch.keys.size() >= 2;
+  /* (With the mainline's keys put by, its keys are those of the action being edited.) */
+  return ch.on_path && ch.keys.size() >= 2 && !ch.actions.contains("");
 }
 
 bool channel_on_path_at(const Channel<float2> &ch, int frame)
@@ -2002,6 +2000,18 @@ bool path_handles_from_identifier(const std::string &identifier, PathHandles *r_
   return false;
 }
 
+static thread_local bool g_cycle_keys_own = false;
+
+CycleKeysOwnValues::CycleKeysOwnValues() : was_(g_cycle_keys_own)
+{
+  g_cycle_keys_own = true;
+}
+
+CycleKeysOwnValues::~CycleKeysOwnValues()
+{
+  g_cycle_keys_own = was_;
+}
+
 template<typename T> T Channel<T>::evaluate(int frame) const
 {
   if (keys.empty()) {
@@ -2055,9 +2065,9 @@ template<typename T> T Channel<T>::evaluate(int frame) const
       return controls_evaluate(*this, size_t(k) + 1, frame);
     }
   }
-  if (a.interp == Interp::Cycle) {
+  if (a.interp == Interp::Cycle && !(g_cycle_keys_own && frame == a.frame)) {
     /* Play again from an earlier frame, looping until the next key. */
-    const int start = a.cycle_absolute ? a.cycle_frame : (a.cycle_back > 0 ? a.frame - a.cycle_back : keys.front().frame);
+    const int start = cycle_start(*this, a);
     const int length = a.frame - start;
     if (length > 0 && start < a.frame && (k + 1 >= int(keys.size()) || frame < keys[k + 1].frame)) {
       const int again = start + (frame - a.frame) % length;
@@ -2067,7 +2077,7 @@ template<typename T> T Channel<T>::evaluate(int frame) const
     }
     return a.value;
   }
-  if (k + 1 >= int(keys.size())) {
+  if (k + 1 >= int(keys.size()) || a.interp == Interp::Cycle) {
     return a.value;
   }
   const Key<T> &b = keys[k + 1];
